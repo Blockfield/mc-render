@@ -209,7 +209,7 @@ fn build_synthetic_world_zip(path: &PathBuf) {
 
             nbt_tag_header(&mut nbt, 12, "data");
             nbt.extend_from_slice(&256i32.to_be_bytes());
-            for chunk16 in blocks.chunks_exact(16) {
+            for chunk16 in blocks.as_chunks::<16>().0 {
                 let mut word = 0u64;
                 for (k, &v) in chunk16.iter().enumerate() {
                     word |= ((v as u64) & 0xf) << (k * 4);

@@ -1136,47 +1136,30 @@ fn decode_png_raw(raw: &[u8], crop_animated_strip: bool) -> Option<TexImage> {
 
     match info.color_type {
         png::ColorType::Rgba => {
-            for chunk in bytes.chunks_exact(4).take(w * h) {
-                let a = chunk[3];
+            for &[r, g, b, a] in bytes.as_chunks::<4>().0.iter().take(w * h) {
                 if a < 250 {
                     has_transparent = true;
                     if a > 12 {
                         has_translucent = true;
                     }
                 }
-                pix.push(Texel {
-                    r: chunk[0],
-                    g: chunk[1],
-                    b: chunk[2],
-                    a,
-                });
+                pix.push(Texel { r, g, b, a });
             }
         }
         png::ColorType::Rgb => {
-            for chunk in bytes.chunks_exact(3).take(w * h) {
-                pix.push(Texel {
-                    r: chunk[0],
-                    g: chunk[1],
-                    b: chunk[2],
-                    a: 255,
-                });
+            for &[r, g, b] in bytes.as_chunks::<3>().0.iter().take(w * h) {
+                pix.push(Texel { r, g, b, a: 255 });
             }
         }
         png::ColorType::GrayscaleAlpha => {
-            for chunk in bytes.chunks_exact(2).take(w * h) {
-                let a = chunk[1];
+            for &[g, a] in bytes.as_chunks::<2>().0.iter().take(w * h) {
                 if a < 250 {
                     has_transparent = true;
                     if a > 12 {
                         has_translucent = true;
                     }
                 }
-                pix.push(Texel {
-                    r: chunk[0],
-                    g: chunk[0],
-                    b: chunk[0],
-                    a,
-                });
+                pix.push(Texel { r: g, g, b: g, a });
             }
         }
         png::ColorType::Grayscale => {
