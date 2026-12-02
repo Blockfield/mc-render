@@ -1,0 +1,372 @@
+use std::io::{Cursor, Write};
+use std::path::PathBuf;
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use flate2::Compression;
+use flate2::write::ZlibEncoder;
+use mc_render::assets::AssetPack;
+use mc_render::renderer::{Camera, render_png};
+use mc_render::worker::run_stdio_loop;
+use mc_render::world::load_world;
+use zip::ZipWriter;
+use zip::write::SimpleFileOptions;
+
+fn make_solid_png(r: u8, g: u8, b: u8, a: u8) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut enc = png::Encoder::new(&mut out, 16, 16);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    let mut w = enc.write_header().unwrap();
+    let mut data = Vec::with_capacity(16 * 16 * 4);
+    for _ in 0..(16 * 16) {
+        data.extend_from_slice(&[r, g, b, a]);
+    }
+    w.write_image_data(&data).unwrap();
+    drop(w);
+    out
+}
+
+fn build_test_assets_zip() -> Vec<u8> {
+    let mut buf = Cursor::new(Vec::new());
+    let mut zw = ZipWriter::new(&mut buf);
+    let opts = SimpleFileOptions::default();
+
+    let files: &[(&str, Vec<u8>)] = &[
+        (
+            "assets/minecraft/blockstates/stone.json",
+            br#"{"variants":{"":{"model":"minecraft:block/stone"}}}"#.to_vec(),
+        ),
+        (
+            "assets/minecraft/models/block/cube_all.json",
+            br##"{
+                "elements":[{
+                    "from":[0,0,0],"to":[16,16,16],
+                    "faces":{
+                        "down":{"texture":"#all"},"up":{"texture":"#all"},
+                        "north":{"texture":"#all"},"south":{"texture":"#all"},
+                        "west":{"texture":"#all"},"east":{"texture":"#all"}
+                    }
+                }]
+            }"##
+            .to_vec(),
+        ),
+        (
+            "assets/minecraft/models/block/stone.json",
+            br#"{"parent":"minecraft:block/cube_all","textures":{"all":"minecraft:block/stone"}}"#
+                .to_vec(),
+        ),
+        (
+            "assets/minecraft/blockstates/red_concrete.json",
+            br#"{"variants":{"":{"model":"minecraft:block/red_concrete"}}}"#.to_vec(),
+        ),
+        (
+            "assets/minecraft/models/block/red_concrete.json",
+            br#"{"parent":"minecraft:block/cube_all","textures":{"all":"minecraft:block/red_concrete"}}"#
+                .to_vec(),
+        ),
+        (
+            "assets/minecraft/blockstates/oak_slab.json",
+            br#"{"variants":{"type=bottom":{"model":"minecraft:block/oak_slab"},"type=top":{"model":"minecraft:block/oak_slab","x":180,"uvlock":true}}}"#.to_vec(),
+        ),
+        (
+            "assets/minecraft/models/block/oak_slab.json",
+            br##"{
+                "textures":{"all":"minecraft:block/oak_planks"},
+                "elements":[{
+                    "from":[0,0,0],"to":[16,8,16],
+                    "faces":{
+                        "down":{"texture":"#all"},"up":{"texture":"#all"},
+                        "north":{"texture":"#all"},"south":{"texture":"#all"},
+                        "west":{"texture":"#all"},"east":{"texture":"#all"}
+                    }
+                }]
+            }"##.to_vec(),
+        ),
+        (
+            "assets/minecraft/textures/block/stone.png",
+            make_solid_png(128, 128, 128, 255),
+        ),
+        (
+            "assets/minecraft/textures/block/red_concrete.png",
+            make_solid_png(200, 40, 40, 255),
+        ),
+        (
+            "assets/minecraft/textures/block/oak_planks.png",
+            make_solid_png(168, 134, 80, 255),
+        ),
+        (
+            "assets/minecraft/textures/block/water_still.png",
+            make_solid_png(220, 220, 220, 170),
+        ),
+    ];
+
+    for (name, data) in files {
+        zw.start_file(*name, opts).unwrap();
+        zw.write_all(data).unwrap();
+    }
+    zw.finish().unwrap();
+    buf.into_inner()
+}
+
+// Minimal NBT writer helpers for synthetic Anvil .mca fixtures.
+fn nbt_write_str(out: &mut Vec<u8>, s: &str) {
+    out.extend_from_slice(&(s.len() as u16).to_be_bytes());
+    out.extend_from_slice(s.as_bytes());
+}
+
+fn nbt_tag_header(out: &mut Vec<u8>, tag: u8, name: &str) {
+    out.push(tag);
+    nbt_write_str(out, name);
+}
+
+fn make_single_chunk_mca(nbt: &[u8]) -> Vec<u8> {
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(nbt).unwrap();
+    let compressed = enc.finish().unwrap();
+    let payload_len = compressed.len() + 1;
+    let total_chunk = 4 + payload_len;
+    let sectors = total_chunk.div_ceil(4096);
+
+    let mut mca = vec![0u8; 8192 + sectors * 4096];
+    // Chunk (0, 0) at sector offset 2.
+    mca[0] = 0;
+    mca[1] = 0;
+    mca[2] = 2;
+    mca[3] = sectors as u8;
+
+    let st = 8192;
+    mca[st..st + 4].copy_from_slice(&(payload_len as u32).to_be_bytes());
+    mca[st + 4] = 2; // zlib
+    mca[st + 5..st + 5 + compressed.len()].copy_from_slice(&compressed);
+    mca
+}
+
+fn build_synthetic_world_zip(path: &PathBuf) {
+    // Build chunk (0,0) with section Y=4 (y=64..79):
+    // - y=64 (ly=0): stone floor
+    // - y=65 (ly=1, x=4, z=4): barrier (invisible)
+    // - y=65 (ly=1, x=5, z=5): oak_slab[type=bottom]
+    // - y=65 (ly=1, x=6..7, z=6..7): water[level=0]
+    // - y=66 (ly=2, x=5, z=5): light[level=15]
+    let mut nbt = Vec::new();
+    nbt_tag_header(&mut nbt, 10, "");
+    nbt_tag_header(&mut nbt, 3, "xPos");
+    nbt.extend_from_slice(&0i32.to_be_bytes());
+    nbt_tag_header(&mut nbt, 3, "zPos");
+    nbt.extend_from_slice(&0i32.to_be_bytes());
+
+    // sections list (1 compound)
+    nbt_tag_header(&mut nbt, 9, "sections");
+    nbt.push(10);
+    nbt.extend_from_slice(&1i32.to_be_bytes());
+    {
+        nbt_tag_header(&mut nbt, 1, "Y");
+        nbt.push(4);
+        nbt_tag_header(&mut nbt, 10, "block_states");
+        {
+            // palette: 0=air, 1=stone, 2=barrier, 3=oak_slab, 4=water, 5=light
+            nbt_tag_header(&mut nbt, 9, "palette");
+            nbt.push(10);
+            nbt.extend_from_slice(&6i32.to_be_bytes());
+            let entries: &[(&str, &[(&str, &str)])] = &[
+                ("minecraft:air", &[]),
+                ("minecraft:stone", &[]),
+                ("minecraft:barrier", &[]),
+                ("minecraft:oak_slab", &[("type", "bottom")]),
+                ("minecraft:water", &[("level", "0")]),
+                ("minecraft:light", &[("level", "15")]),
+            ];
+            for (name, props) in entries {
+                nbt_tag_header(&mut nbt, 8, "Name");
+                nbt_write_str(&mut nbt, name);
+                if !props.is_empty() {
+                    nbt_tag_header(&mut nbt, 10, "Properties");
+                    for (k, v) in *props {
+                        nbt_tag_header(&mut nbt, 8, k);
+                        nbt_write_str(&mut nbt, v);
+                    }
+                    nbt.push(0);
+                }
+                nbt.push(0);
+            }
+
+            // 4096 blocks packed at 4 bits/entry -> 16 entries per i64 -> 256 longs.
+            let mut blocks = [0u16; 4096];
+            for z in 0..16 {
+                for x in 0..16 {
+                    blocks[(z << 4) | x] = 1; // stone floor at ly=0
+                }
+            }
+            blocks[(1 << 8) | (4 << 4) | 4] = 2; // barrier
+            blocks[(1 << 8) | (5 << 4) | 5] = 3; // oak_slab
+            for z in 6..=7 {
+                for x in 6..=7 {
+                    blocks[(1 << 8) | (z << 4) | x] = 4; // 2x2 water pool
+                }
+            }
+            blocks[(2 << 8) | (5 << 4) | 5] = 5; // invisible light=15
+
+            nbt_tag_header(&mut nbt, 12, "data");
+            nbt.extend_from_slice(&256i32.to_be_bytes());
+            for chunk16 in blocks.chunks_exact(16) {
+                let mut word = 0u64;
+                for (k, &v) in chunk16.iter().enumerate() {
+                    word |= ((v as u64) & 0xf) << (k * 4);
+                }
+                nbt.extend_from_slice(&(word as i64).to_be_bytes());
+            }
+            nbt.push(0);
+        }
+        nbt.push(0);
+    }
+    nbt.push(0);
+    let region_mca = make_single_chunk_mca(&nbt);
+
+    // Entity chunk with one red_concrete block_display at (5.0, 65.5, 8.0).
+    let mut ent_nbt = Vec::new();
+    nbt_tag_header(&mut ent_nbt, 10, "");
+    nbt_tag_header(&mut ent_nbt, 9, "Entities");
+    ent_nbt.push(10);
+    ent_nbt.extend_from_slice(&1i32.to_be_bytes());
+    {
+        nbt_tag_header(&mut ent_nbt, 8, "id");
+        nbt_write_str(&mut ent_nbt, "minecraft:block_display");
+        nbt_tag_header(&mut ent_nbt, 9, "Pos");
+        ent_nbt.push(6); // double
+        ent_nbt.extend_from_slice(&3i32.to_be_bytes());
+        ent_nbt.extend_from_slice(&5.0f64.to_be_bytes());
+        ent_nbt.extend_from_slice(&65.5f64.to_be_bytes());
+        ent_nbt.extend_from_slice(&8.0f64.to_be_bytes());
+        nbt_tag_header(&mut ent_nbt, 10, "block_state");
+        nbt_tag_header(&mut ent_nbt, 8, "Name");
+        nbt_write_str(&mut ent_nbt, "minecraft:red_concrete");
+        ent_nbt.push(0);
+        nbt_tag_header(&mut ent_nbt, 10, "brightness");
+        nbt_tag_header(&mut ent_nbt, 3, "sky");
+        ent_nbt.extend_from_slice(&15i32.to_be_bytes());
+        nbt_tag_header(&mut ent_nbt, 3, "block");
+        ent_nbt.extend_from_slice(&15i32.to_be_bytes());
+        ent_nbt.push(0);
+        ent_nbt.push(0);
+    }
+    ent_nbt.push(0);
+    let ent_mca = make_single_chunk_mca(&ent_nbt);
+
+    let file = std::fs::File::create(path).unwrap();
+    let mut zw = ZipWriter::new(file);
+    let opts = SimpleFileOptions::default();
+    zw.start_file("world/region/r.0.0.mca", opts).unwrap();
+    zw.write_all(&region_mca).unwrap();
+    zw.start_file("world/entities/r.0.0.mca", opts).unwrap();
+    zw.write_all(&ent_mca).unwrap();
+    zw.finish().unwrap();
+}
+
+#[test]
+fn renders_synthetic_world_with_assets_display_water_and_light() {
+    let assets = AssetPack::from_bytes(build_test_assets_zip()).unwrap();
+    let tmp = std::env::temp_dir().join(format!("mc_render_test_{}_{}.zip", std::process::id(), 1));
+    build_synthetic_world_zip(&tmp);
+
+    let scene = load_world(&tmp, Some(&assets)).unwrap();
+    assert!(scene.has_data);
+    assert!(scene.has_light);
+    // Barrier must not be materialized; light=15 must propagate block light.
+    assert_eq!(scene.block_id_at(4, 65, 4), 0);
+    let (_, blk, ok) = scene.light_at(5, 66, 5);
+    assert!(
+        ok && blk == 15,
+        "expected block light 15 at light block, got {blk}"
+    );
+
+    // Look directly at the red_concrete block_display at (5.5, 66.0, 8.5) from (5.5, 66.2, 3.0).
+    let png_bytes = render_png(
+        &scene,
+        Some(&assets),
+        Camera {
+            x: 5.5,
+            y: 66.2,
+            z: 3.0,
+            yaw: 0.0,
+            pitch: 2.0,
+            fov: 70.0,
+            width: 160,
+            height: 90,
+        },
+    )
+    .unwrap();
+    let dec = png::Decoder::new(Cursor::new(&png_bytes));
+    let mut reader = dec.read_info().unwrap();
+    let mut pixels = vec![0u8; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut pixels).unwrap();
+    assert_eq!((info.width, info.height), (160, 90));
+
+    // Center pixel should hit the red_concrete block_display (R strongly > G and B).
+    let cx = (info.width / 2) as usize;
+    let cy = (info.height / 2) as usize;
+    let off = (cy * info.width as usize + cx) * 3;
+    let (r, g, b) = (pixels[off], pixels[off + 1], pixels[off + 2]);
+    assert!(
+        r > 120 && r > g + 60 && r > b + 60,
+        "expected red block_display at center pixel, got rgb=({r},{g},{b})"
+    );
+
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[test]
+fn stdio_worker_protocol_roundtrip_and_error_recovery() {
+    let assets = AssetPack::from_bytes(build_test_assets_zip()).unwrap();
+    let tmp =
+        std::env::temp_dir().join(format!("mc_render_worker_{}_{}.zip", std::process::id(), 2));
+    build_synthetic_world_zip(&tmp);
+
+    let input = format!(
+        "{}\n{}\n{}\n",
+        serde_json::json!({
+            "id": "shot-1",
+            "packagePath": tmp.to_string_lossy(),
+            "mapId": "test",
+            "camera": {"x": 5.5, "y": 67.0, "z": 2.0, "yaw": 0.0, "pitch": 15.0, "fov": 75.0, "width": 128, "height": 72}
+        }),
+        serde_json::json!({
+            "id": "shot-missing",
+            "packagePath": "/nonexistent/package.zip",
+            "mapId": "test",
+            "camera": {"x": 0.0, "y": 70.0, "z": 0.0, "width": 128, "height": 72}
+        }),
+        serde_json::json!({
+            "id": "shot-2",
+            "packagePath": tmp.to_string_lossy(),
+            "mapId": "test",
+            "camera": {"x": 5.5, "y": 67.0, "z": 2.0, "yaw": 10.0, "pitch": 15.0, "fov": 75.0, "width": 128, "height": 72}
+        }),
+    );
+
+    let mut out = Vec::new();
+    run_stdio_loop(Cursor::new(input.as_bytes()), &mut out, Some(&assets)).unwrap();
+    let lines: Vec<serde_json::Value> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 3);
+
+    assert_eq!(lines[0]["id"], "shot-1");
+    assert_eq!(lines[0]["ok"], true);
+    let png1 = STANDARD
+        .decode(lines[0]["pngBase64"].as_str().unwrap())
+        .unwrap();
+    assert!(png1.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    // Error on shot-missing does not crash the worker; shot-2 still succeeds (via LRU cache).
+    assert_eq!(lines[1]["id"], "shot-missing");
+    assert_eq!(lines[1]["ok"], false);
+    assert!(lines[1]["error"].as_str().is_some_and(|e| !e.is_empty()));
+
+    assert_eq!(lines[2]["id"], "shot-2");
+    assert_eq!(lines[2]["ok"], true);
+
+    let _ = std::fs::remove_file(&tmp);
+}

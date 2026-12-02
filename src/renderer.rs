@@ -1,0 +1,1498 @@
+//! Vanilla-accurate Minecraft 1.21.1 raytracer with Mojang LightTexture,
+//! 4-corner smooth lighting & AO, 3D Fancy clouds, and adaptive 2x2 edge AA.
+
+use std::sync::OnceLock;
+
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+
+use crate::assets::{AssetPack, BakedElement, BakedModel, CloudPattern, Texel};
+use crate::math::{Aabb, floor_div16, safe_inv};
+use crate::world::{BlockDef, DisplayEntity, WorldScene, normal_to_face};
+
+const MAX_RAY_DIST: f64 = 256.0;
+const MAX_RAY_STEPS: usize = 450;
+const MAX_TRANSLUCENT_HITS: usize = 6;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct Camera {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    #[serde(default)]
+    pub yaw: f64,
+    #[serde(default)]
+    pub pitch: f64,
+    #[serde(default = "default_fov")]
+    pub fov: f64,
+    #[serde(default = "default_width")]
+    pub width: u32,
+    #[serde(default = "default_height")]
+    pub height: u32,
+}
+
+fn default_fov() -> f64 {
+    75.0
+}
+fn default_width() -> u32 {
+    1280
+}
+fn default_height() -> u32 {
+    720
+}
+
+impl Camera {
+    pub fn normalized(mut self) -> Self {
+        if self.width == 0 {
+            self.width = 1280;
+        }
+        if self.height == 0 {
+            self.height = 720;
+        }
+        self.width = self.width.clamp(64, 2560);
+        self.height = self.height.clamp(64, 1440);
+        if !self.fov.is_finite() || self.fov <= 0.0 {
+            self.fov = 75.0;
+        }
+        self.fov = self.fov.clamp(25.0, 120.0);
+        self.pitch = self.pitch.clamp(-89.9, 89.9);
+        self
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Rgb {
+    r: f32,
+    g: f32,
+    b: f32,
+}
+
+impl Rgb {
+    #[inline]
+    const fn new(r: f32, g: f32, b: f32) -> Self {
+        Self { r, g, b }
+    }
+
+    #[inline]
+    fn lerp(self, other: Self, t: f32) -> Self {
+        let inv = 1.0 - t;
+        Self {
+            r: self.r * inv + other.r * t,
+            g: self.g * inv + other.g * t,
+            b: self.b * inv + other.b * t,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct RayMeta {
+    block_id: u16,
+    normal: i8,
+    dist: f32,
+}
+
+/// Mojang `LightTexture.updateLightTexture` 16x16 sRGB LUT for daytime Overworld
+/// (skyDarken = 0, brightness/gamma = 0.75 — matching typical Minecraft "Bright" setting).
+fn minecraft_lightmap() -> &'static [[Rgb; 16]; 16] {
+    static LUT: OnceLock<[[Rgb; 16]; 16]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut lut = [[Rgb::default(); 16]; 16];
+        let curve = |level: usize| -> f32 {
+            let v = level as f32 / 15.0;
+            v / (4.0 - 3.0 * v)
+        };
+        let not_gamma = |x: f32| -> f32 {
+            let inv = 1.0 - x.clamp(0.0, 1.0);
+            1.0 - inv * inv * inv * inv
+        };
+        // Brightness setting ~0.75 (between Default 0.5 and Bright 1.0).
+        const GAMMA: f32 = 0.75;
+
+        for (s, row) in lut.iter_mut().enumerate() {
+            let sky = curve(s);
+            for (b, cell) in row.iter_mut().enumerate() {
+                let blk = curve(b);
+                // Mojang LightTexture warm block-light curve.
+                let br = blk;
+                let bg = blk * ((blk * 0.6 + 0.4) * 0.6 + 0.4);
+                let bb = blk * (blk * blk * 0.6 + 0.4);
+
+                let mut r = (sky + br).min(1.0);
+                let mut g = (sky + bg).min(1.0);
+                let mut bl = (sky + bb).min(1.0);
+
+                // Slight lift toward (0.75, 0.75, 0.75) by 0.04, then notGamma lerp.
+                r = r * 0.96 + 0.75 * 0.04;
+                g = g * 0.96 + 0.75 * 0.04;
+                bl = bl * 0.96 + 0.75 * 0.04;
+
+                r = (r * (1.0 - GAMMA) + not_gamma(r) * GAMMA).clamp(0.0, 1.0);
+                g = (g * (1.0 - GAMMA) + not_gamma(g) * GAMMA).clamp(0.0, 1.0);
+                bl = (bl * (1.0 - GAMMA) + not_gamma(bl) * GAMMA).clamp(0.0, 1.0);
+
+                r = (r * 0.96 + 0.04).clamp(0.0, 1.0);
+                g = (g * 0.96 + 0.04).clamp(0.0, 1.0);
+                bl = (bl * 0.96 + 0.04).clamp(0.0, 1.0);
+
+                *cell = Rgb::new(r, g, bl);
+            }
+        }
+        lut
+    })
+}
+
+struct CamBasis {
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    fx: f64,
+    fy: f64,
+    fz: f64,
+    rx: f64,
+    ry: f64,
+    rz: f64,
+    ux: f64,
+    uy: f64,
+    uz: f64,
+    half_w: f64,
+    half_h: f64,
+}
+
+impl CamBasis {
+    fn from_camera(c: Camera) -> Self {
+        let yaw = c.yaw.to_radians();
+        let pitch = c.pitch.to_radians();
+        let cos_p = pitch.cos();
+        // Minecraft yaw/pitch: yaw=0 -> +Z (South), 90 -> -X (West), pitch>0 -> looking down.
+        let fx = -yaw.sin() * cos_p;
+        let fy = -pitch.sin();
+        let fz = yaw.cos() * cos_p;
+        // Horizontal right vector (gimbal-safe at pitch = +-90).
+        let rx = -yaw.cos();
+        let ry = 0.0;
+        let rz = -yaw.sin();
+        // Camera up = right x forward.
+        let ux = ry * fz - rz * fy;
+        let uy = rz * fx - rx * fz;
+        let uz = rx * fy - ry * fx;
+        let aspect = f64::from(c.width) / f64::from(c.height);
+        let half_h = (c.fov.to_radians() * 0.5).tan();
+        Self {
+            ox: c.x,
+            oy: c.y,
+            oz: c.z,
+            fx,
+            fy,
+            fz,
+            rx,
+            ry,
+            rz,
+            ux,
+            uy,
+            uz,
+            half_w: half_h * aspect,
+            half_h,
+        }
+    }
+
+    #[inline]
+    fn ray_dir(&self, u: f64, v: f64) -> (f64, f64, f64) {
+        let x = self.fx + u * self.half_w * self.rx + v * self.half_h * self.ux;
+        let y = self.fy + u * self.half_w * self.ry + v * self.half_h * self.uy;
+        let z = self.fz + u * self.half_w * self.rz + v * self.half_h * self.uz;
+        let len = (x * x + y * y + z * z).sqrt();
+        if len < 1e-12 {
+            (0.0, 0.0, 1.0)
+        } else {
+            let inv = 1.0 / len;
+            (x * inv, y * inv, z * inv)
+        }
+    }
+}
+
+/// Renders `scene` from `camera` into an encoded PNG byte buffer.
+pub fn render_png(
+    scene: &WorldScene,
+    assets: Option<&AssetPack>,
+    camera: Camera,
+) -> Result<Vec<u8>, String> {
+    let cam = camera.normalized();
+    let w = cam.width as usize;
+    let h = cam.height as usize;
+    let cb = CamBasis::from_camera(cam);
+    let clouds = assets.and_then(|a| a.clouds.as_ref());
+    let _ = minecraft_lightmap();
+
+    // Pass 1: primary pixel-center rays in parallel across scanlines.
+    let mut colors = vec![Rgb::default(); w * h];
+    let mut metas = vec![RayMeta::default(); w * h];
+
+    colors
+        .par_chunks_mut(w)
+        .zip(metas.par_chunks_mut(w))
+        .enumerate()
+        .for_each(|(py, (col_row, meta_row))| {
+            let v = 1.0 - 2.0 * (py as f64 + 0.5) / h as f64;
+            for px in 0..w {
+                let u = 2.0 * (px as f64 + 0.5) / w as f64 - 1.0;
+                let (dx, dy, dz) = cb.ray_dir(u, v);
+                let (c, m) = trace_ray(scene, clouds, cb.ox, cb.oy, cb.oz, dx, dy, dz);
+                col_row[px] = c;
+                meta_row[px] = m;
+            }
+        });
+
+    // Pass 2: adaptive 2x2 supersampling on geometric / luminance edges, writing RGB8 directly.
+    let mut rgba = vec![0u8; w * h * 3];
+    const OFFSETS: [(f64, f64); 3] = [(-0.25, -0.25), (0.25, -0.25), (-0.25, 0.25)];
+
+    rgba.par_chunks_mut(w * 3)
+        .enumerate()
+        .for_each(|(py, out_row)| {
+            let row_off = py * w;
+            for px in 0..w {
+                let idx = row_off + px;
+                let mut c = colors[idx];
+                if is_edge_pixel(&colors, &metas, w, h, px, py) {
+                    let mut r = c.r;
+                    let mut g = c.g;
+                    let mut b = c.b;
+                    for &(ox, oy) in &OFFSETS {
+                        let u = 2.0 * (px as f64 + 0.5 + ox) / w as f64 - 1.0;
+                        let v = 1.0 - 2.0 * (py as f64 + 0.5 + oy) / h as f64;
+                        let (dx, dy, dz) = cb.ray_dir(u, v);
+                        let (sc, _) = trace_ray(scene, clouds, cb.ox, cb.oy, cb.oz, dx, dy, dz);
+                        r += sc.r;
+                        g += sc.g;
+                        b += sc.b;
+                    }
+                    c = Rgb::new(r * 0.25, g * 0.25, b * 0.25);
+                }
+                let p = px * 3;
+                out_row[p] = to_u8(c.r);
+                out_row[p + 1] = to_u8(c.g);
+                out_row[p + 2] = to_u8(c.b);
+            }
+        });
+
+    let mut out = Vec::with_capacity(w * h / 2);
+    {
+        let mut enc = png::Encoder::new(&mut out, cam.width, cam.height);
+        enc.set_color(png::ColorType::Rgb);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.set_compression(png::Compression::Fast);
+        let mut writer = enc.write_header().map_err(|e| format!("png header: {e}"))?;
+        writer
+            .write_image_data(&rgba)
+            .map_err(|e| format!("png encode: {e}"))?;
+    }
+    Ok(out)
+}
+
+#[inline]
+fn to_u8(v: f32) -> u8 {
+    (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+}
+
+#[inline]
+fn is_edge_pixel(
+    colors: &[Rgb],
+    metas: &[RayMeta],
+    w: usize,
+    h: usize,
+    px: usize,
+    py: usize,
+) -> bool {
+    let idx = py * w + px;
+    let m = metas[idx];
+    let c = colors[idx];
+    let luma = 0.299 * c.r + 0.587 * c.g + 0.114 * c.b;
+    let neighbors = [
+        (px.wrapping_sub(1), py),
+        (px + 1, py),
+        (px, py.wrapping_sub(1)),
+        (px, py + 1),
+    ];
+    for (nx, ny) in neighbors {
+        if nx >= w || ny >= h {
+            continue;
+        }
+        let ni = ny * w + nx;
+        let nm = metas[ni];
+        if nm.block_id != m.block_id || nm.normal != m.normal {
+            return true;
+        }
+        if (nm.dist - m.dist).abs() > 0.75 {
+            return true;
+        }
+        let nc = colors[ni];
+        let nl = 0.299 * nc.r + 0.587 * nc.g + 0.114 * nc.b;
+        if (nl - luma).abs() > 0.12 {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ModelHit {
+    hit: bool,
+    t: f64,
+    nx: f64,
+    ny: f64,
+    nz: f64,
+    in_x: i32,
+    in_y: i32,
+    in_z: i32,
+    u: f32,
+    v: f32,
+    sample: Texel,
+    shade: bool,
+    translucent: bool,
+    emissive: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn trace_ray(
+    w: &WorldScene,
+    clouds: Option<&CloudPattern>,
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+) -> (Rgb, RayMeta) {
+    let sky = eval_sky(clouds, ox, oy, oz, dx, dy, dz);
+    if !w.has_data {
+        return (sky, RayMeta::default());
+    }
+
+    let inv_x = safe_inv(dx);
+    let inv_y = safe_inv(dy);
+    let inv_z = safe_inv(dz);
+    let Some((t_start, t_end_raw)) = clip_world_bounds(w, ox, oy, oz, inv_x, inv_y, inv_z) else {
+        return (sky, RayMeta::default());
+    };
+    let t_end = t_end_raw.min(MAX_RAY_DIST);
+    if t_start > t_end {
+        return (sky, RayMeta::default());
+    }
+
+    let eps = 1e-4;
+    let (sx, sy, sz) = (
+        ox + dx * (t_start + eps),
+        oy + dy * (t_start + eps),
+        oz + dz * (t_start + eps),
+    );
+    let mut vx = sx.floor() as i32;
+    let mut vy = sy.floor() as i32;
+    let mut vz = sz.floor() as i32;
+
+    let step_x = if dx >= 0.0 { 1 } else { -1 };
+    let step_y = if dy >= 0.0 { 1 } else { -1 };
+    let step_z = if dz >= 0.0 { 1 } else { -1 };
+
+    let mut t_max_x = next_boundary(ox, dx, inv_x, vx, step_x);
+    let mut t_max_y = next_boundary(oy, dy, inv_y, vy, step_y);
+    let mut t_max_z = next_boundary(oz, dz, inv_z, vz, step_z);
+    let t_delta_x = inv_x.abs();
+    let t_delta_y = inv_y.abs();
+    let t_delta_z = inv_z.abs();
+
+    let mut t_cur = t_start;
+    let (mut enter_nx, mut enter_ny, mut enter_nz) = if t_start > 0.0 {
+        world_entry_normal(w, sx, sy, sz)
+    } else {
+        (0, 0, 0)
+    };
+
+    let mut accum = Rgb::default();
+    let mut transmittance = 1.0f32;
+    let mut translucent_hits = 0usize;
+    let mut first_meta = RayMeta::default();
+    let mut have_meta = false;
+
+    let mut last_chunk_key = (i32::MIN, i32::MIN);
+    let mut last_chunk: Option<&crate::world::ChunkData> = None;
+
+    for _ in 0..MAX_RAY_STEPS {
+        if t_cur > t_end || transmittance < 0.02 {
+            break;
+        }
+        let t_next = t_max_x.min(t_max_y).min(t_max_z).min(t_end);
+
+        let ck = (floor_div16(vx), floor_div16(vz));
+        if ck != last_chunk_key {
+            last_chunk_key = ck;
+            last_chunk = w.chunks.get(&ck);
+        }
+
+        if let Some(ch) = last_chunk {
+            // Check block_display entities overlapping this chunk within [t_cur, t_next].
+            let mut disp_hit = ModelHit {
+                t: t_next + 1.0,
+                ..Default::default()
+            };
+            let mut disp_bright: Option<(u8, u8)> = None;
+            if !ch.displays.is_empty() {
+                for de in &ch.displays {
+                    if !de.bounds.hit_ray(
+                        ox,
+                        oy,
+                        oz,
+                        inv_x,
+                        inv_y,
+                        inv_z,
+                        t_cur,
+                        disp_hit.t.min(t_next),
+                    ) {
+                        continue;
+                    }
+                    let h = intersect_display(
+                        de,
+                        ox,
+                        oy,
+                        oz,
+                        dx,
+                        dy,
+                        dz,
+                        t_cur,
+                        disp_hit.t.min(t_next),
+                    );
+                    if h.hit && h.t < disp_hit.t {
+                        disp_hit = h;
+                        disp_bright = de.brightness_override;
+                    }
+                }
+            }
+
+            let cy = floor_div16(vy);
+            let id = ch
+                .sections
+                .get(&cy)
+                .map(|sec| {
+                    sec.block_at(
+                        (vx - ck.0 * 16) as usize,
+                        (vy - cy * 16) as usize,
+                        (vz - ck.1 * 16) as usize,
+                    )
+                })
+                .unwrap_or(0);
+
+            let mut voxel_hit = ModelHit::default();
+            if id != 0 {
+                let def = &w.defs[id as usize];
+                let cull_mask = if def.cull_same_neighbor {
+                    compute_cull_mask(w, vx, vy, vz, id, def.is_water)
+                } else {
+                    0
+                };
+                if cull_mask != 0x3f {
+                    let lox = ox - f64::from(vx);
+                    let loy = oy - f64::from(vy);
+                    let loz = oz - f64::from(vz);
+                    let t_cap = if disp_hit.hit { disp_hit.t } else { t_next };
+                    voxel_hit = match &def.model {
+                        Some(m) => {
+                            if m.is_water && w.defs[w.block_id_at(vx, vy + 1, vz) as usize].is_water
+                            {
+                                intersect_full_water(
+                                    m, lox, loy, loz, dx, dy, dz, t_cur, enter_nx, enter_ny,
+                                    enter_nz, cull_mask,
+                                )
+                            } else {
+                                intersect_baked_model(
+                                    m, lox, loy, loz, dx, dy, dz, inv_x, inv_y, inv_z, t_cur,
+                                    t_cap, true, enter_nx, enter_ny, enter_nz, cull_mask,
+                                )
+                            }
+                        }
+                        None => intersect_fallback_cube(
+                            def, lox, loy, loz, dx, dy, dz, t_cur, enter_nx, enter_ny, enter_nz,
+                            cull_mask,
+                        ),
+                    };
+                }
+            }
+
+            // Pick nearer of voxel_hit and disp_hit.
+            let (chosen, is_disp) = match (voxel_hit.hit, disp_hit.hit) {
+                (true, true) => {
+                    if disp_hit.t < voxel_hit.t {
+                        (disp_hit, true)
+                    } else {
+                        (voxel_hit, false)
+                    }
+                }
+                (true, false) => (voxel_hit, false),
+                (false, true) => (disp_hit, true),
+                (false, false) => (ModelHit::default(), false),
+            };
+
+            if chosen.hit {
+                let hx = ox + dx * chosen.t;
+                let hy = oy + dy * chosen.t;
+                let hz = oz + dz * chosen.t;
+                if !have_meta {
+                    first_meta = RayMeta {
+                        block_id: if is_disp { 65534 } else { id },
+                        normal: (chosen.in_x + 3 * chosen.in_y + 9 * chosen.in_z) as i8,
+                        dist: chosen.t as f32,
+                    };
+                    have_meta = true;
+                }
+                let use_ao = !is_disp && w.defs[id as usize].opaque;
+                let col = shade_hit(
+                    w,
+                    vx,
+                    vy,
+                    vz,
+                    &chosen,
+                    use_ao,
+                    if is_disp { disp_bright } else { None },
+                    hx,
+                    hy,
+                    hz,
+                    sky,
+                );
+                let alpha = if chosen.translucent {
+                    (f32::from(chosen.sample.a) / 255.0).clamp(0.18, 0.92)
+                } else {
+                    1.0
+                };
+                if alpha >= 0.98 || translucent_hits >= MAX_TRANSLUCENT_HITS {
+                    accum.r += transmittance * col.r;
+                    accum.g += transmittance * col.g;
+                    accum.b += transmittance * col.b;
+                    transmittance = 0.0;
+                    break;
+                }
+                accum.r += transmittance * alpha * col.r;
+                accum.g += transmittance * alpha * col.g;
+                accum.b += transmittance * alpha * col.b;
+                transmittance *= 1.0 - alpha;
+                translucent_hits += 1;
+            }
+        }
+
+        // Advance DDA to next voxel.
+        if t_max_x <= t_max_y && t_max_x <= t_max_z {
+            t_cur = t_max_x;
+            t_max_x += t_delta_x;
+            vx += step_x;
+            enter_nx = -step_x;
+            enter_ny = 0;
+            enter_nz = 0;
+        } else if t_max_y <= t_max_z {
+            t_cur = t_max_y;
+            t_max_y += t_delta_y;
+            vy += step_y;
+            enter_nx = 0;
+            enter_ny = -step_y;
+            enter_nz = 0;
+        } else {
+            t_cur = t_max_z;
+            t_max_z += t_delta_z;
+            vz += step_z;
+            enter_nx = 0;
+            enter_ny = 0;
+            enter_nz = -step_z;
+        }
+    }
+
+    if transmittance > 0.0 {
+        accum.r += transmittance * sky.r;
+        accum.g += transmittance * sky.g;
+        accum.b += transmittance * sky.b;
+    }
+    (accum, first_meta)
+}
+
+#[inline]
+fn compute_cull_mask(w: &WorldScene, vx: i32, vy: i32, vz: i32, id: u16, is_water: bool) -> u8 {
+    let same = |nx: i32, ny: i32, nz: i32| -> bool {
+        let nid = w.block_id_at(nx, ny, nz);
+        nid == id || (is_water && w.defs[nid as usize].is_water)
+    };
+    let mut mask = 0u8;
+    if same(vx, vy - 1, vz) {
+        mask |= 1 << 0; // FACE_DOWN
+    }
+    if same(vx, vy + 1, vz) {
+        mask |= 1 << 1; // FACE_UP
+    }
+    if same(vx, vy, vz - 1) {
+        mask |= 1 << 2; // FACE_NORTH
+    }
+    if same(vx, vy, vz + 1) {
+        mask |= 1 << 3; // FACE_SOUTH
+    }
+    if same(vx - 1, vy, vz) {
+        mask |= 1 << 4; // FACE_WEST
+    }
+    if same(vx + 1, vy, vz) {
+        mask |= 1 << 5; // FACE_EAST
+    }
+    mask
+}
+
+#[allow(clippy::too_many_arguments)]
+fn intersect_full_water(
+    m: &BakedModel,
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    t_enter: f64,
+    enter_nx: i32,
+    enter_ny: i32,
+    enter_nz: i32,
+    cull_mask: u8,
+) -> ModelHit {
+    let (nx, ny, nz) = if enter_nx == 0 && enter_ny == 0 && enter_nz == 0 {
+        dominant_axis_normal(-dx, -dy, -dz)
+    } else {
+        (enter_nx, enter_ny, enter_nz)
+    };
+    let fi = normal_to_face(nx, ny, nz);
+    if (cull_mask & (1 << fi)) != 0 {
+        return ModelHit::default();
+    }
+    let f = &m.elements[0].faces[fi];
+    let (lx, ly, lz) = (ox + dx * t_enter, oy + dy * t_enter, oz + dz * t_enter);
+    let px = f.sample(fi, lx, ly, lz, &Aabb::UNIT);
+    let (u, v) = face_uv(lx, ly, lz, nx, ny, nz);
+    ModelHit {
+        hit: true,
+        t: t_enter,
+        nx: f64::from(nx),
+        ny: f64::from(ny),
+        nz: f64::from(nz),
+        in_x: nx,
+        in_y: ny,
+        in_z: nz,
+        u,
+        v,
+        sample: px,
+        shade: f.shade,
+        translucent: true,
+        emissive: f.emissive,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn intersect_fallback_cube(
+    def: &BlockDef,
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    t_enter: f64,
+    enter_nx: i32,
+    enter_ny: i32,
+    enter_nz: i32,
+    cull_mask: u8,
+) -> ModelHit {
+    let (nx, ny, nz) = if enter_nx == 0 && enter_ny == 0 && enter_nz == 0 {
+        dominant_axis_normal(-dx, -dy, -dz)
+    } else {
+        (enter_nx, enter_ny, enter_nz)
+    };
+    let fi = normal_to_face(nx, ny, nz);
+    if (cull_mask & (1 << fi)) != 0 {
+        return ModelHit::default();
+    }
+    let (lx, ly, lz) = (ox + dx * t_enter, oy + dy * t_enter, oz + dz * t_enter);
+    let (u, v) = face_uv(lx, ly, lz, nx, ny, nz);
+    ModelHit {
+        hit: true,
+        t: t_enter,
+        nx: f64::from(nx),
+        ny: f64::from(ny),
+        nz: f64::from(nz),
+        in_x: nx,
+        in_y: ny,
+        in_z: nz,
+        u,
+        v,
+        sample: def.fallback_color,
+        shade: def.light_level < 12,
+        translucent: def.transparent,
+        emissive: def.light_level >= 12,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn intersect_display(
+    de: &DisplayEntity,
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    t_min: f64,
+    t_max: f64,
+) -> ModelHit {
+    let (lox, loy, loz) = de.inv_mat.apply_point(ox, oy, oz);
+    let (ldx, ldy, ldz) = de.inv_mat.apply_dir(dx, dy, dz);
+    let inv_x = safe_inv(ldx);
+    let inv_y = safe_inv(ldy);
+    let inv_z = safe_inv(ldz);
+
+    let mut h = match &de.model {
+        Some(m) => intersect_baked_model(
+            m, lox, loy, loz, ldx, ldy, ldz, inv_x, inv_y, inv_z, t_min, t_max, false, 0, 0, 0, 0,
+        ),
+        None => intersect_unit_box_fallback(
+            de.fallback_color,
+            lox,
+            loy,
+            loz,
+            ldx,
+            ldy,
+            ldz,
+            inv_x,
+            inv_y,
+            inv_z,
+            t_min,
+            t_max,
+        ),
+    };
+    if !h.hit {
+        return h;
+    }
+    let (wnx, wny, wnz) = de.fwd_rot.apply_normal(h.nx, h.ny, h.nz);
+    let (in_x, in_y, in_z) = dominant_axis_normal(wnx, wny, wnz);
+    h.nx = wnx;
+    h.ny = wny;
+    h.nz = wnz;
+    h.in_x = in_x;
+    h.in_y = in_y;
+    h.in_z = in_z;
+    h
+}
+
+#[allow(clippy::too_many_arguments)]
+fn intersect_unit_box_fallback(
+    color: Texel,
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    _dx: f64,
+    _dy: f64,
+    _dz: f64,
+    inv_x: f64,
+    inv_y: f64,
+    inv_z: f64,
+    t_min: f64,
+    t_max: f64,
+) -> ModelHit {
+    let tx1 = (0.0 - ox) * inv_x;
+    let tx2 = (1.0 - ox) * inv_x;
+    let (tmin_x, tmax_x, nx) = if tx1 <= tx2 {
+        (tx1, tx2, -1)
+    } else {
+        (tx2, tx1, 1)
+    };
+    let ty1 = (0.0 - oy) * inv_y;
+    let ty2 = (1.0 - oy) * inv_y;
+    let (tmin_y, tmax_y, ny) = if ty1 <= ty2 {
+        (ty1, ty2, -1)
+    } else {
+        (ty2, ty1, 1)
+    };
+    let tz1 = (0.0 - oz) * inv_z;
+    let tz2 = (1.0 - oz) * inv_z;
+    let (tmin_z, tmax_z, nz) = if tz1 <= tz2 {
+        (tz1, tz2, -1)
+    } else {
+        (tz2, tz1, 1)
+    };
+
+    let mut enter = t_min;
+    let (mut hnx, mut hny, mut hnz) = (0, 0, 0);
+    if tmin_x > enter {
+        enter = tmin_x;
+        (hnx, hny, hnz) = (nx, 0, 0);
+    }
+    if tmin_y > enter {
+        enter = tmin_y;
+        (hnx, hny, hnz) = (0, ny, 0);
+    }
+    if tmin_z > enter {
+        enter = tmin_z;
+        (hnx, hny, hnz) = (0, 0, nz);
+    }
+    let exit = t_max.min(tmax_x).min(tmax_y).min(tmax_z);
+    if enter > exit || exit < t_min {
+        return ModelHit::default();
+    }
+    if hnx == 0 && hny == 0 && hnz == 0 {
+        if tmin_x >= tmin_y && tmin_x >= tmin_z {
+            hnx = nx;
+        } else if tmin_y >= tmin_z {
+            hny = ny;
+        } else {
+            hnz = nz;
+        }
+    }
+    ModelHit {
+        hit: true,
+        t: enter,
+        nx: f64::from(hnx),
+        ny: f64::from(hny),
+        nz: f64::from(hnz),
+        in_x: hnx,
+        in_y: hny,
+        in_z: hnz,
+        u: 0.5,
+        v: 0.5,
+        sample: color,
+        shade: true,
+        translucent: color.a < 250,
+        emissive: false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn intersect_baked_model(
+    m: &BakedModel,
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    inv_x: f64,
+    inv_y: f64,
+    inv_z: f64,
+    t_min: f64,
+    t_max: f64,
+    fast_cube: bool,
+    enter_nx: i32,
+    enter_ny: i32,
+    enter_nz: i32,
+    cull_mask: u8,
+) -> ModelHit {
+    if fast_cube && m.is_full_cube {
+        let e = &m.elements[0];
+        let (nx, ny, nz) = if enter_nx == 0 && enter_ny == 0 && enter_nz == 0 {
+            dominant_axis_normal(-dx, -dy, -dz)
+        } else {
+            (enter_nx, enter_ny, enter_nz)
+        };
+        let fi = normal_to_face(nx, ny, nz);
+        if (cull_mask & (1 << fi)) != 0 {
+            return ModelHit::default();
+        }
+        let f = &e.faces[fi];
+        if !f.present {
+            return ModelHit::default();
+        }
+        let (lx, ly, lz) = (ox + dx * t_min, oy + dy * t_min, oz + dz * t_min);
+        let px = f.sample(fi, lx, ly, lz, &e.box_aabb);
+        if px.a <= 12 {
+            // Transparent cutout on front face (e.g. leaves, glass) -> test back faces too.
+            return intersect_baked_model(
+                m,
+                ox,
+                oy,
+                oz,
+                dx,
+                dy,
+                dz,
+                inv_x,
+                inv_y,
+                inv_z,
+                t_min + 1e-4,
+                t_max,
+                false,
+                0,
+                0,
+                0,
+                cull_mask,
+            );
+        }
+        let (u, v) = face_uv(lx, ly, lz, nx, ny, nz);
+        return ModelHit {
+            hit: true,
+            t: t_min,
+            nx: f64::from(nx),
+            ny: f64::from(ny),
+            nz: f64::from(nz),
+            in_x: nx,
+            in_y: ny,
+            in_z: nz,
+            u,
+            v,
+            sample: px,
+            shade: f.shade,
+            translucent: f.translucent,
+            emissive: f.emissive,
+        };
+    }
+
+    let mut best = ModelHit {
+        t: t_max + 1.0,
+        ..Default::default()
+    };
+    for e in &m.elements {
+        if !e
+            .bounds
+            .hit_ray(ox, oy, oz, inv_x, inv_y, inv_z, t_min, best.t)
+        {
+            continue;
+        }
+        let (rox, roy, roz, rdx, rdy, rdz, rinv_x, rinv_y, rinv_z) = if e.has_rot {
+            let (px, py, pz) = e.inv_mat.apply_point(ox, oy, oz);
+            let (ddx, ddy, ddz) = e.inv_mat.apply_dir(dx, dy, dz);
+            (
+                px,
+                py,
+                pz,
+                ddx,
+                ddy,
+                ddz,
+                safe_inv(ddx),
+                safe_inv(ddy),
+                safe_inv(ddz),
+            )
+        } else {
+            (ox, oy, oz, dx, dy, dz, inv_x, inv_y, inv_z)
+        };
+        let h = intersect_element_faces(
+            e, rox, roy, roz, rdx, rdy, rdz, rinv_x, rinv_y, rinv_z, t_min, best.t, cull_mask,
+        );
+        if h.hit && h.t < best.t {
+            best = h;
+        }
+    }
+    best
+}
+
+#[allow(clippy::too_many_arguments)]
+fn intersect_element_faces(
+    e: &BakedElement,
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    inv_x: f64,
+    inv_y: f64,
+    inv_z: f64,
+    t_min: f64,
+    t_max: f64,
+    cull_mask: u8,
+) -> ModelHit {
+    let b = &e.box_aabb;
+    let tx1 = (b.min_x - ox) * inv_x;
+    let tx2 = (b.max_x - ox) * inv_x;
+    let (tmin_x, tmax_x, fnx_min, fnx_max) = if tx1 <= tx2 {
+        (tx1, tx2, -1, 1)
+    } else {
+        (tx2, tx1, 1, -1)
+    };
+
+    let ty1 = (b.min_y - oy) * inv_y;
+    let ty2 = (b.max_y - oy) * inv_y;
+    let (tmin_y, tmax_y, fny_min, fny_max) = if ty1 <= ty2 {
+        (ty1, ty2, -1, 1)
+    } else {
+        (ty2, ty1, 1, -1)
+    };
+
+    let tz1 = (b.min_z - oz) * inv_z;
+    let tz2 = (b.max_z - oz) * inv_z;
+    let (tmin_z, tmax_z, fnz_min, fnz_max) = if tz1 <= tz2 {
+        (tz1, tz2, -1, 1)
+    } else {
+        (tz2, tz1, 1, -1)
+    };
+
+    let mut enter = tmin_x;
+    let (mut enx, mut eny, mut enz) = (fnx_min, 0, 0);
+    if tmin_y > enter {
+        enter = tmin_y;
+        (enx, eny, enz) = (0, fny_min, 0);
+    }
+    if tmin_z > enter {
+        enter = tmin_z;
+        (enx, eny, enz) = (0, 0, fnz_min);
+    }
+
+    let mut exit = tmax_x;
+    let (mut xnx, mut xny, mut xnz) = (fnx_max, 0, 0);
+    if tmax_y < exit {
+        exit = tmax_y;
+        (xnx, xny, xnz) = (0, fny_max, 0);
+    }
+    if tmax_z < exit {
+        exit = tmax_z;
+        (xnx, xny, xnz) = (0, 0, fnz_max);
+    }
+
+    if enter > exit || exit < t_min || enter > t_max {
+        return ModelHit::default();
+    }
+
+    let test_face = |t: f64, lnx: i32, lny: i32, lnz: i32, flip: bool| -> Option<ModelHit> {
+        if t < t_min || t > t_max {
+            return None;
+        }
+        let fi = normal_to_face(lnx, lny, lnz);
+        if !e.has_rot && (cull_mask & (1 << fi)) != 0 {
+            return None;
+        }
+        let f = &e.faces[fi];
+        if !f.present {
+            return None;
+        }
+        let (lx, ly, lz) = (ox + dx * t, oy + dy * t, oz + dz * t);
+        let px = f.sample(fi, lx, ly, lz, b);
+        if px.a <= 12 {
+            return None;
+        }
+        let (mut nx, mut ny, mut nz) = (f64::from(lnx), f64::from(lny), f64::from(lnz));
+        if flip {
+            nx = -nx;
+            ny = -ny;
+            nz = -nz;
+        }
+        let (wnx, wny, wnz) = if e.has_rot {
+            e.fwd_rot.apply_normal(nx, ny, nz)
+        } else {
+            (nx, ny, nz)
+        };
+        let (in_x, in_y, in_z) = dominant_axis_normal(wnx, wny, wnz);
+        let (u, v) = face_uv(lx, ly, lz, lnx, lny, lnz);
+        Some(ModelHit {
+            hit: true,
+            t,
+            nx: wnx,
+            ny: wny,
+            nz: wnz,
+            in_x,
+            in_y,
+            in_z,
+            u,
+            v,
+            sample: px,
+            shade: f.shade,
+            translucent: f.translucent,
+            emissive: f.emissive,
+        })
+    };
+
+    if let Some(hit) = test_face(enter, enx, eny, enz, false) {
+        return hit;
+    }
+    if let Some(hit) = test_face(exit, xnx, xny, xnz, true) {
+        return hit;
+    }
+    ModelHit::default()
+}
+
+/// Shades a surface hit using Mojang's exact vanilla sRGB framebuffer pipeline:
+/// `albedo_srgb * lightmap_srgb * face_shade * ao` + vanilla distance fog.
+#[allow(clippy::too_many_arguments)]
+fn shade_hit(
+    w: &WorldScene,
+    vx: i32,
+    vy: i32,
+    vz: i32,
+    h: &ModelHit,
+    use_ao: bool,
+    brightness_override: Option<(u8, u8)>,
+    hx: f64,
+    hy: f64,
+    hz: f64,
+    sky: Rgb,
+) -> Rgb {
+    let ar = f32::from(h.sample.r) / 255.0;
+    let ag = f32::from(h.sample.g) / 255.0;
+    let ab = f32::from(h.sample.b) / 255.0;
+
+    if h.emissive {
+        return apply_fog(Rgb::new(ar, ag, ab), sky, h.t);
+    }
+
+    // Exact Mojang ClientLevel.getShade directional multipliers.
+    let face_shade: f32 = if h.shade {
+        if h.in_y > 0 {
+            1.00
+        } else if h.in_y < 0 {
+            0.50
+        } else if h.in_z != 0 {
+            0.80
+        } else {
+            0.60
+        }
+    } else {
+        1.00
+    };
+
+    let lut = minecraft_lightmap();
+    let lit = if let Some((sk, bl)) = brightness_override {
+        lut[sk.min(15) as usize][bl.min(15) as usize]
+    } else if use_ao {
+        smooth_minecraft_light(w, vx, vy, vz, h.in_x, h.in_y, h.in_z, h.u, h.v)
+    } else {
+        let sx = (hx + h.nx * 0.15).floor() as i32;
+        let sy = (hy + h.ny * 0.15).floor() as i32;
+        let sz = (hz + h.nz * 0.15).floor() as i32;
+        let (mut sk, mut bl) = if !w.is_opaque(sx, sy, sz) {
+            let (s, b, _) = w.light_at(sx, sy, sz);
+            (s, b)
+        } else {
+            (0, 0)
+        };
+        if sk == 0 && bl == 0 && !w.is_opaque(vx, vy, vz) {
+            let (s, b, _) = w.light_at(vx, vy, vz);
+            sk = s;
+            bl = b;
+        }
+        if sk == 0 && bl == 0 {
+            for (dx, dy, dz) in [
+                (0, 1, 0),
+                (1, 0, 0),
+                (-1, 0, 0),
+                (0, 0, 1),
+                (0, 0, -1),
+                (0, -1, 0),
+            ] {
+                let (nx, ny, nz) = (sx + dx, sy + dy, sz + dz);
+                if !w.is_opaque(nx, ny, nz) {
+                    let (s, b, _) = w.light_at(nx, ny, nz);
+                    sk = sk.max(s);
+                    bl = bl.max(b);
+                }
+            }
+        }
+        lut[sk as usize][bl as usize]
+    };
+
+    let col = Rgb::new(
+        ar * lit.r * face_shade,
+        ag * lit.g * face_shade,
+        ab * lit.b * face_shade,
+    );
+    apply_fog(col, sky, h.t)
+}
+
+/// Mojang `ModelBlockRenderer.AmbientOcclusionFace` 4-corner smooth lighting & vertex AO.
+/// Each corner averages the light and shade-brightness (`0.2` opaque / `1.0` non-opaque)
+/// of the 4 adjacent cells around the vertex -> AO `[1.0, 0.8, 0.6, 0.4]`.
+#[allow(clippy::too_many_arguments)]
+fn smooth_minecraft_light(
+    w: &WorldScene,
+    vx: i32,
+    vy: i32,
+    vz: i32,
+    nx: i32,
+    ny: i32,
+    nz: i32,
+    u: f32,
+    v: f32,
+) -> Rgb {
+    let (px, py, pz) = (vx + nx, vy + ny, vz + nz);
+    let (t1x, t1y, t1z, t2x, t2y, t2z) = if ny != 0 {
+        (1, 0, 0, 0, 0, -1)
+    } else if nx != 0 {
+        (0, 0, 1, 0, 1, 0)
+    } else {
+        (1, 0, 0, 0, 1, 0)
+    };
+
+    let lut = minecraft_lightmap();
+    let (base_sky, base_blk, _) = w.light_at(px, py, pz);
+    const AO_CURVE: [f32; 4] = [1.00, 0.80, 0.60, 0.40];
+
+    let corner = |su: i32, sv: i32| -> Rgb {
+        let (x1, y1, z1) = (px + su * t1x, py + su * t1y, pz + su * t1z);
+        let (x2, y2, z2) = (px + sv * t2x, py + sv * t2y, pz + sv * t2z);
+        let (xc, yc, zc) = (
+            px + su * t1x + sv * t2x,
+            py + su * t1y + sv * t2y,
+            pz + su * t1z + sv * t2z,
+        );
+
+        let o1 = w.is_opaque(x1, y1, z1);
+        let o2 = w.is_opaque(x2, y2, z2);
+        let oc = w.is_opaque(xc, yc, zc);
+
+        let mut sky_sum = f32::from(base_sky);
+        let mut blk_sum = f32::from(base_blk);
+        let mut cnt = 1.0f32;
+
+        if !o1 {
+            let (sk, bl, ok) = w.light_at(x1, y1, z1);
+            if ok {
+                sky_sum += f32::from(sk);
+                blk_sum += f32::from(bl);
+                cnt += 1.0;
+            }
+        }
+        if !o2 {
+            let (sk, bl, ok) = w.light_at(x2, y2, z2);
+            if ok {
+                sky_sum += f32::from(sk);
+                blk_sum += f32::from(bl);
+                cnt += 1.0;
+            }
+        }
+        if !(o1 && o2) && !oc {
+            let (sk, bl, ok) = w.light_at(xc, yc, zc);
+            if ok {
+                sky_sum += f32::from(sk);
+                blk_sum += f32::from(bl);
+                cnt += 1.0;
+            }
+        }
+
+        let s_avg = (sky_sum / cnt).round().clamp(0.0, 15.0) as usize;
+        let b_avg = (blk_sum / cnt).round().clamp(0.0, 15.0) as usize;
+
+        let occ = if o1 && o2 {
+            3
+        } else {
+            usize::from(o1) + usize::from(o2) + usize::from(oc)
+        };
+        let ao = AO_CURVE[occ];
+        let l = lut[s_avg][b_avg];
+        Rgb::new(l.r * ao, l.g * ao, l.b * ao)
+    };
+
+    let c00 = corner(-1, -1);
+    let c10 = corner(1, -1);
+    let c01 = corner(-1, 1);
+    let c11 = corner(1, 1);
+
+    let bot = c00.lerp(c10, u);
+    let top = c01.lerp(c11, u);
+    bot.lerp(top, v)
+}
+
+/// Vanilla Overworld daytime sky dome (plains `#78a7ff` zenith, `#c0d8ff` horizon)
+/// + 3D Fancy blocky Minecraft clouds at `y = 192..196`.
+fn eval_sky(
+    clouds: Option<&CloudPattern>,
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+) -> Rgb {
+    // Mojang 1.21.1 plains daytime sky & horizon colors in sRGB.
+    let zenith = Rgb::new(0.471, 0.655, 1.000); // #78a7ff
+    let horizon = Rgb::new(0.753, 0.847, 1.000); // #c0d8ff
+    let t = (dy * 1.65).clamp(0.0, 1.0).powf(0.55) as f32;
+    let mut c = horizon.lerp(zenith, t);
+    if dy < 0.0 {
+        let d = (-dy * 2.5).clamp(0.0, 1.0) as f32;
+        let void_col = Rgb::new(0.55, 0.68, 0.88);
+        c = c.lerp(void_col, d * 0.65);
+    }
+
+    // Classic 3D Fancy Minecraft clouds: 4-block thick slabs at y = 192..196.
+    const CLOUD_BOT: f64 = 192.0;
+    const CLOUD_TOP: f64 = 196.0;
+    if dy > 0.03 && oy < CLOUD_TOP {
+        let t0 = ((CLOUD_BOT - oy) / dy).max(0.0);
+        let t1 = (CLOUD_TOP - oy) / dy;
+        if t1 > t0
+            && t0 < 900.0
+            && let Some(col) = trace_cloud_slab(clouds, ox, oz, dx, dz, t0, t1)
+        {
+            let fade = (((dy - 0.03) * 4.5).clamp(0.0, 1.0) as f32) * 0.82;
+            c = c.lerp(col, fade);
+        }
+    }
+    c
+}
+
+#[inline]
+fn is_cloud_cell(clouds: Option<&CloudPattern>, cx: i32, cz: i32) -> bool {
+    if let Some(pat) = clouds {
+        return pat.is_solid(cx, cz);
+    }
+    let mx = cx.div_euclid(3);
+    let mz = cz.div_euclid(2);
+    let macro_h = hash2d(99173, mx, mz) % 10;
+    let detail_h = hash2d(31337, cx, cz) % 10;
+    macro_h < 3 && detail_h < 7
+}
+
+#[inline]
+fn hash2d(seed: u32, x: i32, z: i32) -> u32 {
+    let mut h = seed ^ (x as u32).wrapping_mul(374_761_393) ^ (z as u32).wrapping_mul(668_265_263);
+    h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
+    h ^ (h >> 16)
+}
+
+fn trace_cloud_slab(
+    clouds: Option<&CloudPattern>,
+    ox: f64,
+    oz: f64,
+    dx: f64,
+    dz: f64,
+    t0: f64,
+    t1: f64,
+) -> Option<Rgb> {
+    // Vanilla Minecraft cloud cell size is 12x12 blocks.
+    const CELL: f64 = 12.0;
+    let px = (ox + dx * t0) / CELL;
+    let pz = (oz + dz * t0) / CELL;
+    let mut cx = px.floor() as i32;
+    let mut cz = pz.floor() as i32;
+    if is_cloud_cell(clouds, cx, cz) {
+        // Underside of Minecraft cloud slab: ~0.70 brightness with cool sky tint.
+        return Some(Rgb::new(0.75, 0.79, 0.87));
+    }
+    let step_x = if dx >= 0.0 { 1 } else { -1 };
+    let step_z = if dz >= 0.0 { 1 } else { -1 };
+    let inv_x = safe_inv(dx / CELL);
+    let inv_z = safe_inv(dz / CELL);
+    let t_delta_x = inv_x.abs();
+    let t_delta_z = inv_z.abs();
+    let mut t_max_x = t0 + next_boundary(px, dx / CELL, inv_x, cx, step_x);
+    let mut t_max_z = t0 + next_boundary(pz, dz / CELL, inv_z, cz, step_z);
+
+    for _ in 0..8 {
+        let is_x = t_max_x < t_max_z;
+        let t_next = if is_x {
+            let t = t_max_x;
+            cx += step_x;
+            t_max_x += t_delta_x;
+            t
+        } else {
+            let t = t_max_z;
+            cz += step_z;
+            t_max_z += t_delta_z;
+            t
+        };
+        if t_next > t1 {
+            return None;
+        }
+        if is_cloud_cell(clouds, cx, cz) {
+            // Minecraft Fancy cloud sides: E/W = 0.9, N/S = 0.8.
+            return Some(if is_x {
+                Rgb::new(0.90, 0.92, 0.96)
+            } else {
+                Rgb::new(0.83, 0.86, 0.92)
+            });
+        }
+    }
+    None
+}
+
+#[inline]
+fn apply_fog(surf: Rgb, sky: Rgb, dist: f64) -> Rgb {
+    // Vanilla-style smooth distance fog starting around 96 blocks.
+    const FOG_START: f64 = 96.0;
+    const FOG_END: f64 = 248.0;
+    if dist <= FOG_START {
+        return surf;
+    }
+    let f = ((dist - FOG_START) / (FOG_END - FOG_START)).clamp(0.0, 0.85) as f32;
+    let f = f * f * (3.0 - 2.0 * f);
+    surf.lerp(sky, f)
+}
+
+#[inline]
+fn face_uv(lx: f64, ly: f64, lz: f64, nx: i32, ny: i32, _nz: i32) -> (f32, f32) {
+    let c = |v: f64| v.clamp(0.0, 1.0) as f32;
+    if ny != 0 {
+        (c(lx), c(1.0 - lz))
+    } else if nx != 0 {
+        (c(lz), c(ly))
+    } else {
+        (c(lx), c(ly))
+    }
+}
+
+#[inline]
+fn next_boundary(o: f64, d: f64, inv: f64, v: i32, step: i32) -> f64 {
+    if d.abs() < 1e-9 {
+        return 1e9;
+    }
+    let b = if step > 0 {
+        f64::from(v + 1)
+    } else {
+        f64::from(v)
+    };
+    (b - o) * inv
+}
+
+fn clip_world_bounds(
+    w: &WorldScene,
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    inv_x: f64,
+    inv_y: f64,
+    inv_z: f64,
+) -> Option<(f64, f64)> {
+    let (min_x, max_x) = (f64::from(w.min_x), f64::from(w.max_x + 1));
+    let (min_y, max_y) = (f64::from(w.min_y), f64::from(w.max_y + 1));
+    let (min_z, max_z) = (f64::from(w.min_z), f64::from(w.max_z + 1));
+
+    let tx1 = (min_x - ox) * inv_x;
+    let tx2 = (max_x - ox) * inv_x;
+    let (tmin_x, tmax_x) = if tx1 <= tx2 { (tx1, tx2) } else { (tx2, tx1) };
+
+    let ty1 = (min_y - oy) * inv_y;
+    let ty2 = (max_y - oy) * inv_y;
+    let (tmin_y, tmax_y) = if ty1 <= ty2 { (ty1, ty2) } else { (ty2, ty1) };
+
+    let tz1 = (min_z - oz) * inv_z;
+    let tz2 = (max_z - oz) * inv_z;
+    let (tmin_z, tmax_z) = if tz1 <= tz2 { (tz1, tz2) } else { (tz2, tz1) };
+
+    let enter = 0.0f64.max(tmin_x).max(tmin_y).max(tmin_z);
+    let exit = tmax_x.min(tmax_y).min(tmax_z);
+    if exit >= enter && exit >= 0.0 {
+        Some((enter, exit))
+    } else {
+        None
+    }
+}
+
+fn world_entry_normal(w: &WorldScene, px: f64, py: f64, pz: f64) -> (i32, i32, i32) {
+    let mut best = (px - f64::from(w.min_x)).abs();
+    let (mut nx, mut ny, mut nz) = (-1, 0, 0);
+    let checks = [
+        ((px - f64::from(w.max_x + 1)).abs(), (1, 0, 0)),
+        ((py - f64::from(w.min_y)).abs(), (0, -1, 0)),
+        ((py - f64::from(w.max_y + 1)).abs(), (0, 1, 0)),
+        ((pz - f64::from(w.min_z)).abs(), (0, 0, -1)),
+        ((pz - f64::from(w.max_z + 1)).abs(), (0, 0, 1)),
+    ];
+    for (d, n) in checks {
+        if d < best {
+            best = d;
+            (nx, ny, nz) = n;
+        }
+    }
+    (nx, ny, nz)
+}
+
+#[inline]
+fn dominant_axis_normal(dx: f64, dy: f64, dz: f64) -> (i32, i32, i32) {
+    let (ax, ay, az) = (dx.abs(), dy.abs(), dz.abs());
+    if ax >= ay && ax >= az {
+        (if dx >= 0.0 { 1 } else { -1 }, 0, 0)
+    } else if ay >= az {
+        (0, if dy >= 0.0 { 1 } else { -1 }, 0)
+    } else {
+        (0, 0, if dz >= 0.0 { 1 } else { -1 })
+    }
+}

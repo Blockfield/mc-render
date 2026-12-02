@@ -1,0 +1,101 @@
+//! Persistent JSON-lines stdio worker protocol compatible with Blockfield's `cp/render.Manager`.
+//!
+//! Input (one JSON object per line on stdin):
+//!   `{"id":"shot-1","packagePath":"/data/map.zip","mapId":"cache","camera":{...}}`
+//! Output (one JSON object per line on stdout):
+//!   `{"id":"shot-1","ok":true,"pngBase64":"..."}`
+//!   `{"id":"shot-1","ok":false,"error":"..."}`
+
+use std::io::{BufRead, Write};
+use std::path::Path;
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use serde::{Deserialize, Serialize};
+
+use crate::assets::AssetPack;
+use crate::renderer::{Camera, render_png};
+use crate::world::SceneCache;
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerRequest {
+    pub id: String,
+    pub package_path: String,
+    #[serde(default)]
+    pub map_id: String,
+    pub camera: Camera,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerResponse {
+    pub id: String,
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub png_base64: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+pub fn handle_request(
+    req: &WorkerRequest,
+    cache: &SceneCache,
+    assets: Option<&AssetPack>,
+) -> WorkerResponse {
+    if req.package_path.trim().is_empty() {
+        return WorkerResponse {
+            id: req.id.clone(),
+            ok: false,
+            png_base64: None,
+            error: Some("packagePath is required".to_owned()),
+        };
+    }
+    let path = Path::new(&req.package_path);
+    match cache
+        .get(path, assets)
+        .and_then(|scene| render_png(&scene, assets, req.camera))
+    {
+        Ok(png) => WorkerResponse {
+            id: req.id.clone(),
+            ok: true,
+            png_base64: Some(STANDARD.encode(png)),
+            error: None,
+        },
+        Err(err) => WorkerResponse {
+            id: req.id.clone(),
+            ok: false,
+            png_base64: None,
+            error: Some(err),
+        },
+    }
+}
+
+/// Runs the persistent JSON-lines worker loop until EOF on `reader`.
+pub fn run_stdio_loop<R: BufRead, W: Write>(
+    reader: R,
+    mut writer: W,
+    assets: Option<&AssetPack>,
+) -> std::io::Result<()> {
+    let cache = SceneCache::default();
+    for line in reader.lines() {
+        let line = line?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let resp = match serde_json::from_str::<WorkerRequest>(trimmed) {
+            Ok(req) => handle_request(&req, &cache, assets),
+            Err(err) => WorkerResponse {
+                id: String::new(),
+                ok: false,
+                png_base64: None,
+                error: Some(format!("bad request json: {err}")),
+            },
+        };
+        serde_json::to_writer(&mut writer, &resp)?;
+        writer.write_all(b"\n")?;
+        writer.flush()?;
+    }
+    Ok(())
+}

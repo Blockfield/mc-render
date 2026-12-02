@@ -1,0 +1,1310 @@
+//! Minecraft 1.21+ resource & modpack asset loader (`render-assets.zip`).
+//!
+//! Resolves blockstates (`variants` + `multipart`), parent model chains, `#ref` textures,
+//! Mojang `BlockModelRotation` X/Y + `uvlock`, arbitrary rotated elements with `rescale`,
+//! animated PNG strips, biome tints, fluids, and `builtin/entity` fallbacks.
+
+use std::collections::BTreeMap;
+use std::io::{Cursor, Read};
+use std::path::Path;
+use std::sync::{Arc, Mutex, RwLock};
+
+use rustc_hash::FxHashMap;
+use serde::Deserialize;
+use zip::ZipArchive;
+
+use crate::math::{Aabb, Affine3x4, Mat3};
+
+pub const FACE_DOWN: usize = 0; // -Y
+pub const FACE_UP: usize = 1; // +Y
+pub const FACE_NORTH: usize = 2; // -Z
+pub const FACE_SOUTH: usize = 3; // +Z
+pub const FACE_WEST: usize = 4; // -X
+pub const FACE_EAST: usize = 5; // +X
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Texel {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+#[derive(Debug)]
+pub struct TexImage {
+    pub w: usize,
+    pub h: usize,
+    pub pix: Vec<Texel>,
+    pub has_transparent: bool,
+    pub has_translucent: bool,
+}
+
+impl TexImage {
+    #[inline]
+    pub fn sample(&self, u: f32, v: f32) -> Texel {
+        if self.w == 0 || self.h == 0 {
+            return Texel {
+                r: 180,
+                g: 180,
+                b: 180,
+                a: 255,
+            };
+        }
+        let u = u.clamp(0.0, 1.0);
+        let v = v.clamp(0.0, 1.0);
+        let x = ((u * self.w as f32) as usize).min(self.w - 1);
+        let y = ((v * self.h as f32) as usize).min(self.h - 1);
+        self.pix[y * self.w + x]
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct BakedFace {
+    pub present: bool,
+    pub tex: Option<Arc<TexImage>>,
+    pub u0: f32,
+    pub v0: f32,
+    pub u1: f32,
+    pub v1: f32,
+    pub uv_rot: u16, // 0, 90, 180, 270 clockwise degrees
+    pub tint: [f32; 3],
+    pub shade: bool,
+    pub translucent: bool,
+    pub emissive: bool,
+}
+
+impl Default for BakedFace {
+    fn default() -> Self {
+        Self {
+            present: false,
+            tex: None,
+            u0: 0.0,
+            v0: 0.0,
+            u1: 1.0,
+            v1: 1.0,
+            uv_rot: 0,
+            tint: [1.0, 1.0, 1.0],
+            shade: true,
+            translucent: false,
+            emissive: false,
+        }
+    }
+}
+
+impl BakedFace {
+    /// Sample this face at element-local point `(lx, ly, lz)` on face `fi` of `box_aabb`.
+    #[inline]
+    pub fn sample(&self, fi: usize, lx: f64, ly: f64, lz: f64, b: &Aabb) -> Texel {
+        let Some(tex) = &self.tex else {
+            return Texel::default();
+        };
+        let dx = (b.max_x - b.min_x).max(1e-6);
+        let dy = (b.max_y - b.min_y).max(1e-6);
+        let dz = (b.max_z - b.min_z).max(1e-6);
+        let fx = ((lx - b.min_x) / dx).clamp(0.0, 1.0) as f32;
+        let fy = ((ly - b.min_y) / dy).clamp(0.0, 1.0) as f32;
+        let fz = ((lz - b.min_z) / dz).clamp(0.0, 1.0) as f32;
+
+        // Mojang face-local (s, t) in [0..1] where s goes left->right looking at face,
+        // and t goes top->bottom (matching PNG v=0 top).
+        let (s, t) = match fi {
+            FACE_UP => (fx, fz),
+            FACE_DOWN => (fx, 1.0 - fz),
+            FACE_NORTH => (1.0 - fx, 1.0 - fy),
+            FACE_SOUTH => (fx, 1.0 - fy),
+            FACE_WEST => (fz, 1.0 - fy),
+            FACE_EAST => (1.0 - fz, 1.0 - fy),
+            _ => (fx, 1.0 - fy),
+        };
+        let (rs, rt) = match self.uv_rot {
+            90 => (t, 1.0 - s),
+            180 => (1.0 - s, 1.0 - t),
+            270 => (1.0 - t, s),
+            _ => (s, t),
+        };
+        let u = self.u0 + (self.u1 - self.u0) * rs;
+        let v = self.v0 + (self.v1 - self.v0) * rt;
+        let mut px = tex.sample(u, v);
+        if self.tint[0] != 1.0 || self.tint[1] != 1.0 || self.tint[2] != 1.0 {
+            px.r = ((px.r as f32 * self.tint[0]).clamp(0.0, 255.0)) as u8;
+            px.g = ((px.g as f32 * self.tint[1]).clamp(0.0, 255.0)) as u8;
+            px.b = ((px.b as f32 * self.tint[2]).clamp(0.0, 255.0)) as u8;
+        }
+        px
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct BakedElement {
+    pub box_aabb: Aabb,
+    pub faces: [BakedFace; 6],
+    pub has_rot: bool,
+    pub inv_mat: Affine3x4,
+    pub fwd_rot: Mat3,
+    pub bounds: Aabb,
+}
+
+#[derive(Debug, Clone)]
+pub struct BakedModel {
+    pub elements: Vec<BakedElement>,
+    pub full_opaque: bool,
+    pub is_full_cube: bool,
+    pub transparent: bool,
+    pub is_water: bool,
+    pub cull_same_neighbor: bool,
+    pub light_level: u8,
+}
+
+pub struct CloudPattern {
+    pub w: usize,
+    pub h: usize,
+    pub solid: Vec<bool>,
+}
+
+impl CloudPattern {
+    #[inline]
+    pub fn is_solid(&self, cx: i32, cz: i32) -> bool {
+        let x = cx.rem_euclid(self.w as i32) as usize;
+        let z = cz.rem_euclid(self.h as i32) as usize;
+        self.solid[z * self.w + x]
+    }
+}
+
+/// Thread-safe lazy asset pack backed by `render-assets.zip` kept in memory.
+pub struct AssetPack {
+    archive: Mutex<ZipArchive<Cursor<Vec<u8>>>>,
+    index: FxHashMap<String, usize>,
+    tex_cache: RwLock<FxHashMap<String, Option<Arc<TexImage>>>>,
+    model_cache: RwLock<FxHashMap<String, Option<Arc<RawModel>>>>,
+    bs_cache: RwLock<FxHashMap<String, Option<Arc<RawBlockstate>>>>,
+    baked_memo: RwLock<FxHashMap<String, Option<Arc<BakedModel>>>>,
+    pub clouds: Option<CloudPattern>,
+    pub sun: Option<Arc<TexImage>>,
+}
+
+impl AssetPack {
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let bytes =
+            std::fs::read(path).map_err(|e| format!("open assets {}: {e}", path.display()))?;
+        Self::from_bytes(bytes)
+    }
+
+    pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, String> {
+        let archive =
+            ZipArchive::new(Cursor::new(bytes)).map_err(|e| format!("invalid assets zip: {e}"))?;
+        let mut index = FxHashMap::default();
+        for i in 0..archive.len() {
+            if let Ok(name) = archive.name_for_index(i).ok_or(()) {
+                index.insert(name.to_owned(), i);
+            }
+        }
+        let mut pack = Self {
+            archive: Mutex::new(archive),
+            index,
+            tex_cache: RwLock::new(FxHashMap::default()),
+            model_cache: RwLock::new(FxHashMap::default()),
+            bs_cache: RwLock::new(FxHashMap::default()),
+            baked_memo: RwLock::new(FxHashMap::default()),
+            clouds: None,
+            sun: None,
+        };
+        // Preload optional Minecraft clouds.png & sun.png if packed.
+        if let Some(raw) = pack.read_file("assets/minecraft/textures/environment/clouds.png")
+            && let Some(tex) = decode_png_raw(&raw, false)
+        {
+            let solid = tex.pix.iter().map(|p| p.a > 127).collect();
+            pack.clouds = Some(CloudPattern {
+                w: tex.w,
+                h: tex.h,
+                solid,
+            });
+        }
+        if let Some(raw) = pack.read_file("assets/minecraft/textures/environment/sun.png") {
+            pack.sun = decode_png_raw(&raw, false).map(Arc::new);
+        }
+        Ok(pack)
+    }
+
+    fn read_file(&self, name: &str) -> Option<Vec<u8>> {
+        let &idx = self.index.get(name)?;
+        let mut arch = self.archive.lock().ok()?;
+        let mut file = arch.by_index(idx).ok()?;
+        let mut buf = Vec::with_capacity(file.size().min(16 << 20) as usize);
+        file.read_to_end(&mut buf).ok()?;
+        Some(buf)
+    }
+
+    pub fn texture(&self, reference: &str) -> Option<Arc<TexImage>> {
+        let (ns, path) = split_ns(reference);
+        let key = format!("assets/{ns}/textures/{path}.png");
+        if let Some(cached) = self.tex_cache.read().ok()?.get(&key) {
+            return cached.clone();
+        }
+        let decoded = self
+            .read_file(&key)
+            .and_then(|raw| decode_png_raw(&raw, true))
+            .map(Arc::new);
+        if let Ok(mut w) = self.tex_cache.write() {
+            return w.entry(key).or_insert(decoded).clone();
+        }
+        decoded
+    }
+
+    fn blockstate(&self, ns: &str, name: &str) -> Option<Arc<RawBlockstate>> {
+        let key = format!("assets/{ns}/blockstates/{name}.json");
+        if let Some(cached) = self.bs_cache.read().ok()?.get(&key) {
+            return cached.clone();
+        }
+        let parsed = self
+            .read_file(&key)
+            .and_then(|raw| serde_json::from_slice::<RawBlockstate>(&raw).ok())
+            .map(Arc::new);
+        if let Ok(mut w) = self.bs_cache.write() {
+            return w.entry(key).or_insert(parsed).clone();
+        }
+        parsed
+    }
+
+    fn model(&self, reference: &str) -> Option<Arc<RawModel>> {
+        let (ns, path) = split_ns(reference);
+        let key = format!("assets/{ns}/models/{path}.json");
+        if let Some(cached) = self.model_cache.read().ok()?.get(&key) {
+            return cached.clone();
+        }
+        let parsed = self
+            .read_file(&key)
+            .and_then(|raw| serde_json::from_slice::<RawModel>(&raw).ok())
+            .map(Arc::new);
+        if let Ok(mut w) = self.model_cache.write() {
+            return w.entry(key).or_insert(parsed).clone();
+        }
+        parsed
+    }
+
+    pub fn resolve_model(
+        &self,
+        full_name: &str,
+        props: &BTreeMap<String, String>,
+        cache_key: &str,
+    ) -> Option<Arc<BakedModel>> {
+        if let Some(cached) = self.baked_memo.read().ok()?.get(cache_key) {
+            return cached.clone();
+        }
+        let built = self.build_baked_model(full_name, props).map(Arc::new);
+        if let Ok(mut w) = self.baked_memo.write() {
+            return w.entry(cache_key.to_owned()).or_insert(built).clone();
+        }
+        built
+    }
+
+    fn build_baked_model(
+        &self,
+        full_name: &str,
+        props: &BTreeMap<String, String>,
+    ) -> Option<BakedModel> {
+        let (ns, raw_name) = split_ns(full_name);
+        let clean_name = raw_name.strip_prefix("clip_").unwrap_or(raw_name);
+        let light_level = block_light_level(clean_name, props);
+        let is_emissive = light_level >= 10 || is_self_lit_block(clean_name, props);
+
+        if clean_name == "water" || clean_name == "lava" {
+            return self.build_fluid_model(clean_name, props);
+        }
+
+        let mut applies = Vec::new();
+        if let Some(bs) = self
+            .blockstate(ns, raw_name)
+            .or_else(|| self.blockstate(ns, clean_name))
+            .or_else(|| self.blockstate("minecraft", clean_name))
+        {
+            if !bs.variants.is_empty() {
+                if let Some(a) = pick_variant(&bs.variants, props) {
+                    applies.push(a);
+                }
+            } else if !bs.multipart.is_empty() {
+                for part in &bs.multipart {
+                    if match_when(part.when.as_ref(), props)
+                        && let Some(a) = decode_apply(&part.apply)
+                    {
+                        applies.push(a);
+                    }
+                }
+            }
+        }
+        if applies.is_empty() {
+            let direct = format!("{ns}:block/{clean_name}");
+            if self.model(&direct).is_some() {
+                applies.push(RawVariantApply {
+                    model: direct,
+                    x: 0,
+                    y: 0,
+                    uvlock: false,
+                });
+            }
+        }
+
+        let force_translucent = is_translucent_name(clean_name);
+        let mut elements = Vec::new();
+        let mut particle_tex: Option<Arc<TexImage>> = None;
+
+        for app in &applies {
+            let (raw_elems, textures) = self.resolve_model_chain(&app.model);
+            if particle_tex.is_none()
+                && let Some(p_ref) = textures.get("particle")
+            {
+                let resolved = resolve_tex_ref(p_ref, &textures);
+                if !resolved.is_empty() {
+                    particle_tex = self.texture(&resolved);
+                }
+            }
+            for re in &raw_elems {
+                if let Some(be) = self.bake_element(
+                    re,
+                    &textures,
+                    app.x,
+                    app.y,
+                    app.uvlock,
+                    clean_name,
+                    force_translucent,
+                    is_emissive,
+                ) {
+                    elements.push(be);
+                }
+            }
+        }
+
+        // Builtin/entity blocks (chests, signs, banners, beds, skulls, shulker boxes, pots)
+        // have no JSON `elements` in vanilla Minecraft; synthesize authentic geometry using their
+        // particle or real block texture so maps don't lose props.
+        if elements.is_empty() {
+            elements = self.build_builtin_entity_elements(clean_name, props, particle_tex);
+        }
+
+        if elements.is_empty() {
+            return None;
+        }
+
+        let mut is_full_cube = false;
+        let mut full_opaque = false;
+        let mut transparent = force_translucent;
+
+        for e in &elements {
+            for f in &e.faces {
+                if f.present && (f.translucent || f.tex.as_ref().is_some_and(|t| t.has_transparent))
+                {
+                    transparent = true;
+                }
+            }
+        }
+
+        if elements.len() == 1 && !elements[0].has_rot {
+            let b = &elements[0].box_aabb;
+            if approx_eq(b.min_x, 0.0)
+                && approx_eq(b.min_y, 0.0)
+                && approx_eq(b.min_z, 0.0)
+                && approx_eq(b.max_x, 1.0)
+                && approx_eq(b.max_y, 1.0)
+                && approx_eq(b.max_z, 1.0)
+            {
+                is_full_cube = true;
+                let all_present = elements[0].faces.iter().all(|f| f.present);
+                if all_present && !transparent {
+                    full_opaque = true;
+                }
+            }
+        }
+        if is_leaves_name(clean_name) {
+            full_opaque = false;
+            transparent = true;
+        }
+
+        Some(BakedModel {
+            elements,
+            full_opaque,
+            is_full_cube,
+            transparent,
+            is_water: false,
+            cull_same_neighbor: force_translucent,
+            light_level,
+        })
+    }
+
+    fn build_fluid_model(
+        &self,
+        name: &str,
+        props: &BTreeMap<String, String>,
+    ) -> Option<BakedModel> {
+        let is_water = name == "water";
+        let tex_ref = if is_water {
+            "minecraft:block/water_still"
+        } else {
+            "minecraft:block/lava_still"
+        };
+        let tex = self.texture(tex_ref)?;
+        let tint = if is_water {
+            [0.247, 0.463, 0.894] // plains water #3f76e4
+        } else {
+            [1.0, 1.0, 1.0]
+        };
+        // Flowing water/lava level 0..7 reduces height; level >= 8 is falling (full 1.0).
+        let level: i32 = props.get("level").and_then(|s| s.parse().ok()).unwrap_or(0);
+        let top_y = if level >= 8 {
+            1.0
+        } else {
+            ((8 - level).max(1) as f64 / 9.0).min(0.875)
+        };
+        let face = BakedFace {
+            present: true,
+            tex: Some(tex),
+            u0: 0.0,
+            v0: 0.0,
+            u1: 1.0,
+            v1: 1.0,
+            uv_rot: 0,
+            tint,
+            shade: is_water,
+            translucent: is_water,
+            emissive: !is_water,
+        };
+        let box_aabb = Aabb::new(0.0, 0.0, 0.0, 1.0, top_y, 1.0);
+        let elem = BakedElement {
+            box_aabb,
+            faces: std::array::from_fn(|_| face.clone()),
+            has_rot: false,
+            inv_mat: Affine3x4::IDENTITY,
+            fwd_rot: Mat3([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]),
+            bounds: box_aabb,
+        };
+        Some(BakedModel {
+            elements: vec![elem],
+            full_opaque: false,
+            is_full_cube: false,
+            transparent: is_water,
+            is_water,
+            cull_same_neighbor: true,
+            light_level: if is_water { 0 } else { 15 },
+        })
+    }
+
+    fn build_builtin_entity_elements(
+        &self,
+        name: &str,
+        props: &BTreeMap<String, String>,
+        particle_tex: Option<Arc<TexImage>>,
+    ) -> Vec<BakedElement> {
+        let facing = props.get("facing").map(String::as_str).unwrap_or("north");
+        let y_rot = match facing {
+            "south" => 180,
+            "west" => 270,
+            "east" => 90,
+            _ => 0,
+        };
+
+        let make_box = |from: [f64; 3], to: [f64; 3], tex: Arc<TexImage>, y_deg: i32| {
+            let mut b = Aabb::new(
+                from[0] / 16.0,
+                from[1] / 16.0,
+                from[2] / 16.0,
+                to[0] / 16.0,
+                to[1] / 16.0,
+                to[2] / 16.0,
+            );
+            let mut faces: [BakedFace; 6] = std::array::from_fn(|fi| {
+                let (u0, v0, u1, v1) = compute_face_uv(fi, from, to, None);
+                BakedFace {
+                    present: true,
+                    tex: Some(tex.clone()),
+                    u0,
+                    v0,
+                    u1,
+                    v1,
+                    uv_rot: 0,
+                    tint: [1.0, 1.0, 1.0],
+                    shade: true,
+                    translucent: tex.has_translucent,
+                    emissive: false,
+                }
+            });
+            if y_deg != 0 {
+                (b, faces) = rotate_axis_y90(b, faces, y_deg / 90, false);
+            }
+            BakedElement {
+                box_aabb: b,
+                faces,
+                has_rot: false,
+                inv_mat: Affine3x4::IDENTITY,
+                fwd_rot: Mat3([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]),
+                bounds: b,
+            }
+        };
+
+        if name.contains("chest") {
+            let tex = particle_tex
+                .or_else(|| self.texture("minecraft:block/oak_planks"))
+                .or_else(|| self.texture("minecraft:block/obsidian"));
+            if let Some(t) = tex {
+                return vec![make_box([1.0, 0.0, 1.0], [15.0, 14.0, 15.0], t, y_rot)];
+            }
+        } else if name.ends_with("_wall_sign") {
+            if let Some(t) = particle_tex.or_else(|| self.texture("minecraft:block/oak_planks")) {
+                return vec![make_box([0.0, 4.5, 14.0], [16.0, 12.5, 16.0], t, y_rot)];
+            }
+        } else if name.ends_with("_hanging_sign") {
+            if let Some(t) = particle_tex.or_else(|| self.texture("minecraft:block/oak_planks")) {
+                return vec![make_box([1.0, 0.0, 7.0], [15.0, 10.0, 9.0], t, y_rot)];
+            }
+        } else if name.ends_with("_sign") {
+            if let Some(t) = particle_tex.or_else(|| self.texture("minecraft:block/oak_planks")) {
+                return vec![
+                    make_box([7.0, 0.0, 7.0], [9.0, 9.0, 9.0], t.clone(), 0),
+                    make_box([0.0, 9.0, 7.0], [16.0, 16.0, 9.0], t, y_rot),
+                ];
+            }
+        } else if name.ends_with("_bed") {
+            let color = name.strip_suffix("_bed").unwrap_or("red");
+            let wool = self
+                .texture(&format!("minecraft:block/{color}_wool"))
+                .or(particle_tex);
+            if let Some(t) = wool {
+                return vec![make_box([0.0, 3.0, 0.0], [16.0, 9.0, 16.0], t, y_rot)];
+            }
+        } else if name.ends_with("_wall_banner") {
+            let color = name.strip_suffix("_wall_banner").unwrap_or("white");
+            if let Some(t) = self
+                .texture(&format!("minecraft:block/{color}_wool"))
+                .or(particle_tex)
+            {
+                return vec![make_box([1.0, 0.0, 14.5], [15.0, 16.0, 16.0], t, y_rot)];
+            }
+        } else if name.ends_with("_banner") {
+            let color = name.strip_suffix("_banner").unwrap_or("white");
+            if let Some(t) = self
+                .texture(&format!("minecraft:block/{color}_wool"))
+                .or(particle_tex)
+            {
+                return vec![make_box([1.0, 0.0, 7.25], [15.0, 16.0, 8.75], t, y_rot)];
+            }
+        } else if name.contains("shulker_box") {
+            let color = name.strip_suffix("_shulker_box").unwrap_or("purple");
+            if let Some(t) = self
+                .texture(&format!("minecraft:block/{color}_concrete"))
+                .or(particle_tex)
+            {
+                return vec![make_box([0.0, 0.0, 0.0], [16.0, 16.0, 16.0], t, 0)];
+            }
+        } else if name.ends_with("_head") || name.ends_with("_skull") {
+            if let Some(t) = particle_tex.or_else(|| self.texture("minecraft:block/soul_sand")) {
+                return vec![make_box([4.0, 0.0, 4.0], [12.0, 8.0, 12.0], t, y_rot)];
+            }
+        } else if name == "decorated_pot"
+            && let Some(t) = particle_tex.or_else(|| self.texture("minecraft:block/terracotta"))
+        {
+            return vec![make_box([1.0, 0.0, 1.0], [15.0, 16.0, 15.0], t, 0)];
+        }
+        Vec::new()
+    }
+
+    fn resolve_model_chain(&self, model_ref: &str) -> (Vec<RawElement>, FxHashMap<String, String>) {
+        let mut chain = Vec::new();
+        let mut cur = model_ref.to_owned();
+        for _ in 0..16 {
+            let Some(m) = self.model(&cur) else {
+                break;
+            };
+            let parent = m.parent.clone();
+            chain.push(m);
+            match parent {
+                Some(p) if !p.is_empty() && !p.starts_with("builtin/") => cur = p,
+                _ => break,
+            }
+        }
+        let mut textures = FxHashMap::default();
+        let mut elements = Vec::new();
+        // Walk from root parent down to leaf so child overrides textures and elements.
+        for m in chain.iter().rev() {
+            for (k, v) in &m.textures {
+                textures.insert(k.clone(), v.clone());
+            }
+            if !m.elements.is_empty() {
+                elements = m.elements.clone();
+            }
+        }
+        (elements, textures)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bake_element(
+        &self,
+        re: &RawElement,
+        textures: &FxHashMap<String, String>,
+        bs_x: i32,
+        bs_y: i32,
+        uvlock: bool,
+        short_name: &str,
+        force_translucent: bool,
+        emissive: bool,
+    ) -> Option<BakedElement> {
+        let mut x0 = re.from[0] / 16.0;
+        let mut y0 = re.from[1] / 16.0;
+        let mut z0 = re.from[2] / 16.0;
+        let mut x1 = re.to[0] / 16.0;
+        let mut y1 = re.to[1] / 16.0;
+        let mut z1 = re.to[2] / 16.0;
+        if x0 > x1 {
+            std::mem::swap(&mut x0, &mut x1);
+        }
+        if y0 > y1 {
+            std::mem::swap(&mut y0, &mut y1);
+        }
+        if z0 > z1 {
+            std::mem::swap(&mut z0, &mut z1);
+        }
+        const EPS: f64 = 1e-4;
+        if x1 - x0 < EPS {
+            x0 -= EPS * 0.5;
+            x1 += EPS * 0.5;
+        }
+        if y1 - y0 < EPS {
+            y0 -= EPS * 0.5;
+            y1 += EPS * 0.5;
+        }
+        if z1 - z0 < EPS {
+            z0 -= EPS * 0.5;
+            z1 += EPS * 0.5;
+        }
+
+        let elem_shade = re.shade.unwrap_or(true);
+        let mut faces: [BakedFace; 6] = Default::default();
+        let mut any_face = false;
+
+        for (fname, rf) in &re.faces {
+            let Some(fi) = face_index(fname) else {
+                continue;
+            };
+            let tex_ref = resolve_tex_ref(&rf.texture, textures);
+            if tex_ref.is_empty() {
+                continue;
+            }
+            let Some(tex) = self.texture(&tex_ref) else {
+                continue;
+            };
+            let (u0, v0, u1, v1) = compute_face_uv(fi, re.from, re.to, rf.uv.as_deref());
+            let tint = if rf.tintindex.is_some_and(|i| i >= 0) {
+                biome_tint_for(short_name)
+            } else {
+                [1.0, 1.0, 1.0]
+            };
+            let translucent = force_translucent || tex.has_translucent;
+            faces[fi] = BakedFace {
+                present: true,
+                tex: Some(tex),
+                u0,
+                v0,
+                u1,
+                v1,
+                uv_rot: rf.rotation.rem_euclid(360) as u16,
+                tint,
+                shade: elem_shade && !emissive,
+                translucent,
+                emissive,
+            };
+            any_face = true;
+        }
+        if !any_face {
+            return None;
+        }
+
+        let bs_x = bs_x.rem_euclid(360);
+        let bs_y = bs_y.rem_euclid(360);
+        let has_elem_rot = re.rotation.as_ref().is_some_and(|r| r.angle.abs() > 1e-4);
+
+        if !has_elem_rot {
+            let mut box_aabb = Aabb::new(x0, y0, z0, x1, y1, z1);
+            if bs_x != 0 {
+                (box_aabb, faces) = rotate_axis_x90(box_aabb, faces, bs_x / 90, uvlock);
+            }
+            if bs_y != 0 {
+                (box_aabb, faces) = rotate_axis_y90(box_aabb, faces, bs_y / 90, uvlock);
+            }
+            return Some(BakedElement {
+                box_aabb,
+                faces,
+                has_rot: false,
+                inv_mat: Affine3x4::IDENTITY,
+                fwd_rot: Mat3([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]),
+                bounds: box_aabb,
+            });
+        }
+
+        let rot = re.rotation.as_ref()?;
+        let m_elem = elem_rotation_mat(rot);
+        let m_bs = blockstate_y_mat(bs_y).mul(&blockstate_x_mat(bs_x));
+        let fwd = m_bs.mul(&m_elem);
+        let inv = fwd.invert()?;
+        let raw_box = Aabb::new(x0, y0, z0, x1, y1, z1);
+        let bounds = raw_box.transform(&fwd);
+        Some(BakedElement {
+            box_aabb: raw_box,
+            faces,
+            has_rot: true,
+            inv_mat: inv,
+            fwd_rot: Affine3x4::normal_matrix_from_inverse(&inv),
+            bounds,
+        })
+    }
+}
+
+// --- JSON schemas ---
+
+#[derive(Debug, Deserialize)]
+struct RawBlockstate {
+    #[serde(default)]
+    variants: FxHashMap<String, serde_json::Value>,
+    #[serde(default)]
+    multipart: Vec<RawMultipart>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawMultipart {
+    #[serde(default)]
+    when: Option<serde_json::Value>,
+    apply: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct RawVariantApply {
+    model: String,
+    #[serde(default)]
+    x: i32,
+    #[serde(default)]
+    y: i32,
+    #[serde(default)]
+    uvlock: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawModel {
+    #[serde(default)]
+    parent: Option<String>,
+    #[serde(default)]
+    textures: FxHashMap<String, String>,
+    #[serde(default)]
+    elements: Vec<RawElement>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct RawElement {
+    from: [f64; 3],
+    to: [f64; 3],
+    #[serde(default)]
+    rotation: Option<RawElemRotation>,
+    #[serde(default)]
+    shade: Option<bool>,
+    #[serde(default)]
+    faces: FxHashMap<String, RawElemFace>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct RawElemRotation {
+    origin: [f64; 3],
+    axis: String,
+    angle: f64,
+    #[serde(default)]
+    rescale: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct RawElemFace {
+    #[serde(default)]
+    uv: Option<Vec<f64>>,
+    texture: String,
+    #[serde(default)]
+    rotation: i32,
+    #[serde(default)]
+    tintindex: Option<i32>,
+}
+
+fn decode_apply(val: &serde_json::Value) -> Option<RawVariantApply> {
+    if let Some(arr) = val.as_array() {
+        arr.first()
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+    } else {
+        serde_json::from_value(val.clone()).ok()
+    }
+}
+
+fn pick_variant(
+    variants: &FxHashMap<String, serde_json::Value>,
+    props: &BTreeMap<String, String>,
+) -> Option<RawVariantApply> {
+    let mut best_score = -1isize;
+    let mut best_val: Option<&serde_json::Value> = None;
+    for (k, v) in variants {
+        if k.is_empty() {
+            if best_score < 0 {
+                best_score = 0;
+                best_val = Some(v);
+            }
+            continue;
+        }
+        let mut matched = true;
+        let mut count = 0isize;
+        for part in k.split(',') {
+            let Some((pk, pv)) = part.split_once('=') else {
+                matched = false;
+                break;
+            };
+            if props.get(pk).map(String::as_str) != Some(pv) {
+                matched = false;
+                break;
+            }
+            count += 1;
+        }
+        if matched && count > best_score {
+            best_score = count;
+            best_val = Some(v);
+        }
+    }
+    if let Some(v) = best_val {
+        return decode_apply(v);
+    }
+    // Fallback: pick first deterministically sorted variant key.
+    let mut keys: Vec<&String> = variants.keys().collect();
+    keys.sort();
+    keys.first().and_then(|k| decode_apply(&variants[*k]))
+}
+
+fn match_when(when: Option<&serde_json::Value>, props: &BTreeMap<String, String>) -> bool {
+    let Some(val) = when else {
+        return true;
+    };
+    let Some(obj) = val.as_object() else {
+        return true;
+    };
+    if let Some(or_list) = obj.get("OR").and_then(serde_json::Value::as_array) {
+        return or_list.iter().any(|sub| match_when(Some(sub), props));
+    }
+    if let Some(and_list) = obj.get("AND").and_then(serde_json::Value::as_array) {
+        return and_list.iter().all(|sub| match_when(Some(sub), props));
+    }
+    for (k, v) in obj {
+        if k == "OR" || k == "AND" {
+            continue;
+        }
+        let want = match v {
+            serde_json::Value::String(s) => s.clone(),
+            serde_json::Value::Bool(b) => b.to_string(),
+            serde_json::Value::Number(n) => n.to_string(),
+            _ => continue,
+        };
+        let got = props.get(k).map(String::as_str).unwrap_or("");
+        if !want.split('|').any(|alt| alt == got) {
+            return false;
+        }
+    }
+    true
+}
+
+fn resolve_tex_ref<'a>(mut reference: &'a str, textures: &'a FxHashMap<String, String>) -> String {
+    for _ in 0..16 {
+        if let Some(key) = reference.strip_prefix('#') {
+            let Some(next) = textures.get(key) else {
+                return String::new();
+            };
+            reference = next.as_str();
+        } else {
+            return reference.to_owned();
+        }
+    }
+    String::new()
+}
+
+pub fn split_ns(id: &str) -> (&str, &str) {
+    match id.split_once(':') {
+        Some((ns, path)) => (ns, path),
+        None => ("minecraft", id),
+    }
+}
+
+pub fn short_block_name(name: &str) -> &str {
+    name.rsplit_once(':').map_or(name, |(_, s)| s)
+}
+
+fn face_index(name: &str) -> Option<usize> {
+    match name {
+        "down" => Some(FACE_DOWN),
+        "up" => Some(FACE_UP),
+        "north" => Some(FACE_NORTH),
+        "south" => Some(FACE_SOUTH),
+        "west" => Some(FACE_WEST),
+        "east" => Some(FACE_EAST),
+        _ => None,
+    }
+}
+
+fn compute_face_uv(
+    fi: usize,
+    from: [f64; 3],
+    to: [f64; 3],
+    uv: Option<&[f64]>,
+) -> (f32, f32, f32, f32) {
+    if let Some(u) = uv
+        && u.len() == 4
+    {
+        return (
+            (u[0] / 16.0) as f32,
+            (u[1] / 16.0) as f32,
+            (u[2] / 16.0) as f32,
+            (u[3] / 16.0) as f32,
+        );
+    }
+    let (u0, v0, u1, v1) = match fi {
+        FACE_DOWN => (from[0], 16.0 - to[2], to[0], 16.0 - from[2]),
+        FACE_UP => (from[0], from[2], to[0], to[2]),
+        FACE_NORTH => (16.0 - to[0], 16.0 - to[1], 16.0 - from[0], 16.0 - from[1]),
+        FACE_SOUTH => (from[0], 16.0 - to[1], to[0], 16.0 - from[1]),
+        FACE_WEST => (from[2], 16.0 - to[1], to[2], 16.0 - from[1]),
+        FACE_EAST => (16.0 - to[2], 16.0 - to[1], 16.0 - from[2], 16.0 - from[1]),
+        _ => (0.0, 0.0, 16.0, 16.0),
+    };
+    (
+        (u0 / 16.0) as f32,
+        (v0 / 16.0) as f32,
+        (u1 / 16.0) as f32,
+        (v1 / 16.0) as f32,
+    )
+}
+
+fn rotate_axis_x90(
+    mut b: Aabb,
+    mut f: [BakedFace; 6],
+    steps: i32,
+    uvlock: bool,
+) -> (Aabb, [BakedFace; 6]) {
+    for _ in 0..steps.rem_euclid(4) {
+        b = Aabb::new(
+            b.min_x,
+            b.min_z,
+            1.0 - b.max_y,
+            b.max_x,
+            b.max_z,
+            1.0 - b.min_y,
+        );
+        let mut nf: [BakedFace; 6] = Default::default();
+        nf[FACE_NORTH] = f[FACE_UP].clone();
+        nf[FACE_DOWN] = f[FACE_NORTH].clone();
+        nf[FACE_SOUTH] = f[FACE_DOWN].clone();
+        nf[FACE_UP] = f[FACE_SOUTH].clone();
+        nf[FACE_WEST] = f[FACE_WEST].clone();
+        nf[FACE_EAST] = f[FACE_EAST].clone();
+        if !uvlock {
+            nf[FACE_WEST].uv_rot = (nf[FACE_WEST].uv_rot + 270) % 360;
+            nf[FACE_EAST].uv_rot = (nf[FACE_EAST].uv_rot + 90) % 360;
+            nf[FACE_NORTH].uv_rot = (nf[FACE_NORTH].uv_rot + 180) % 360;
+            nf[FACE_DOWN].uv_rot = (nf[FACE_DOWN].uv_rot + 180) % 360;
+        }
+        f = nf;
+    }
+    (b, f)
+}
+
+fn rotate_axis_y90(
+    mut b: Aabb,
+    mut f: [BakedFace; 6],
+    steps: i32,
+    uvlock: bool,
+) -> (Aabb, [BakedFace; 6]) {
+    for _ in 0..steps.rem_euclid(4) {
+        b = Aabb::new(
+            1.0 - b.max_z,
+            b.min_y,
+            b.min_x,
+            1.0 - b.min_z,
+            b.max_y,
+            b.max_x,
+        );
+        let mut nf: [BakedFace; 6] = Default::default();
+        nf[FACE_EAST] = f[FACE_NORTH].clone();
+        nf[FACE_SOUTH] = f[FACE_EAST].clone();
+        nf[FACE_WEST] = f[FACE_SOUTH].clone();
+        nf[FACE_NORTH] = f[FACE_WEST].clone();
+        nf[FACE_UP] = f[FACE_UP].clone();
+        nf[FACE_DOWN] = f[FACE_DOWN].clone();
+        if !uvlock {
+            nf[FACE_UP].uv_rot = (nf[FACE_UP].uv_rot + 90) % 360;
+            nf[FACE_DOWN].uv_rot = (nf[FACE_DOWN].uv_rot + 270) % 360;
+        }
+        f = nf;
+    }
+    (b, f)
+}
+
+fn blockstate_x_mat(deg: i32) -> Affine3x4 {
+    let steps = deg.rem_euclid(360) / 90;
+    let mut m = Affine3x4::IDENTITY;
+    // (x', y', z') = (x, z, 1 - y)
+    let step = Affine3x4([
+        1.0, 0.0, 0.0, 0.0, //
+        0.0, 0.0, 1.0, 0.0, //
+        0.0, -1.0, 0.0, 1.0,
+    ]);
+    for _ in 0..steps {
+        m = step.mul(&m);
+    }
+    m
+}
+
+fn blockstate_y_mat(deg: i32) -> Affine3x4 {
+    let steps = deg.rem_euclid(360) / 90;
+    let mut m = Affine3x4::IDENTITY;
+    // (x', y', z') = (1 - z, y, x)
+    let step = Affine3x4([
+        0.0, 0.0, -1.0, 1.0, //
+        0.0, 1.0, 0.0, 0.0, //
+        1.0, 0.0, 0.0, 0.0,
+    ]);
+    for _ in 0..steps {
+        m = step.mul(&m);
+    }
+    m
+}
+
+fn elem_rotation_mat(rot: &RawElemRotation) -> Affine3x4 {
+    let (px, py, pz) = (
+        rot.origin[0] / 16.0,
+        rot.origin[1] / 16.0,
+        rot.origin[2] / 16.0,
+    );
+    let rad = rot.angle.to_radians();
+    let (co, si) = (rad.cos(), rad.sin());
+    let scale = if rot.rescale && co.abs() > 1e-4 {
+        1.0 / co.abs()
+    } else {
+        1.0
+    };
+    let (r, s) = match rot.axis.as_str() {
+        "x" => (
+            Affine3x4([
+                1.0, 0.0, 0.0, 0.0, //
+                0.0, co, -si, 0.0, //
+                0.0, si, co, 0.0,
+            ]),
+            Affine3x4::scale(1.0, scale, scale),
+        ),
+        "y" => (
+            Affine3x4([
+                co, 0.0, si, 0.0, //
+                0.0, 1.0, 0.0, 0.0, //
+                -si, 0.0, co, 0.0,
+            ]),
+            Affine3x4::scale(scale, 1.0, scale),
+        ),
+        "z" => (
+            Affine3x4([
+                co, -si, 0.0, 0.0, //
+                si, co, 0.0, 0.0, //
+                0.0, 0.0, 1.0, 0.0,
+            ]),
+            Affine3x4::scale(scale, scale, 1.0),
+        ),
+        _ => (Affine3x4::IDENTITY, Affine3x4::IDENTITY),
+    };
+    Affine3x4::translation(px, py, pz)
+        .mul(&s)
+        .mul(&r)
+        .mul(&Affine3x4::translation(-px, -py, -pz))
+}
+
+fn decode_png_raw(raw: &[u8], crop_animated_strip: bool) -> Option<TexImage> {
+    let mut dec = png::Decoder::new(Cursor::new(raw));
+    dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = dec.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let w = info.width as usize;
+    let mut h = info.height as usize;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    if crop_animated_strip && h > w && h.is_multiple_of(w) {
+        h = w;
+    }
+    let bytes = &buf[..info.buffer_size()];
+    let mut pix = Vec::with_capacity(w * h);
+    let mut has_transparent = false;
+    let mut has_translucent = false;
+
+    match info.color_type {
+        png::ColorType::Rgba => {
+            for chunk in bytes.chunks_exact(4).take(w * h) {
+                let a = chunk[3];
+                if a < 250 {
+                    has_transparent = true;
+                    if a > 12 {
+                        has_translucent = true;
+                    }
+                }
+                pix.push(Texel {
+                    r: chunk[0],
+                    g: chunk[1],
+                    b: chunk[2],
+                    a,
+                });
+            }
+        }
+        png::ColorType::Rgb => {
+            for chunk in bytes.chunks_exact(3).take(w * h) {
+                pix.push(Texel {
+                    r: chunk[0],
+                    g: chunk[1],
+                    b: chunk[2],
+                    a: 255,
+                });
+            }
+        }
+        png::ColorType::GrayscaleAlpha => {
+            for chunk in bytes.chunks_exact(2).take(w * h) {
+                let a = chunk[1];
+                if a < 250 {
+                    has_transparent = true;
+                    if a > 12 {
+                        has_translucent = true;
+                    }
+                }
+                pix.push(Texel {
+                    r: chunk[0],
+                    g: chunk[0],
+                    b: chunk[0],
+                    a,
+                });
+            }
+        }
+        png::ColorType::Grayscale => {
+            for &g in bytes.iter().take(w * h) {
+                pix.push(Texel {
+                    r: g,
+                    g,
+                    b: g,
+                    a: 255,
+                });
+            }
+        }
+        png::ColorType::Indexed => return None,
+    }
+    if pix.len() < w * h {
+        return None;
+    }
+    Some(TexImage {
+        w,
+        h,
+        pix,
+        has_transparent,
+        has_translucent,
+    })
+}
+
+fn approx_eq(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1e-3
+}
+
+pub fn is_air_or_invisible(short: &str) -> bool {
+    matches!(
+        short,
+        "" | "air"
+            | "cave_air"
+            | "void_air"
+            | "barrier"
+            | "light"
+            | "structure_void"
+            | "moving_piston"
+    )
+}
+
+pub fn is_leaves_name(short: &str) -> bool {
+    short.contains("leaves")
+}
+
+fn is_translucent_name(short: &str) -> bool {
+    short == "water"
+        || short == "ice"
+        || short == "frosted_ice"
+        || short == "slime_block"
+        || short == "honey_block"
+        || short.contains("stained_glass")
+        || short == "tinted_glass"
+        || short == "nether_portal"
+}
+
+fn biome_tint_for(short: &str) -> [f32; 3] {
+    // Vanilla plains biome defaults (Minecraft 1.21.1 BiomeColors / BlockColors).
+    match short {
+        "birch_leaves" => [0.502, 0.655, 0.333],  // #80a755
+        "spruce_leaves" => [0.380, 0.600, 0.380], // #619961
+        "lily_pad" => [0.125, 0.502, 0.188],      // #208030
+        "water" | "water_cauldron" | "bubble_column" => [0.247, 0.463, 0.894], // #3f76e4
+        "redstone_wire" => [0.75, 0.08, 0.04],
+        s if s.contains("leaves") || s.contains("vine") => [0.467, 0.671, 0.184], // #77ab2f
+        s if s.contains("grass")
+            || s.contains("fern")
+            || s.contains("sugar_cane")
+            || s.contains("moss") =>
+        {
+            [0.569, 0.741, 0.349] // #91bd59 plains grass
+        }
+        _ => [0.569, 0.741, 0.349],
+    }
+}
+
+pub fn block_light_level(short: &str, props: &BTreeMap<String, String>) -> u8 {
+    let lit = props.get("lit").map(String::as_str);
+    if matches!(
+        short,
+        "redstone_lamp"
+            | "furnace"
+            | "blast_furnace"
+            | "smoker"
+            | "campfire"
+            | "soul_campfire"
+            | "candle"
+    ) || short.ends_with("_candle")
+        || short.contains("copper_bulb")
+    {
+        if lit != Some("true") {
+            return 0;
+        }
+        return match short {
+            "soul_campfire" => 10,
+            s if s.contains("candle") => 9,
+            s if s.contains("furnace") || s == "smoker" => 13,
+            _ => 15,
+        };
+    }
+    match short {
+        "glowstone"
+        | "sea_lantern"
+        | "shroomlight"
+        | "ochre_froglight"
+        | "verdant_froglight"
+        | "pearlescent_froglight"
+        | "jack_o_lantern"
+        | "lantern"
+        | "beacon"
+        | "lava"
+        | "fire"
+        | "conduit"
+        | "end_gateway"
+        | "end_portal" => 15,
+        "torch" | "wall_torch" | "end_rod" | "glow_berries" => 14,
+        "soul_lantern" | "soul_torch" | "soul_wall_torch" | "soul_fire" => 10,
+        "crying_obsidian" | "respawn_anchor" => 10,
+        "redstone_torch" | "redstone_wall_torch" | "glow_lichen" => 7,
+        "amethyst_cluster" | "magma_block" => 5,
+        s if s.contains("lamp") || s.contains("light_bulb") || s.contains("fluorescent") => 15,
+        s if s.contains("lantern") || s.contains("neon") || s.contains("glow") => 14,
+        _ => 0,
+    }
+}
+
+fn is_self_lit_block(short: &str, props: &BTreeMap<String, String>) -> bool {
+    block_light_level(short, props) >= 12
+}
