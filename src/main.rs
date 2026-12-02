@@ -102,11 +102,17 @@ fn run_oneshot(args: &[String]) -> ExitCode {
         fov: 75.0,
         width: 1280,
         height: 720,
+        night_vision: false,
     };
 
     let mut i = 0;
     while i < args.len() {
         let key = args[i].as_str();
+        if key == "--night-vision" {
+            cam.night_vision = true;
+            i += 1;
+            continue;
+        }
         let next = args.get(i + 1).map(String::as_str);
         match (key, next) {
             ("--assets", Some(v)) => assets_path = Some(PathBuf::from(v)),
@@ -199,7 +205,7 @@ fn print_usage() {
            mc-render [worker] [--assets <render-assets.zip>]\n\
                Persistent JSON-lines stdio worker (reads MC_RENDER_ASSETS / CP_RENDER_ASSETS / /assets/render-assets.zip).\n\
            mc-render render --world <map.zip|dir> --out <out.png> [--assets <render-assets.zip>]\n\
-               [--x 0 --y 72 --z 0 --yaw 0 --pitch 0 --fov 75 --width 1280 --height 720]",
+               [--x 0 --y 72 --z 0 --yaw 0 --pitch 0 --fov 75 --width 1280 --height 720 --night-vision]",
         env!("CARGO_PKG_VERSION")
     );
 }

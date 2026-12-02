@@ -29,6 +29,8 @@ pub struct Camera {
     pub width: u32,
     #[serde(default = "default_height")]
     pub height: u32,
+    #[serde(default, rename = "nightVision")]
+    pub night_vision: bool,
 }
 
 fn default_fov() -> f64 {
@@ -141,6 +143,23 @@ fn minecraft_lightmap() -> &'static [[Rgb; 16]; 16] {
     })
 }
 
+/// Night-vision lightmap: lifts dark interiors to a readable floor (`sky >= 13`)
+/// while preserving Mojang directional face shading, warm block light, and vertex AO.
+fn minecraft_night_vision_lightmap() -> &'static [[Rgb; 16]; 16] {
+    static LUT: OnceLock<[[Rgb; 16]; 16]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let base = minecraft_lightmap();
+        let mut lut = [[Rgb::default(); 16]; 16];
+        for (s, row) in lut.iter_mut().enumerate() {
+            let eff_s = s.max(13);
+            for (b, cell) in row.iter_mut().enumerate() {
+                *cell = base[eff_s][b];
+            }
+        }
+        lut
+    })
+}
+
 struct CamBasis {
     ox: f64,
     oy: f64,
@@ -221,7 +240,11 @@ pub fn render_png(
     let h = cam.height as usize;
     let cb = CamBasis::from_camera(cam);
     let clouds = assets.and_then(|a| a.clouds.as_ref());
-    let _ = minecraft_lightmap();
+    let lut = if cam.night_vision {
+        minecraft_night_vision_lightmap()
+    } else {
+        minecraft_lightmap()
+    };
 
     // Pass 1: primary pixel-center rays in parallel across scanlines.
     let mut colors = vec![Rgb::default(); w * h];
@@ -236,7 +259,7 @@ pub fn render_png(
             for px in 0..w {
                 let u = 2.0 * (px as f64 + 0.5) / w as f64 - 1.0;
                 let (dx, dy, dz) = cb.ray_dir(u, v);
-                let (c, m) = trace_ray(scene, clouds, cb.ox, cb.oy, cb.oz, dx, dy, dz);
+                let (c, m) = trace_ray(scene, clouds, lut, cb.ox, cb.oy, cb.oz, dx, dy, dz);
                 col_row[px] = c;
                 meta_row[px] = m;
             }
@@ -261,7 +284,8 @@ pub fn render_png(
                         let u = 2.0 * (px as f64 + 0.5 + ox) / w as f64 - 1.0;
                         let v = 1.0 - 2.0 * (py as f64 + 0.5 + oy) / h as f64;
                         let (dx, dy, dz) = cb.ray_dir(u, v);
-                        let (sc, _) = trace_ray(scene, clouds, cb.ox, cb.oy, cb.oz, dx, dy, dz);
+                        let (sc, _) =
+                            trace_ray(scene, clouds, lut, cb.ox, cb.oy, cb.oz, dx, dy, dz);
                         r += sc.r;
                         g += sc.g;
                         b += sc.b;
@@ -356,6 +380,7 @@ struct ModelHit {
 fn trace_ray(
     w: &WorldScene,
     clouds: Option<&CloudPattern>,
+    lut: &[[Rgb; 16]; 16],
     ox: f64,
     oy: f64,
     oz: f64,
@@ -545,6 +570,7 @@ fn trace_ray(
                 let use_ao = !is_disp && w.defs[id as usize].opaque;
                 let col = shade_hit(
                     w,
+                    lut,
                     vx,
                     vy,
                     vz,
@@ -1105,6 +1131,7 @@ fn intersect_element_faces(
 #[allow(clippy::too_many_arguments)]
 fn shade_hit(
     w: &WorldScene,
+    lut: &[[Rgb; 16]; 16],
     vx: i32,
     vy: i32,
     vz: i32,
@@ -1139,11 +1166,10 @@ fn shade_hit(
         1.00
     };
 
-    let lut = minecraft_lightmap();
     let lit = if let Some((sk, bl)) = brightness_override {
         lut[sk.min(15) as usize][bl.min(15) as usize]
     } else if use_ao {
-        smooth_minecraft_light(w, vx, vy, vz, h.in_x, h.in_y, h.in_z, h.u, h.v)
+        smooth_minecraft_light(w, lut, vx, vy, vz, h.in_x, h.in_y, h.in_z, h.u, h.v)
     } else {
         let sx = (hx + h.nx * 0.15).floor() as i32;
         let sy = (hy + h.ny * 0.15).floor() as i32;
@@ -1193,6 +1219,7 @@ fn shade_hit(
 #[allow(clippy::too_many_arguments)]
 fn smooth_minecraft_light(
     w: &WorldScene,
+    lut: &[[Rgb; 16]; 16],
     vx: i32,
     vy: i32,
     vz: i32,
@@ -1211,7 +1238,6 @@ fn smooth_minecraft_light(
         (1, 0, 0, 0, 1, 0)
     };
 
-    let lut = minecraft_lightmap();
     let (base_sky, base_blk, _) = w.light_at(px, py, pz);
     const AO_CURVE: [f32; 4] = [1.00, 0.80, 0.60, 0.40];
 

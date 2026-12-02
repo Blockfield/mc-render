@@ -293,6 +293,7 @@ fn renders_synthetic_world_with_assets_display_water_and_light() {
             fov: 70.0,
             width: 160,
             height: 90,
+            night_vision: false,
         },
     )
     .unwrap();
@@ -367,6 +368,107 @@ fn stdio_worker_protocol_roundtrip_and_error_recovery() {
 
     assert_eq!(lines[2]["id"], "shot-2");
     assert_eq!(lines[2]["ok"], true);
+
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[test]
+fn night_vision_brightens_unlit_interior() {
+    // Build a completely sealed stone room (x=2..12, y=64..70, z=2..12) with zero lights.
+    let mut nbt = Vec::new();
+    nbt_tag_header(&mut nbt, 10, "");
+    nbt_tag_header(&mut nbt, 3, "xPos");
+    nbt.extend_from_slice(&0i32.to_be_bytes());
+    nbt_tag_header(&mut nbt, 3, "zPos");
+    nbt.extend_from_slice(&0i32.to_be_bytes());
+    nbt_tag_header(&mut nbt, 9, "sections");
+    nbt.push(10);
+    nbt.extend_from_slice(&1i32.to_be_bytes());
+    {
+        nbt_tag_header(&mut nbt, 1, "Y");
+        nbt.push(4);
+        nbt_tag_header(&mut nbt, 10, "block_states");
+        {
+            nbt_tag_header(&mut nbt, 9, "palette");
+            nbt.push(10);
+            nbt.extend_from_slice(&2i32.to_be_bytes());
+            for name in ["minecraft:air", "minecraft:stone"] {
+                nbt_tag_header(&mut nbt, 8, "Name");
+                nbt_write_str(&mut nbt, name);
+                nbt.push(0);
+            }
+            let mut blocks = [0u16; 4096];
+            for ly in 0..=6 {
+                for z in 2..=12 {
+                    for x in 2..=12 {
+                        let boundary = ly == 0 || ly == 6 || x == 2 || x == 12 || z == 2 || z == 12;
+                        if boundary {
+                            blocks[(ly << 8) | (z << 4) | x] = 1;
+                        }
+                    }
+                }
+            }
+            nbt_tag_header(&mut nbt, 12, "data");
+            nbt.extend_from_slice(&256i32.to_be_bytes());
+            for chunk16 in blocks.as_chunks::<16>().0 {
+                let mut word = 0u64;
+                for (k, &v) in chunk16.iter().enumerate() {
+                    word |= ((v as u64) & 0xf) << (k * 4);
+                }
+                nbt.extend_from_slice(&(word as i64).to_be_bytes());
+            }
+            nbt.push(0);
+        }
+        nbt.push(0);
+    }
+    nbt.push(0);
+    let region_mca = make_single_chunk_mca(&nbt);
+
+    let tmp = std::env::temp_dir().join(format!("mc_render_nv_{}_{}.zip", std::process::id(), 3));
+    let mut zw = ZipWriter::new(std::fs::File::create(&tmp).unwrap());
+    zw.start_file("region/r.0.0.mca", SimpleFileOptions::default())
+        .unwrap();
+    zw.write_all(&region_mca).unwrap();
+    zw.finish().unwrap();
+
+    let assets = AssetPack::from_bytes(build_test_assets_zip()).unwrap();
+    let input = format!(
+        "{}\n{}\n",
+        serde_json::json!({
+            "id": "dark",
+            "packagePath": tmp.to_string_lossy(),
+            "camera": {"x": 7.0, "y": 66.5, "z": 5.0, "yaw": 0.0, "pitch": 0.0, "width": 96, "height": 64, "nightVision": false}
+        }),
+        serde_json::json!({
+            "id": "lit",
+            "packagePath": tmp.to_string_lossy(),
+            "camera": {"x": 7.0, "y": 66.5, "z": 5.0, "yaw": 0.0, "pitch": 0.0, "width": 96, "height": 64, "nightVision": true}
+        }),
+    );
+    let mut out = Vec::new();
+    run_stdio_loop(Cursor::new(input.as_bytes()), &mut out, Some(&assets)).unwrap();
+    let lines: Vec<serde_json::Value> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+
+    let mean_luma = |b64: &str| -> f64 {
+        let png_bytes = STANDARD.decode(b64).unwrap();
+        let dec = png::Decoder::new(Cursor::new(&png_bytes));
+        let mut reader = dec.read_info().unwrap();
+        let mut pixels = vec![0u8; reader.output_buffer_size()];
+        reader.next_frame(&mut pixels).unwrap();
+        let sum: f64 = pixels.iter().map(|&b| f64::from(b)).sum();
+        sum / pixels.len() as f64
+    };
+    let dark_luma = mean_luma(lines[0]["pngBase64"].as_str().unwrap());
+    let lit_luma = mean_luma(lines[1]["pngBase64"].as_str().unwrap());
+    assert!(
+        dark_luma < 35.0 && lit_luma > dark_luma * 3.0,
+        "expected nightVision to brighten dark room: dark={dark_luma:.1} lit={lit_luma:.1}"
+    );
 
     let _ = std::fs::remove_file(&tmp);
 }
