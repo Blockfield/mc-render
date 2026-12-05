@@ -12,14 +12,16 @@ use rustc_hash::FxHashMap;
 use zip::ZipArchive;
 
 use crate::assets::{
-    AssetPack, BakedModel, FACE_DOWN, FACE_EAST, FACE_NORTH, FACE_SOUTH, FACE_UP, FACE_WEST, Texel,
-    block_light_level, is_air_or_invisible, is_leaves_name, short_block_name,
+    AssetPack, BakedElement, BakedFace, BakedModel, FACE_DOWN, FACE_EAST, FACE_NORTH, FACE_SOUTH,
+    FACE_UP, FACE_WEST, TexImage, Texel, block_light_level, is_air_or_invisible, is_leaves_name,
+    short_block_name,
 };
 use crate::math::{Aabb, Affine3x4, Mat3, floor_div16};
 use crate::nbt::{
     MAX_REGION_BYTES, MAX_SCENE_NBT, NbtBudget, NbtValue, decode_packed_indices, parse_region,
     parse_region_coords,
 };
+use crate::text::{self, FONT_SCALE};
 
 const MAX_SCENE_CHUNKS: usize = 16_384;
 const MAX_CACHE_WORLDS: usize = 4;
@@ -44,6 +46,12 @@ pub struct DisplayEntity {
     pub model: Option<Arc<BakedModel>>,
     pub fallback_color: Texel,
     pub brightness_override: Option<(u8, u8)>, // (sky, block) when NBT specifies `brightness`
+    pub billboard: u8,                         // 0 fixed, 1 vertical, 2 horizontal, 3 center
+    pub anchor: [f64; 3],
+    pub yaw: f64,
+    pub pitch: f64,
+    pub tail: Affine3x4, // entity `transformation` + display/context + centering
+    pub see_through: bool,
 }
 
 #[derive(Debug)]
@@ -116,6 +124,7 @@ pub struct WorldScene {
     pub min_z: i32,
     pub max_z: i32,
     pub has_data: bool,
+    pub overlays: Vec<DisplayEntity>, // see-through text displays, composited over everything
 }
 
 impl WorldScene {
@@ -141,6 +150,7 @@ impl WorldScene {
             min_z: 0,
             max_z: 0,
             has_data: false,
+            overlays: Vec::new(),
         }
     }
 
@@ -868,31 +878,9 @@ fn ingest_entity_chunk(
             let Some(eid) = em.get("id").and_then(NbtValue::as_str) else {
                 continue;
             };
-            if short_block_name(eid) != "block_display" {
+            let kind = short_block_name(eid);
+            if !matches!(kind, "block_display" | "item_display" | "text_display") {
                 continue;
-            }
-            let Some(bs) = em.get("block_state").and_then(NbtValue::as_compound) else {
-                continue;
-            };
-            let Some(raw_name) = bs.get("Name").and_then(NbtValue::as_str) else {
-                continue;
-            };
-            let full_name = if raw_name.contains(':') {
-                raw_name.to_owned()
-            } else {
-                format!("minecraft:{raw_name}")
-            };
-            let short = short_block_name(&full_name);
-            if is_air_or_invisible(short) {
-                continue;
-            }
-            let mut props = BTreeMap::new();
-            if let Some(pr) = bs.get("Properties").and_then(NbtValue::as_compound) {
-                for (k, v) in pr {
-                    if let Some(sv) = v.as_str() {
-                        props.insert(k.clone(), sv.to_owned());
-                    }
-                }
             }
             let Some(pos) = em.get("Pos").and_then(NbtValue::as_list) else {
                 continue;
@@ -928,65 +916,145 @@ fn ingest_entity_chunk(
                             .clamp(0, 15) as u8;
                         (sk, bl)
                     });
+            let billboard = parse_billboard(em.get("billboard"));
+            let see_through = em
+                .get("see_through")
+                .and_then(NbtValue::as_i32)
+                .unwrap_or(0)
+                != 0;
+            let base = entity_base(px, py, pz, yaw, pitch);
+            let tail_nbt = parse_transformation_tail(em.get("transformation"));
+            let anchor = [px, py, pz];
 
-            let fwd = parse_display_transform(px, py, pz, yaw, pitch, em.get("transformation"));
-            let Some(inv) = fwd.invert() else {
-                continue;
-            };
-
-            let cache_key = canonical_block_key(&full_name, &props);
-            let model = assets.and_then(|ap| ap.resolve_model(&full_name, &props, &cache_key));
-            let local_bounds = match &model {
-                Some(m) if !m.elements.is_empty() => m
-                    .elements
-                    .iter()
-                    .skip(1)
-                    .fold(m.elements[0].bounds, |acc, e| acc.union(e.bounds)),
-                _ => Aabb::UNIT,
-            };
-            let world_bounds = local_bounds.transform(&fwd);
-            if world_bounds.max_x - world_bounds.min_x > 32.0
-                || world_bounds.max_y - world_bounds.min_y > 32.0
-                || world_bounds.max_z - world_bounds.min_z > 32.0
-            {
-                continue;
-            }
-            let fwd_rot = Affine3x4::normal_matrix_from_inverse(&inv);
-            let de = DisplayEntity {
-                bounds: world_bounds,
-                inv_mat: inv,
-                fwd_rot,
-                model,
-                fallback_color: fallback_color_for(short),
-                brightness_override,
-            };
-
-            let c_min_x = floor_div16(world_bounds.min_x.floor() as i32);
-            let c_max_x = floor_div16(world_bounds.max_x.floor() as i32);
-            let c_min_z = floor_div16(world_bounds.min_z.floor() as i32);
-            let c_max_z = floor_div16(world_bounds.max_z.floor() as i32);
-            for dcz in c_min_z..=c_max_z {
-                for dcx in c_min_x..=c_max_x {
-                    let ch = scene.chunks.entry((dcx, dcz)).or_default();
-                    if ch.displays.len() < 512 {
-                        ch.displays.push(de.clone());
+            match kind {
+                "block_display" => {
+                    let Some(bs) = em.get("block_state").and_then(NbtValue::as_compound) else {
+                        continue;
+                    };
+                    let Some(raw_name) = bs.get("Name").and_then(NbtValue::as_str) else {
+                        continue;
+                    };
+                    let full_name = if raw_name.contains(':') {
+                        raw_name.to_owned()
+                    } else {
+                        format!("minecraft:{raw_name}")
+                    };
+                    let short = short_block_name(&full_name);
+                    if is_air_or_invisible(short) {
+                        continue;
+                    }
+                    let mut props = BTreeMap::new();
+                    if let Some(pr) = bs.get("Properties").and_then(NbtValue::as_compound) {
+                        for (k, v) in pr {
+                            if let Some(sv) = v.as_str() {
+                                props.insert(k.clone(), sv.to_owned());
+                            }
+                        }
+                    }
+                    let cache_key = canonical_block_key(&full_name, &props);
+                    let model =
+                        assets.and_then(|ap| ap.resolve_model(&full_name, &props, &cache_key));
+                    push_display(
+                        scene,
+                        &base,
+                        tail_nbt,
+                        Affine3x4::IDENTITY,
+                        model,
+                        fallback_color_for(short),
+                        brightness_override,
+                        billboard,
+                        anchor,
+                        yaw,
+                        pitch,
+                        see_through,
+                    );
+                }
+                "item_display" => {
+                    let id = em
+                        .get("item")
+                        .and_then(NbtValue::as_compound)
+                        .and_then(|m| m.get("id"))
+                        .and_then(NbtValue::as_str);
+                    let Some(id) = id else { continue };
+                    let full = if id.contains(':') {
+                        id.to_owned()
+                    } else {
+                        format!("minecraft:{id}")
+                    };
+                    let short = short_block_name(&full);
+                    let mode = em
+                        .get("item_display")
+                        .and_then(NbtValue::as_str)
+                        .unwrap_or("none");
+                    // Vanilla renders the item centred at the entity position (unlike
+                    // block_display, whose geometry corner sits at Pos).
+                    let center = Affine3x4::translation(-0.5, -0.5, -0.5);
+                    if let Some(baked) = assets.and_then(|ap| ap.resolve_item(&full)) {
+                        let extra = baked.display_matrix(mode).mul(&center);
+                        push_display(
+                            scene,
+                            &base,
+                            tail_nbt,
+                            extra,
+                            Some(baked.model.clone()),
+                            fallback_color_for(short),
+                            brightness_override,
+                            billboard,
+                            anchor,
+                            yaw,
+                            pitch,
+                            see_through,
+                        );
+                    } else {
+                        push_display(
+                            scene,
+                            &base,
+                            tail_nbt,
+                            center,
+                            None,
+                            fallback_color_for(short),
+                            brightness_override,
+                            billboard,
+                            anchor,
+                            yaw,
+                            pitch,
+                            see_through,
+                        );
                     }
                 }
+                "text_display" => {
+                    let Some((model, _)) = bake_text_display(assets, em) else {
+                        continue;
+                    };
+                    push_display(
+                        scene,
+                        &base,
+                        tail_nbt,
+                        Affine3x4::IDENTITY,
+                        Some(Arc::new(model)),
+                        Texel {
+                            r: 255,
+                            g: 255,
+                            b: 255,
+                            a: 255,
+                        },
+                        brightness_override,
+                        billboard,
+                        anchor,
+                        yaw,
+                        pitch,
+                        see_through,
+                    );
+                }
+                _ => {}
             }
         }
     }
 }
 
-/// Builds Minecraft 1.21 `DisplayRenderer` world-space affine matrix:
-/// `Translate(Pos) * RotY(-yaw) * RotX(pitch) * Transform`.
-fn parse_display_transform(
-    px: f64,
-    py: f64,
-    pz: f64,
-    yaw_deg: f64,
-    pitch_deg: f64,
-    raw: Option<&NbtValue>,
-) -> Affine3x4 {
+/// Entity position/orientation part of the 1.21 `DisplayRenderer` matrix:
+/// `Translate(Pos) * RotY(-yaw) * RotX(pitch)`.
+fn entity_base(px: f64, py: f64, pz: f64, yaw_deg: f64, pitch_deg: f64) -> Affine3x4 {
     let mut base = Affine3x4::translation(px, py, pz);
     if yaw_deg.abs() > 1e-4 {
         base = base.mul(&Affine3x4::from_axis_angle(
@@ -1004,8 +1072,28 @@ fn parse_display_transform(
             pitch_deg.to_radians(),
         ));
     }
+    base
+}
+
+/// Builds Minecraft 1.21 `DisplayRenderer` world-space affine matrix:
+/// `Translate(Pos) * RotY(-yaw) * RotX(pitch) * Transform`.
+#[cfg(test)]
+fn parse_display_transform(
+    px: f64,
+    py: f64,
+    pz: f64,
+    yaw_deg: f64,
+    pitch_deg: f64,
+    raw: Option<&NbtValue>,
+) -> Affine3x4 {
+    entity_base(px, py, pz, yaw_deg, pitch_deg).mul(&parse_transformation_tail(raw))
+}
+
+/// Entity `transformation` NBT (translation + quaternion rotations + scale),
+/// or the raw 16-float matrix form.
+fn parse_transformation_tail(raw: Option<&NbtValue>) -> Affine3x4 {
     let Some(raw) = raw else {
-        return base;
+        return Affine3x4::IDENTITY;
     };
     if let Some(list) = raw.as_list()
         && list.len() == 16
@@ -1014,10 +1102,10 @@ fn parse_display_transform(
         for (dst, src) in m.iter_mut().zip(list.iter().take(12)) {
             *dst = src.as_f64().unwrap_or(0.0);
         }
-        return base.mul(&Affine3x4(m));
+        return Affine3x4(m);
     }
     let Some(tr) = raw.as_compound() else {
-        return base;
+        return Affine3x4::IDENTITY;
     };
     let (tx, ty, tz) = match tr.get("translation").and_then(NbtValue::as_list) {
         Some(tl) if tl.len() == 3 => (
@@ -1040,11 +1128,274 @@ fn parse_display_transform(
     };
     let left_r = parse_nbt_rotation(tr.get("left_rotation"));
     let right_r = parse_nbt_rotation(tr.get("right_rotation"));
-    let local = Affine3x4::translation(tx, ty, tz)
+    Affine3x4::translation(tx, ty, tz)
         .mul(&left_r)
         .mul(&Affine3x4::scale(sx, sy, sz))
-        .mul(&right_r);
-    base.mul(&local)
+        .mul(&right_r)
+}
+
+fn parse_billboard(raw: Option<&NbtValue>) -> u8 {
+    match raw {
+        Some(NbtValue::String(s)) => match s.as_str() {
+            "vertical" => 1,
+            "horizontal" => 2,
+            "center" => 3,
+            _ => 0,
+        },
+        Some(v) => match v.as_i32() {
+            Some(1) => 1,
+            Some(2) => 2,
+            Some(3) => 3,
+            _ => 0,
+        },
+        None => 0,
+    }
+}
+
+/// Composes `base * tail_nbt * extra`, derives bounds (conservative sphere for
+/// billboards, whose orientation is camera-dependent), and files the entity
+/// into every overlapped chunk plus the see-through overlay list.
+#[allow(clippy::too_many_arguments)]
+fn push_display(
+    scene: &mut WorldScene,
+    base: &Affine3x4,
+    tail_nbt: Affine3x4,
+    extra: Affine3x4,
+    model: Option<Arc<BakedModel>>,
+    fallback_color: Texel,
+    brightness_override: Option<(u8, u8)>,
+    billboard: u8,
+    anchor: [f64; 3],
+    yaw: f64,
+    pitch: f64,
+    see_through: bool,
+) {
+    let tail = tail_nbt.mul(&extra);
+    let fwd = base.mul(&tail);
+    let Some(inv) = fwd.invert() else {
+        return;
+    };
+    let local_bounds = match &model {
+        Some(m) if !m.elements.is_empty() => m
+            .elements
+            .iter()
+            .skip(1)
+            .fold(m.elements[0].bounds, |acc, e| acc.union(e.bounds)),
+        _ => Aabb::UNIT,
+    };
+    let world_fixed = local_bounds.transform(&fwd);
+    if world_fixed.max_x - world_fixed.min_x > 32.0
+        || world_fixed.max_y - world_fixed.min_y > 32.0
+        || world_fixed.max_z - world_fixed.min_z > 32.0
+    {
+        return;
+    }
+    // Billboards rotate about the anchor per shot: bound the whole sphere.
+    let bounds = if billboard == 0 {
+        world_fixed
+    } else {
+        let corners = [
+            (world_fixed.min_x, world_fixed.min_y, world_fixed.min_z),
+            (world_fixed.min_x, world_fixed.min_y, world_fixed.max_z),
+            (world_fixed.min_x, world_fixed.max_y, world_fixed.min_z),
+            (world_fixed.min_x, world_fixed.max_y, world_fixed.max_z),
+            (world_fixed.max_x, world_fixed.min_y, world_fixed.min_z),
+            (world_fixed.max_x, world_fixed.min_y, world_fixed.max_z),
+            (world_fixed.max_x, world_fixed.max_y, world_fixed.min_z),
+            (world_fixed.max_x, world_fixed.max_y, world_fixed.max_z),
+        ];
+        let mut r = 0.0f64;
+        for (x, y, z) in corners {
+            let d = ((x - anchor[0]).powi(2) + (y - anchor[1]).powi(2) + (z - anchor[2]).powi(2))
+                .sqrt();
+            r = r.max(d);
+        }
+        Aabb::new(
+            anchor[0] - r,
+            anchor[1] - r,
+            anchor[2] - r,
+            anchor[0] + r,
+            anchor[1] + r,
+            anchor[2] + r,
+        )
+    };
+    let fwd_rot = Affine3x4::normal_matrix_from_inverse(&inv);
+    let de = DisplayEntity {
+        bounds,
+        inv_mat: inv,
+        fwd_rot,
+        model,
+        fallback_color,
+        brightness_override,
+        billboard,
+        anchor,
+        yaw,
+        pitch,
+        tail,
+        see_through,
+    };
+
+    let c_min_x = floor_div16(bounds.min_x.floor() as i32);
+    let c_max_x = floor_div16(bounds.max_x.floor() as i32);
+    let c_min_z = floor_div16(bounds.min_z.floor() as i32);
+    let c_max_z = floor_div16(bounds.max_z.floor() as i32);
+    for dcz in c_min_z..=c_max_z {
+        for dcx in c_min_x..=c_max_x {
+            let ch = scene.chunks.entry((dcx, dcz)).or_default();
+            if ch.displays.len() < 512 {
+                ch.displays.push(de.clone());
+            }
+        }
+    }
+    if see_through && scene.overlays.len() < 512 {
+        scene.overlays.push(de);
+    }
+}
+
+/// Bakes a `text_display` entity: vanilla font shaping at 1/40 block per font
+/// pixel, origin at the text-block centre, background quad behind the ink.
+fn bake_text_display(
+    assets: Option<&AssetPack>,
+    em: &FxHashMap<String, NbtValue>,
+) -> Option<(BakedModel, bool)> {
+    let raw = em.get("text").and_then(NbtValue::as_str).unwrap_or("");
+    let line_width = em
+        .get("line_width")
+        .and_then(NbtValue::as_f64)
+        .unwrap_or(200.0) as f32;
+    let alignment = em
+        .get("alignment")
+        .and_then(NbtValue::as_str)
+        .unwrap_or("center");
+    let mut bg = em
+        .get("background")
+        .and_then(NbtValue::as_i32)
+        .unwrap_or(0x4000_0000) as u32;
+    if em
+        .get("default_background")
+        .and_then(NbtValue::as_i32)
+        .unwrap_or(0)
+        != 0
+    {
+        bg = 0x4000_0000;
+    }
+    let mut opacity = em
+        .get("text_opacity")
+        .and_then(NbtValue::as_i32)
+        .unwrap_or(255)
+        .clamp(-1, 255);
+    if opacity < 0 {
+        opacity = 255;
+    }
+    let shadow = em.get("shadow").and_then(NbtValue::as_i32).unwrap_or(0) != 0;
+    let see_through = em
+        .get("see_through")
+        .and_then(NbtValue::as_i32)
+        .unwrap_or(0)
+        != 0;
+    let font = assets?.font()?;
+    let baked = text::bake_text(
+        font.as_ref(),
+        raw,
+        line_width,
+        alignment,
+        opacity as u8,
+        shadow,
+    );
+    let s = FONT_SCALE;
+    let mut elements = Vec::new();
+    let has_ink = baked.tex.pix.iter().any(|t| t.a > 12);
+    if has_ink && baked.width_px > 0.0 && baked.height_px > 0.0 {
+        let hw = baked.width_px as f64 * s / 2.0;
+        let hh = baked.height_px as f64 * s / 2.0;
+        let bb = Aabb::new(-hw, -hh, -0.0002, hw, hh, 0.0002);
+        let tex = Arc::new(baked.tex);
+        let bg_a = tex.has_translucent;
+        let u1 = baked.width_px / tex.w as f32;
+        let v1 = baked.height_px / tex.h as f32;
+        let mut faces: [BakedFace; 6] = Default::default();
+        for fi in [FACE_SOUTH, FACE_NORTH] {
+            faces[fi] = BakedFace {
+                present: true,
+                tex: Some(tex.clone()),
+                u0: 0.0,
+                v0: 0.0,
+                u1,
+                v1,
+                uv_rot: 0,
+                tint: [1.0, 1.0, 1.0],
+                shade: false,
+                translucent: bg_a,
+                emissive: false,
+            };
+        }
+        elements.push(BakedElement {
+            box_aabb: bb,
+            faces,
+            has_rot: false,
+            inv_mat: Affine3x4::IDENTITY,
+            fwd_rot: Mat3([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]),
+            bounds: bb,
+        });
+    }
+    let bg_a = ((bg >> 24) & 0xFF) as u8;
+    if bg_a > 12 {
+        let pad = text::BACKGROUND_PAD_PX as f64 * s;
+        let hw = baked.width_px as f64 * s / 2.0 + pad;
+        let hh = baked.height_px as f64 * s / 2.0 + pad;
+        let bb = Aabb::new(-hw, -hh, -0.0012, hw, hh, -0.0004);
+        let solid = Arc::new(TexImage {
+            w: 1,
+            h: 1,
+            pix: vec![Texel {
+                r: ((bg >> 16) & 0xFF) as u8,
+                g: ((bg >> 8) & 0xFF) as u8,
+                b: (bg & 0xFF) as u8,
+                a: bg_a,
+            }],
+            has_transparent: bg_a < 250,
+            has_translucent: bg_a < 250,
+        });
+        let mut faces: [BakedFace; 6] = Default::default();
+        for face in faces.iter_mut() {
+            *face = BakedFace {
+                present: true,
+                tex: Some(solid.clone()),
+                u0: 0.0,
+                v0: 0.0,
+                u1: 1.0,
+                v1: 1.0,
+                uv_rot: 0,
+                tint: [1.0, 1.0, 1.0],
+                shade: false,
+                translucent: bg_a < 250,
+                emissive: false,
+            };
+        }
+        elements.push(BakedElement {
+            box_aabb: bb,
+            faces,
+            has_rot: false,
+            inv_mat: Affine3x4::IDENTITY,
+            fwd_rot: Mat3([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]),
+            bounds: bb,
+        });
+    }
+    if elements.is_empty() {
+        return None;
+    }
+    Some((
+        BakedModel {
+            elements,
+            full_opaque: false,
+            is_full_cube: false,
+            transparent: true,
+            is_water: false,
+            cull_same_neighbor: false,
+            light_level: 0,
+        },
+        see_through,
+    ))
 }
 
 fn parse_nbt_rotation(raw: Option<&NbtValue>) -> Affine3x4 {
@@ -1185,5 +1536,50 @@ pub fn normal_to_face(nx: i32, ny: i32, nz: i32) -> usize {
         FACE_WEST
     } else {
         FACE_EAST
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_transform_matches_vanilla_translate_roty_rotx_order() {
+        // Translate(Pos) * RotY(-yaw) * RotX(pitch) * identity transformation.
+        let m = parse_display_transform(5.0, 66.0, 8.0, 30.0, 0.0, None);
+        let (x, y, z) = m.apply_point(0.0, 0.0, 0.0);
+        assert!((x - 5.0).abs() < 1e-9 && (y - 66.0).abs() < 1e-9 && (z - 8.0).abs() < 1e-9);
+        // Local +Z (block corner axis) rotates toward +X for positive yaw.
+        let (x1, _, z1) = m.apply_point(0.0, 0.0, 1.0);
+        assert!(
+            (x1 - (5.0 - 0.5)).abs() < 1e-9,
+            "yaw 30 must swing +Z toward -X: {x1}"
+        );
+        assert!(
+            (z1 - (8.0 + 0.8660254)).abs() < 1e-6,
+            "yaw 30 keeps +Z mostly south: {z1}"
+        );
+    }
+
+    #[test]
+    fn billboard_strings_and_ints_map_to_modes() {
+        assert_eq!(
+            parse_billboard(Some(&NbtValue::String("fixed".to_owned()))),
+            0
+        );
+        assert_eq!(
+            parse_billboard(Some(&NbtValue::String("vertical".to_owned()))),
+            1
+        );
+        assert_eq!(
+            parse_billboard(Some(&NbtValue::String("horizontal".to_owned()))),
+            2
+        );
+        assert_eq!(
+            parse_billboard(Some(&NbtValue::String("center".to_owned()))),
+            3
+        );
+        assert_eq!(parse_billboard(Some(&NbtValue::Int(3))), 3);
+        assert_eq!(parse_billboard(None), 0);
     }
 }

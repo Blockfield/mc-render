@@ -1,6 +1,6 @@
 [package]
 name = "mc-render"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 description = "Fast headless Rust 3D renderer for Minecraft 1.21+ Anvil worlds using real block models and textures"

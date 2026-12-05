@@ -7,7 +7,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::assets::{AssetPack, BakedElement, BakedModel, CloudPattern, Texel};
-use crate::math::{Aabb, floor_div16, safe_inv};
+use crate::math::{Aabb, Affine3x4, Mat3, floor_div16, safe_inv};
 use crate::world::{BlockDef, DisplayEntity, WorldScene, normal_to_face};
 
 const MAX_RAY_DIST: f64 = 256.0;
@@ -358,6 +358,9 @@ fn is_edge_pixel(
     false
 }
 
+/// A see-through overlay intersection: (t, hit, brightness override).
+type OverlayHit = (f64, ModelHit, Option<(u8, u8)>);
+
 #[derive(Debug, Clone, Copy, Default)]
 struct ModelHit {
     hit: bool,
@@ -462,6 +465,9 @@ fn trace_ray(
             let mut disp_bright: Option<(u8, u8)> = None;
             if !ch.displays.is_empty() {
                 for de in &ch.displays {
+                    if de.see_through {
+                        continue; // composited over everything in the overlay pass below
+                    }
                     if !de.bounds.hit_ray(
                         ox,
                         oy,
@@ -632,6 +638,50 @@ fn trace_ray(
         accum.g += transmittance * sky.g;
         accum.b += transmittance * sky.b;
     }
+    // See-through text displays ignore depth: nearest-wins blend over the frame.
+    if !w.overlays.is_empty() {
+        let mut hits: Vec<OverlayHit> = Vec::new();
+        for de in &w.overlays {
+            if !de
+                .bounds
+                .hit_ray(ox, oy, oz, inv_x, inv_y, inv_z, 0.0, t_end)
+            {
+                continue;
+            }
+            let h = intersect_display(de, ox, oy, oz, dx, dy, dz, 0.0, t_end);
+            if h.hit {
+                hits.push((h.t, h, de.brightness_override));
+            }
+        }
+        hits.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        for (_, h, bright) in hits {
+            let hx = ox + dx * h.t;
+            let hy = oy + dy * h.t;
+            let hz = oz + dz * h.t;
+            let col = shade_hit(
+                w,
+                lut,
+                hx.floor() as i32,
+                hy.floor() as i32,
+                hz.floor() as i32,
+                &h,
+                false,
+                bright,
+                hx,
+                hy,
+                hz,
+                sky,
+            );
+            let alpha = if h.translucent {
+                (f32::from(h.sample.a) / 255.0).clamp(0.18, 0.92)
+            } else {
+                1.0
+            };
+            accum.r = col.r * alpha + accum.r * (1.0 - alpha);
+            accum.g = col.g * alpha + accum.g * (1.0 - alpha);
+            accum.b = col.b * alpha + accum.b * (1.0 - alpha);
+        }
+    }
     (accum, first_meta)
 }
 
@@ -753,6 +803,39 @@ fn intersect_fallback_cube(
     }
 }
 
+/// Camera-facing rotation for non-fixed `billboard` displays, matching vanilla
+/// `DisplayRenderer`: vertical yaws to the camera, horizontal pitches to it,
+/// center does both. `None` means fixed (use the baked matrices).
+fn billboard_matrices(de: &DisplayEntity, ox: f64, oy: f64, oz: f64) -> Option<(Affine3x4, Mat3)> {
+    if de.billboard == 0 {
+        return None;
+    }
+    let dx = ox - de.anchor[0];
+    let dy = oy - de.anchor[1];
+    let dz = oz - de.anchor[2];
+    let theta = dx.atan2(dz);
+    let len = dx.hypot(dy).hypot(dz).max(1e-6);
+    let p_cam = (-dy / len).asin();
+    let rot_yaw = Affine3x4::from_axis_angle(0.0, 1.0, 0.0, theta);
+    let rot = match de.billboard {
+        1 => rot_yaw.mul(&Affine3x4::from_axis_angle(
+            1.0,
+            0.0,
+            0.0,
+            de.pitch.to_radians(),
+        )),
+        2 => Affine3x4::from_axis_angle(0.0, 1.0, 0.0, (-de.yaw).to_radians())
+            .mul(&Affine3x4::from_axis_angle(1.0, 0.0, 0.0, p_cam)),
+        _ => rot_yaw.mul(&Affine3x4::from_axis_angle(1.0, 0.0, 0.0, p_cam)),
+    };
+    let fwd = Affine3x4::translation(de.anchor[0], de.anchor[1], de.anchor[2])
+        .mul(&rot)
+        .mul(&de.tail);
+    let inv = fwd.invert()?;
+    let fwd_rot = Affine3x4::normal_matrix_from_inverse(&inv);
+    Some((inv, fwd_rot))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn intersect_display(
     de: &DisplayEntity,
@@ -765,8 +848,12 @@ fn intersect_display(
     t_min: f64,
     t_max: f64,
 ) -> ModelHit {
-    let (lox, loy, loz) = de.inv_mat.apply_point(ox, oy, oz);
-    let (ldx, ldy, ldz) = de.inv_mat.apply_dir(dx, dy, dz);
+    let (inv, fwd_rot) = match billboard_matrices(de, ox, oy, oz) {
+        Some((inv, fr)) => (inv, fr),
+        None => (de.inv_mat, de.fwd_rot),
+    };
+    let (lox, loy, loz) = inv.apply_point(ox, oy, oz);
+    let (ldx, ldy, ldz) = inv.apply_dir(dx, dy, dz);
     let inv_x = safe_inv(ldx);
     let inv_y = safe_inv(ldy);
     let inv_z = safe_inv(ldz);
@@ -793,7 +880,7 @@ fn intersect_display(
     if !h.hit {
         return h;
     }
-    let (wnx, wny, wnz) = de.fwd_rot.apply_normal(h.nx, h.ny, h.nz);
+    let (wnx, wny, wnz) = fwd_rot.apply_normal(h.nx, h.ny, h.nz);
     let (in_x, in_y, in_z) = dominant_axis_normal(wnx, wny, wnz);
     h.nx = wnx;
     h.ny = wny;

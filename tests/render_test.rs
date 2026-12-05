@@ -472,3 +472,314 @@ fn night_vision_brightens_unlit_interior() {
 
     let _ = std::fs::remove_file(&tmp);
 }
+
+fn nbt_tag_int(out: &mut Vec<u8>, name: &str, v: i32) {
+    nbt_tag_header(out, 3, name);
+    out.extend_from_slice(&v.to_be_bytes());
+}
+
+fn nbt_tag_byte(out: &mut Vec<u8>, name: &str, v: i8) {
+    nbt_tag_header(out, 1, name);
+    out.push(v as u8);
+}
+
+fn nbt_tag_string(out: &mut Vec<u8>, name: &str, s: &str) {
+    nbt_tag_header(out, 8, name);
+    nbt_write_str(out, s);
+}
+
+fn nbt_doubles(out: &mut Vec<u8>, name: &str, vals: &[f64]) {
+    nbt_tag_header(out, 9, name);
+    out.push(6);
+    out.extend_from_slice(&(vals.len() as i32).to_be_bytes());
+    for v in vals {
+        out.extend_from_slice(&v.to_be_bytes());
+    }
+}
+
+fn make_font_png() -> Vec<u8> {
+    // 128x8: cell 0 all white (glyph 'A'), rest transparent.
+    let mut out = Vec::new();
+    let mut enc = png::Encoder::new(&mut out, 128, 8);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    let mut w = enc.write_header().unwrap();
+    let mut data = vec![0u8; 128 * 8 * 4];
+    for y in 0..8 {
+        for x in 0..8 {
+            let o = (y * 128 + x) * 4;
+            data[o..o + 4].copy_from_slice(&[255, 255, 255, 255]);
+        }
+    }
+    w.write_image_data(&data).unwrap();
+    drop(w);
+    out
+}
+
+fn build_display_assets_zip() -> Vec<u8> {
+    let mut buf = Cursor::new(Vec::new());
+    let mut zw = ZipWriter::new(&mut buf);
+    let opts = SimpleFileOptions::default();
+    let files: &[(&str, Vec<u8>)] = &[
+        (
+            "assets/minecraft/blockstates/stone.json",
+            br#"{"variants":{"":{"model":"minecraft:block/stone"}}}"#.to_vec(),
+        ),
+        (
+            "assets/minecraft/models/block/cube_all.json",
+            br##"{"elements":[{"from":[0,0,0],"to":[16,16,16],"faces":{
+                "down":{"texture":"#all"},"up":{"texture":"#all"},
+                "north":{"texture":"#all"},"south":{"texture":"#all"},
+                "west":{"texture":"#all"},"east":{"texture":"#all"}}}]}"##
+                .to_vec(),
+        ),
+        (
+            "assets/minecraft/models/block/stone.json",
+            br#"{"parent":"minecraft:block/cube_all","textures":{"all":"minecraft:block/stone"}}"#
+                .to_vec(),
+        ),
+        (
+            "assets/minecraft/models/item/stone.json",
+            br#"{"parent":"minecraft:block/stone"}"#.to_vec(),
+        ),
+        (
+            "assets/minecraft/models/item/apple.json",
+            br#"{"parent":"minecraft:item/generated","textures":{"layer0":"minecraft:item/apple"}}"#
+                .to_vec(),
+        ),
+        (
+            "assets/minecraft/models/item/generated.json",
+            br#"{"parent":"builtin/generated","display":{"fixed":{"rotation":[0,180,0],"scale":[1,1,1]}}}"#
+                .to_vec(),
+        ),
+        (
+            "assets/minecraft/textures/block/stone.png",
+            make_solid_png(128, 128, 128, 255),
+        ),
+        (
+            "assets/minecraft/textures/item/apple.png",
+            make_solid_png(220, 30, 30, 255),
+        ),
+        (
+            "assets/minecraft/font/default.json",
+            br#"{"providers":[{"type":"reference","id":"minecraft:include/test"}]}"#.to_vec(),
+        ),
+        (
+            "assets/minecraft/font/include/test.json",
+            br#"{"providers":[
+                {"type":"space","advances":{" ":4}},
+                {"type":"bitmap","file":"minecraft:font/test.png","ascent":7,
+                 "chars":["A               "] }
+            ]}"#
+            .to_vec(),
+        ),
+        ("assets/minecraft/textures/font/test.png", make_font_png()),
+    ];
+    for (name, data) in files {
+        zw.start_file(*name, opts).unwrap();
+        zw.write_all(data).unwrap();
+    }
+    zw.finish().unwrap();
+    buf.into_inner()
+}
+
+fn build_display_world_zip(path: &PathBuf, with_text: bool) {
+    // Flat stone floor at y=64 (section Y=4, ly=0) + three displays at y~66.
+    let mut nbt = Vec::new();
+    nbt_tag_header(&mut nbt, 10, "");
+    nbt_tag_header(&mut nbt, 3, "xPos");
+    nbt.extend_from_slice(&0i32.to_be_bytes());
+    nbt_tag_header(&mut nbt, 3, "zPos");
+    nbt.extend_from_slice(&0i32.to_be_bytes());
+    nbt_tag_header(&mut nbt, 9, "sections");
+    nbt.push(10);
+    nbt.extend_from_slice(&1i32.to_be_bytes());
+    {
+        nbt_tag_header(&mut nbt, 1, "Y");
+        nbt.push(4);
+        nbt_tag_header(&mut nbt, 10, "block_states");
+        {
+            nbt_tag_header(&mut nbt, 9, "palette");
+            nbt.push(10);
+            nbt.extend_from_slice(&2i32.to_be_bytes());
+            for name in ["minecraft:air", "minecraft:stone"] {
+                nbt_tag_header(&mut nbt, 8, "Name");
+                nbt_write_str(&mut nbt, name);
+                nbt.push(0);
+            }
+            let mut blocks = [0u16; 4096];
+            for z in 0..16 {
+                for x in 0..16 {
+                    blocks[(z << 4) | x] = 1;
+                }
+            }
+            nbt_tag_header(&mut nbt, 12, "data");
+            nbt.extend_from_slice(&256i32.to_be_bytes());
+            for chunk16 in blocks.as_chunks::<16>().0 {
+                let mut word = 0u64;
+                for (k, &v) in chunk16.iter().enumerate() {
+                    word |= ((v as u64) & 0xf) << (k * 4);
+                }
+                nbt.extend_from_slice(&(word as i64).to_be_bytes());
+            }
+            nbt.push(0);
+        }
+        nbt.push(0);
+    }
+    nbt.push(0);
+    let region_mca = make_single_chunk_mca(&nbt);
+
+    let mut ent = Vec::new();
+    nbt_tag_header(&mut ent, 10, "");
+    nbt_tag_header(&mut ent, 9, "Entities");
+    ent.push(10);
+    ent.extend_from_slice(&2i32.to_be_bytes());
+    {
+        // item_display: stone, mode none, at (5.0, 66.0, 8.0).
+        nbt_tag_string(&mut ent, "id", "minecraft:item_display");
+        nbt_doubles(&mut ent, "Pos", &[5.0, 66.0, 8.0]);
+        nbt_tag_header(&mut ent, 10, "item");
+        nbt_tag_string(&mut ent, "id", "minecraft:stone");
+        ent.push(0);
+        nbt_tag_string(&mut ent, "item_display", "none");
+        ent.push(0);
+    }
+    {
+        // text_display "A" with opaque red background at (7.0, 66.0, 8.0).
+        nbt_tag_string(&mut ent, "id", "minecraft:text_display");
+        nbt_doubles(&mut ent, "Pos", &[7.0, 66.0, 8.0]);
+        if with_text {
+            nbt_tag_string(&mut ent, "text", r#"{"text":"A"}"#);
+        } else {
+            nbt_tag_string(&mut ent, "text", r#"{"text":""}"#);
+        }
+        nbt_tag_string(&mut ent, "alignment", "center");
+        nbt_tag_int(&mut ent, "background", 0xFF20_1010u32 as i32);
+        nbt_tag_byte(&mut ent, "shadow", 0);
+        ent.push(0);
+    }
+    ent.push(0);
+    let ent_mca = make_single_chunk_mca(&ent);
+
+    let file = std::fs::File::create(path).unwrap();
+    let mut zw = ZipWriter::new(file);
+    let opts = SimpleFileOptions::default();
+    zw.start_file("world/region/r.0.0.mca", opts).unwrap();
+    zw.write_all(&region_mca).unwrap();
+    zw.start_file("world/entities/r.0.0.mca", opts).unwrap();
+    zw.write_all(&ent_mca).unwrap();
+    zw.finish().unwrap();
+}
+
+#[test]
+fn item_display_resolves_models_and_centers_geometry() {
+    let assets = AssetPack::from_bytes(build_display_assets_zip()).unwrap();
+    // Block-item: stone resolves through minecraft:block/stone with no display map.
+    let stone = assets.resolve_item("minecraft:stone").unwrap();
+    assert!(!stone.model.elements.is_empty());
+    assert!(stone.display.is_empty());
+    assert_eq!(
+        stone.display_matrix("none").0,
+        mc_render::assets::euler_xyz(0.0, 0.0, 0.0).0
+    );
+    // Generated item: apple extrudes the layer sprite; fixed mode is RotY(180).
+    let apple = assets.resolve_item("minecraft:apple").unwrap();
+    assert!(!apple.model.elements.is_empty());
+    let fixed = apple.display_matrix("fixed");
+    let (x, _, z) = mc_render::math::Affine3x4(fixed.0).apply_point(1.0, 0.0, 0.0);
+    assert!(
+        (x + 1.0).abs() < 1e-9 && z.abs() < 1e-9,
+        "fixed must flip X: ({x},{z})"
+    );
+    // Mode none is identity even when the map has other modes.
+    let (nx, _, nz) = apple.display_matrix("none").apply_point(1.0, 0.0, 0.0);
+    assert!((nx - 1.0).abs() < 1e-9 && nz.abs() < 1e-9);
+}
+
+#[test]
+fn font_reference_chain_loads_bitmap_and_space() {
+    let assets = AssetPack::from_bytes(build_display_assets_zip()).unwrap();
+    let font = assets.font().unwrap();
+    assert!(font.glyphs.contains_key(&'A'));
+    assert_eq!(font.spaces.get(&' '), Some(&4.0));
+    assert_eq!(font.glyphs.get(&'A').unwrap().advance, 8.0);
+}
+
+#[test]
+fn text_bake_measures_wrap_and_alignment() {
+    let assets = AssetPack::from_bytes(build_display_assets_zip()).unwrap();
+    let font = assets.font().unwrap();
+    let one = mc_render::text::bake_text(
+        font.as_ref(),
+        r#"{"text":"A"}"#,
+        200.0,
+        "center",
+        255,
+        false,
+    );
+    assert_eq!(one.width_px, 8.0);
+    assert_eq!(one.height_px, mc_render::text::LINE_HEIGHT_PX);
+    assert!(one.tex.pix.iter().any(|t| t.a > 12));
+    // "A A" at line_width 10 wraps: space does not fit, second A moves down.
+    let two =
+        mc_render::text::bake_text(font.as_ref(), r#"{"text":"A A"}"#, 10.0, "left", 255, false);
+    assert_eq!(two.height_px, 2.0 * mc_render::text::LINE_HEIGHT_PX);
+}
+
+#[test]
+fn displays_ingest_and_text_changes_the_shot() {
+    let assets = AssetPack::from_bytes(build_display_assets_zip()).unwrap();
+    let with = std::env::temp_dir().join(format!("mc_render_disp_on_{}.zip", std::process::id()));
+    let without =
+        std::env::temp_dir().join(format!("mc_render_disp_off_{}.zip", std::process::id()));
+    build_display_world_zip(&with, true);
+    build_display_world_zip(&without, false);
+
+    let scene = load_world(&with, Some(&assets)).unwrap();
+    let chunk = scene.chunks.get(&(0, 0)).unwrap();
+    assert!(chunk.displays.len() >= 2, "item + text displays ingested");
+
+    // Item geometry is centred at the entity position (unlike block corners).
+    let item = chunk
+        .displays
+        .iter()
+        .find(|d| (d.anchor[0] - 5.0).abs() < 1e-9)
+        .expect("item display present");
+    let cx = (item.bounds.min_x + item.bounds.max_x) / 2.0;
+    let cy = (item.bounds.min_y + item.bounds.max_y) / 2.0;
+    let cz = (item.bounds.min_z + item.bounds.max_z) / 2.0;
+    for (c, p) in [(cx, 5.0), (cy, 66.0), (cz, 8.0)] {
+        assert!(
+            (c - p).abs() < 1e-6,
+            "item centred at Pos: got ({cx},{cy},{cz})"
+        );
+    }
+
+    let cam = Camera {
+        x: 6.0,
+        y: 66.1,
+        z: 3.0,
+        yaw: 0.0,
+        pitch: 0.0,
+        fov: 70.0,
+        width: 160,
+        height: 90,
+        night_vision: false,
+    };
+    let a = render_png(
+        &load_world(&with, Some(&assets)).unwrap(),
+        Some(&assets),
+        cam,
+    )
+    .unwrap();
+    let b = render_png(
+        &load_world(&without, Some(&assets)).unwrap(),
+        Some(&assets),
+        cam,
+    )
+    .unwrap();
+    assert_ne!(a, b, "text display must change the rendered shot");
+
+    let _ = std::fs::remove_file(&with);
+    let _ = std::fs::remove_file(&without);
+}

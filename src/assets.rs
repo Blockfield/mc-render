@@ -30,7 +30,7 @@ pub struct Texel {
     pub a: u8,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct TexImage {
     pub w: usize,
     pub h: usize,
@@ -155,6 +155,46 @@ pub struct BakedModel {
     pub light_level: u8,
 }
 
+/// Baked `item_display` model: block-model elements or extruded `generated`
+/// sprites, plus the merged `display` map keyed by `item_display` mode.
+#[derive(Debug, Clone)]
+pub struct BakedItem {
+    pub model: Arc<BakedModel>,
+    pub display: FxHashMap<String, RawDisplayEntry>,
+}
+
+impl BakedItem {
+    /// Model `display` transform for an `item_display` mode (`none` and unknown
+    /// modes are identity): `T(t/16) * Rx * Ry * Rz * S`, matching vanilla
+    /// `display` JSON units (translation in 1/16 blocks, rotation in degrees).
+    pub fn display_matrix(&self, mode: &str) -> Affine3x4 {
+        if mode == "none" {
+            return Affine3x4::IDENTITY;
+        }
+        let Some(e) = self.display.get(mode) else {
+            return Affine3x4::IDENTITY;
+        };
+        Affine3x4::translation(
+            e.translation[0] / 16.0,
+            e.translation[1] / 16.0,
+            e.translation[2] / 16.0,
+        )
+        .mul(&euler_xyz(
+            e.rotation[0].to_radians(),
+            e.rotation[1].to_radians(),
+            e.rotation[2].to_radians(),
+        ))
+        .mul(&Affine3x4::scale(e.scale[0], e.scale[1], e.scale[2]))
+    }
+}
+
+/// Euler XYZ rotation matrix (`R = Rx * Ry * Rz`).
+pub fn euler_xyz(rx: f64, ry: f64, rz: f64) -> Affine3x4 {
+    Affine3x4::from_axis_angle(1.0, 0.0, 0.0, rx)
+        .mul(&Affine3x4::from_axis_angle(0.0, 1.0, 0.0, ry))
+        .mul(&Affine3x4::from_axis_angle(0.0, 0.0, 1.0, rz))
+}
+
 pub struct CloudPattern {
     pub w: usize,
     pub h: usize,
@@ -178,6 +218,8 @@ pub struct AssetPack {
     model_cache: RwLock<FxHashMap<String, Option<Arc<RawModel>>>>,
     bs_cache: RwLock<FxHashMap<String, Option<Arc<RawBlockstate>>>>,
     baked_memo: RwLock<FxHashMap<String, Option<Arc<BakedModel>>>>,
+    item_memo: RwLock<FxHashMap<String, Option<Arc<BakedItem>>>>,
+    font_memo: RwLock<Option<Option<Arc<FontPack>>>>,
     pub clouds: Option<CloudPattern>,
     pub sun: Option<Arc<TexImage>>,
 }
@@ -205,6 +247,8 @@ impl AssetPack {
             model_cache: RwLock::new(FxHashMap::default()),
             bs_cache: RwLock::new(FxHashMap::default()),
             baked_memo: RwLock::new(FxHashMap::default()),
+            item_memo: RwLock::new(FxHashMap::default()),
+            font_memo: RwLock::new(None),
             clouds: None,
             sun: None,
         };
@@ -295,6 +339,182 @@ impl AssetPack {
             return w.entry(cache_key.to_owned()).or_insert(built).clone();
         }
         built
+    }
+
+    /// Resolves an item model (`assets/<ns>/models/item/*.json`) for `item_display`
+    /// entities: parent chain, `display` transforms per `item_display` mode, and either
+    /// block-model elements or `builtin/generated` layer sprites extruded per vanilla
+    /// `ItemModelGenerator` (one thin box per opaque span, front/back cutout faces).
+    pub fn resolve_item(&self, item_id: &str) -> Option<Arc<BakedItem>> {
+        if let Some(cached) = self.item_memo.read().ok()?.get(item_id) {
+            return cached.clone();
+        }
+        let built = self.build_item(item_id).map(Arc::new);
+        if let Ok(mut w) = self.item_memo.write() {
+            return w.entry(item_id.to_owned()).or_insert(built).clone();
+        }
+        built
+    }
+
+    fn build_item(&self, item_id: &str) -> Option<BakedItem> {
+        let (ns, path) = split_ns(item_id);
+        let mut cur = format!("{ns}:item/{path}");
+        let mut textures = FxHashMap::default();
+        let mut display: FxHashMap<String, RawDisplayEntry> = FxHashMap::default();
+        let mut elements: Vec<RawElement> = Vec::new();
+        let mut generated = false;
+        for _ in 0..16 {
+            let m = self.model(&cur)?;
+            for (k, v) in &m.display {
+                display.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+            for (k, v) in &m.textures {
+                textures.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+            if elements.is_empty() && !m.elements.is_empty() {
+                elements = m.elements.clone();
+            }
+            match m.parent.clone() {
+                Some(p) if p == "builtin/generated" => {
+                    generated = true;
+                    break;
+                }
+                Some(p) if p.ends_with("item/generated") => {
+                    let (pns, ppath) = split_ns(&p);
+                    cur = format!("{pns}:{ppath}");
+                }
+                Some(p) if p.starts_with("builtin/") => break,
+                Some(p) => {
+                    cur = if p.contains(':') {
+                        p
+                    } else {
+                        format!("minecraft:{p}")
+                    };
+                }
+                None => break,
+            }
+        }
+        if !elements.is_empty() {
+            let mut baked = Vec::new();
+            for re in &elements {
+                if let Some(be) = self.bake_element(re, &textures, 0, 0, false, path, false, false)
+                {
+                    baked.push(be);
+                }
+            }
+            if baked.is_empty() {
+                return None;
+            }
+            let transparent = baked.iter().any(|e| {
+                e.faces.iter().any(|f| {
+                    f.present
+                        && (f.translucent || f.tex.as_ref().is_some_and(|t| t.has_transparent))
+                })
+            });
+            return Some(BakedItem {
+                model: Arc::new(BakedModel {
+                    elements: baked,
+                    full_opaque: false,
+                    is_full_cube: false,
+                    transparent,
+                    is_water: false,
+                    cull_same_neighbor: false,
+                    light_level: 0,
+                }),
+                display,
+            });
+        }
+        if generated {
+            return self.build_generated_item(&textures).map(|model| BakedItem {
+                model: Arc::new(model),
+                display,
+            });
+        }
+        None
+    }
+
+    fn build_generated_item(&self, textures: &FxHashMap<String, String>) -> Option<BakedModel> {
+        let mut baked = Vec::new();
+        for layer in 0..16 {
+            let key = format!("layer{layer}");
+            let Some(r) = textures.get(&key) else {
+                continue;
+            };
+            let resolved = resolve_tex_ref(r, textures);
+            if resolved.is_empty() {
+                continue;
+            }
+            let Some(tex) = self.texture(&resolved) else {
+                continue;
+            };
+            if tex.w == 0 || tex.h == 0 {
+                continue;
+            }
+            let ux = 16.0 / tex.w as f64;
+            let uy = 16.0 / tex.h as f64;
+            for y in 0..tex.h {
+                let mut x = 0;
+                while x < tex.w {
+                    if tex.pix[y * tex.w + x].a <= 12 {
+                        x += 1;
+                        continue;
+                    }
+                    let x0 = x;
+                    while x < tex.w && tex.pix[y * tex.w + x].a > 12 {
+                        x += 1;
+                    }
+                    let re = RawElement {
+                        from: [x0 as f64 * ux, (tex.h - y - 1) as f64 * uy, 7.5],
+                        to: [x as f64 * ux, (tex.h - y) as f64 * uy, 8.5],
+                        rotation: None,
+                        shade: None,
+                        faces: [
+                            ("down", resolved.as_str()),
+                            ("up", resolved.as_str()),
+                            ("north", resolved.as_str()),
+                            ("south", resolved.as_str()),
+                            ("west", resolved.as_str()),
+                            ("east", resolved.as_str()),
+                        ]
+                        .into_iter()
+                        .map(|(n, t)| {
+                            (
+                                n.to_owned(),
+                                RawElemFace {
+                                    uv: None,
+                                    texture: t.to_owned(),
+                                    rotation: 0,
+                                    tintindex: None,
+                                },
+                            )
+                        })
+                        .collect(),
+                    };
+                    if let Some(be) =
+                        self.bake_element(&re, textures, 0, 0, false, "generated", false, false)
+                    {
+                        baked.push(be);
+                    }
+                }
+            }
+        }
+        if baked.is_empty() {
+            return None;
+        }
+        let transparent = baked.iter().any(|e| {
+            e.faces.iter().any(|f| {
+                f.present && (f.translucent || f.tex.as_ref().is_some_and(|t| t.has_transparent))
+            })
+        });
+        Some(BakedModel {
+            elements: baked,
+            full_opaque: false,
+            is_full_cube: false,
+            transparent,
+            is_water: false,
+            cull_same_neighbor: false,
+            light_level: 0,
+        })
     }
 
     fn build_baked_model(
@@ -754,6 +974,247 @@ impl AssetPack {
     }
 }
 
+// --- Vanilla bitmap font (`assets/minecraft/font/*.json`) ---
+
+/// One provider bitmap cell: shared texture plus the cell rect and metrics.
+#[derive(Debug, Clone)]
+pub struct FontGlyph {
+    pub tex: Arc<TexImage>,
+    pub u0: f32,
+    pub v0: f32,
+    pub u1: f32,
+    pub v1: f32,
+    pub advance: f32,
+    pub ascent: f32,
+}
+
+/// Vanilla `default.json` font: ordered provider merge of bitmap glyphs,
+/// `space` advances, and `unihex` fallback (skipped when the pack has no data).
+#[derive(Debug, Default)]
+pub struct FontPack {
+    pub glyphs: FxHashMap<char, FontGlyph>,
+    pub spaces: FxHashMap<char, f32>,
+}
+
+impl AssetPack {
+    pub fn font(&self) -> Option<Arc<FontPack>> {
+        if let Some(cached) = self.font_memo.read().ok()?.clone() {
+            return cached;
+        }
+        let built = self.load_font_pack().map(Arc::new);
+        if let Ok(mut w) = self.font_memo.write() {
+            *w = Some(built.clone());
+        }
+        built
+    }
+
+    fn load_font_pack(&self) -> Option<FontPack> {
+        let mut pack = FontPack::default();
+        let mut visited = rustc_hash::FxHashSet::default();
+        let mut stack = vec!["assets/minecraft/font/default.json".to_owned()];
+        let mut any = false;
+        while let Some(path) = stack.pop() {
+            if !visited.insert(path.clone()) {
+                continue;
+            }
+            let Some(raw) = self.read_file(&path) else {
+                continue;
+            };
+            let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+                continue;
+            };
+            let Some(providers) = doc.get("providers").and_then(|p| p.as_array()) else {
+                continue;
+            };
+            any = true;
+            for p in providers {
+                let Some(obj) = p.as_object() else {
+                    continue;
+                };
+                match obj.get("type").and_then(|t| t.as_str()) {
+                    Some("reference") => {
+                        if obj
+                            .get("filter")
+                            .and_then(|f| f.get("uniform"))
+                            .and_then(|u| u.as_bool())
+                            .unwrap_or(false)
+                        {
+                            continue;
+                        }
+                        if let Some(id) = obj.get("id").and_then(|i| i.as_str()) {
+                            let (ns, fp) = split_ns(id);
+                            stack.push(format!("assets/{ns}/font/{fp}.json"));
+                        }
+                    }
+                    Some("space") => {
+                        if let Some(adv) = obj.get("advances").and_then(|a| a.as_object()) {
+                            for (ch, w) in adv {
+                                let mut cs = ch.chars();
+                                if let (Some(c), None) = (cs.next(), cs.next())
+                                    && let Some(w) = w.as_f64()
+                                {
+                                    pack.spaces.entry(c).or_insert(w as f32);
+                                }
+                            }
+                        }
+                    }
+                    Some("bitmap") => {
+                        self.load_bitmap_provider(obj, &mut pack);
+                    }
+                    Some("unihex") => {
+                        self.load_unihex_provider(obj, &mut pack);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if any { Some(pack) } else { None }
+    }
+
+    fn load_bitmap_provider(
+        &self,
+        obj: &serde_json::Map<String, serde_json::Value>,
+        pack: &mut FontPack,
+    ) {
+        let Some(file) = obj.get("file").and_then(|f| f.as_str()) else {
+            return;
+        };
+        let (ns, fp) = split_ns(file);
+        // Vanilla `file` ids already carry the `.png` suffix (e.g.
+        // `minecraft:font/ascii.png`); only add it when missing.
+        let key = if fp.ends_with(".png") {
+            format!("assets/{ns}/textures/{fp}")
+        } else {
+            format!("assets/{ns}/textures/{fp}.png")
+        };
+        let Some(raw) = self.read_file(&key) else {
+            return;
+        };
+        let Some(tex) = decode_png_raw(&raw, false) else {
+            return;
+        };
+        let chars = obj
+            .get("chars")
+            .and_then(|c| c.as_array())
+            .cloned()
+            .unwrap_or_default();
+        if chars.is_empty() {
+            return;
+        }
+        let rows = chars.len();
+        let cols = chars
+            .iter()
+            .filter_map(|r| r.as_str())
+            .map(|r| r.chars().count())
+            .max()
+            .unwrap_or(0);
+        if cols == 0 || tex.w == 0 || tex.h == 0 {
+            return;
+        }
+        let ascent = obj.get("ascent").and_then(|a| a.as_f64()).unwrap_or(7.0) as f32;
+        let tex = Arc::new(tex);
+        for (r, row) in chars.iter().enumerate() {
+            let Some(s) = row.as_str() else {
+                continue;
+            };
+            for (c, ch) in s.chars().enumerate() {
+                if ch == '\0' {
+                    continue;
+                }
+                let u0 = c as f32 / cols as f32;
+                let v0 = r as f32 / rows as f32;
+                pack.glyphs.entry(ch).or_insert(FontGlyph {
+                    tex: tex.clone(),
+                    u0,
+                    v0,
+                    u1: (c + 1) as f32 / cols as f32,
+                    v1: (r + 1) as f32 / rows as f32,
+                    advance: tex.w as f32 / cols as f32,
+                    ascent,
+                });
+            }
+        }
+    }
+
+    fn load_unihex_provider(
+        &self,
+        obj: &serde_json::Map<String, serde_json::Value>,
+        pack: &mut FontPack,
+    ) {
+        let Some(hex_file) = obj.get("hex_file").and_then(|f| f.as_str()) else {
+            return;
+        };
+        let (ns, fp) = split_ns(hex_file);
+        let key = if fp.ends_with(".hex") {
+            format!("assets/{ns}/font/{fp}")
+        } else {
+            format!("assets/{ns}/font/{fp}.hex")
+        };
+        let Some(raw) = self.read_file(&key) else {
+            return;
+        };
+        let text = String::from_utf8_lossy(&raw);
+        for line in text.lines() {
+            let Some((cp, bits)) = line.split_once(':') else {
+                continue;
+            };
+            let Ok(cp) = u32::from_str_radix(cp, 16) else {
+                continue;
+            };
+            let Some(ch) = char::from_u32(cp) else {
+                continue;
+            };
+            if pack.glyphs.contains_key(&ch) {
+                continue;
+            }
+            let bits = bits.trim();
+            if bits.is_empty() || bits.len() % 32 != 0 {
+                continue;
+            }
+            let wide = bits.len() > 32;
+            let w = if wide { 16 } else { 8 };
+            let h = bits.len() / (w * 2);
+            if h == 0 || h > 32 {
+                continue;
+            }
+            let mut pix = Vec::with_capacity(w * 16);
+            for row in 0..16usize {
+                for col in 0..w {
+                    let on = if row < h {
+                        let o = (row * w + col) * 2;
+                        u8::from_str_radix(&bits[o..o + 2], 16)
+                            .is_ok_and(|b| b & (0x80 >> (col % 8)) != 0)
+                    } else {
+                        false
+                    };
+                    pix.push(Texel {
+                        r: 255,
+                        g: 255,
+                        b: 255,
+                        a: if on { 255 } else { 0 },
+                    });
+                }
+            }
+            let tex = Arc::new(TexImage {
+                w,
+                h: 16,
+                pix,
+                has_transparent: true,
+                has_translucent: false,
+            });
+            pack.glyphs.entry(ch).or_insert(FontGlyph {
+                tex,
+                u0: 0.0,
+                v0: 0.0,
+                u1: 1.0,
+                v1: 1.0,
+                advance: if wide { 16.0 } else { 8.0 },
+                ascent: 7.0,
+            });
+        }
+    }
+}
+
 // --- JSON schemas ---
 
 #[derive(Debug, Deserialize)]
@@ -790,6 +1251,22 @@ struct RawModel {
     textures: FxHashMap<String, String>,
     #[serde(default)]
     elements: Vec<RawElement>,
+    #[serde(default)]
+    display: FxHashMap<String, RawDisplayEntry>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct RawDisplayEntry {
+    #[serde(default)]
+    pub rotation: [f64; 3],
+    #[serde(default)]
+    pub translation: [f64; 3],
+    #[serde(default = "one_scale")]
+    pub scale: [f64; 3],
+}
+
+fn one_scale() -> [f64; 3] {
+    [1.0, 1.0, 1.0]
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -1,0 +1,508 @@
+//! Vanilla `text_display` shaping: JSON text components, `line_width` word wrap,
+//! alignment, and raster bake into a single RGBA block texture plus background.
+//!
+//! Geometry units are font pixels; the world-space scale (0.025 blocks per font
+//! pixel, i.e. 1/40) is applied by the caller when building the display quad.
+
+use crate::assets::{FontPack, TexImage, Texel};
+
+pub const FONT_SCALE: f64 = 0.025;
+pub const LINE_HEIGHT_PX: f32 = 9.0;
+pub const BACKGROUND_PAD_PX: f32 = 2.0;
+
+/// 16 vanilla `TextColor` names plus `#RRGGBB`.
+pub fn parse_text_color(name: &str) -> Option<[u8; 3]> {
+    let rgb = match name {
+        "black" => [0x00, 0x00, 0x00],
+        "dark_blue" => [0x00, 0x00, 0xAA],
+        "dark_green" => [0x00, 0xAA, 0x00],
+        "dark_aqua" => [0x00, 0xAA, 0xAA],
+        "dark_red" => [0xAA, 0x00, 0x00],
+        "dark_purple" => [0xAA, 0x00, 0xAA],
+        "gold" => [0xFF, 0xAA, 0x00],
+        "gray" => [0xAA, 0xAA, 0xAA],
+        "dark_gray" => [0x55, 0x55, 0x55],
+        "blue" => [0x55, 0x55, 0xFF],
+        "green" => [0x55, 0xFF, 0x55],
+        "aqua" => [0x55, 0xFF, 0xFF],
+        "red" => [0xFF, 0x55, 0x55],
+        "light_purple" => [0xFF, 0x55, 0xFF],
+        "yellow" => [0xFF, 0xFF, 0x00],
+        "white" => [0xFF, 0xFF, 0xFF],
+        s if s.starts_with('#') && s.len() == 7 => {
+            let h = |i: usize| u8::from_str_radix(&s[i..i + 2], 16).unwrap_or(255);
+            [h(1), h(3), h(5)]
+        }
+        _ => return None,
+    };
+    Some(rgb)
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Style {
+    color: [u8; 3],
+    bold: bool,
+    italic: bool,
+    underlined: bool,
+    strikethrough: bool,
+}
+
+#[derive(Debug, Clone)]
+struct Run {
+    text: String,
+    style: Style,
+}
+
+fn parse_bool(v: Option<&serde_json::Value>) -> bool {
+    match v {
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(serde_json::Value::String(s)) => s == "true",
+        _ => false,
+    }
+}
+
+fn collect_runs(val: &serde_json::Value, parent: Style, out: &mut Vec<Run>) {
+    if let Some(s) = val.as_str() {
+        if !s.is_empty() {
+            out.push(Run {
+                text: s.to_owned(),
+                style: parent,
+            });
+        }
+        return;
+    }
+    let Some(obj) = val.as_object() else {
+        return;
+    };
+    let mut st = parent;
+    if let Some(c) = obj.get("color").and_then(|c| c.as_str())
+        && let Some(rgb) = parse_text_color(c)
+    {
+        st.color = rgb;
+    }
+    if obj.contains_key("bold") {
+        st.bold = parse_bool(obj.get("bold"));
+    }
+    if obj.contains_key("italic") {
+        st.italic = parse_bool(obj.get("italic"));
+    }
+    if obj.contains_key("underlined") {
+        st.underlined = parse_bool(obj.get("underlined"));
+    }
+    if obj.contains_key("strikethrough") {
+        st.strikethrough = parse_bool(obj.get("strikethrough"));
+    }
+    if let Some(t) = obj.get("text").and_then(|t| t.as_str()) {
+        if !t.is_empty() {
+            out.push(Run {
+                text: t.to_owned(),
+                style: st,
+            });
+        }
+    } else if let Some(k) = obj.get("translate").and_then(|t| t.as_str()) {
+        let fb = obj.get("fallback").and_then(|f| f.as_str()).unwrap_or(k);
+        if !fb.is_empty() {
+            out.push(Run {
+                text: fb.to_owned(),
+                style: st,
+            });
+        }
+    }
+    if let Some(extra) = obj.get("extra").and_then(|e| e.as_array()) {
+        for sub in extra {
+            collect_runs(sub, st, out);
+        }
+    }
+}
+
+/// Flat glyph with resolved advance, in font pixels.
+#[derive(Debug, Clone)]
+struct Shaped {
+    ch: char,
+    style: Style,
+    advance: f32,
+    space: bool,
+}
+
+fn shape_runs(runs: &[Run], font: &FontPack) -> Vec<Shaped> {
+    let mut out = Vec::new();
+    for run in runs {
+        for ch in run.text.chars() {
+            if ch == '\n' || ch == '\r' {
+                out.push(Shaped {
+                    ch: '\n',
+                    style: run.style,
+                    advance: 0.0,
+                    space: false,
+                });
+                continue;
+            }
+            if let Some(w) = font.spaces.get(&ch) {
+                out.push(Shaped {
+                    ch,
+                    style: run.style,
+                    advance: *w,
+                    space: true,
+                });
+                continue;
+            }
+            if let Some(g) = font.glyphs.get(&ch) {
+                let mut adv = g.advance;
+                if run.style.bold {
+                    adv += 1.0;
+                }
+                out.push(Shaped {
+                    ch,
+                    style: run.style,
+                    advance: adv,
+                    space: ch == ' ',
+                });
+                continue;
+            }
+            // Missing glyph (e.g. CJK with no unifont data in 1.21.1): blank advance.
+            out.push(Shaped {
+                ch,
+                style: run.style,
+                advance: 8.0,
+                space: false,
+            });
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone)]
+struct BakedLine {
+    pub glyphs: Vec<(Shaped, f32)>, // (glyph, x offset in px from line start)
+    pub width: f32,
+}
+
+/// Greedy word wrap matching vanilla `TextHandler`: break at spaces, split
+/// words longer than the line.
+fn wrap_paragraph(glyphs: &[Shaped], max_width: f32) -> Vec<BakedLine> {
+    let mut lines = Vec::new();
+    let mut cur: Vec<(Shaped, f32)> = Vec::new();
+    let mut cur_w = 0.0f32;
+    let mut word: Vec<Shaped> = Vec::new();
+    let mut word_w = 0.0f32;
+
+    let flush_word = |cur: &mut Vec<(Shaped, f32)>,
+                      cur_w: &mut f32,
+                      lines: &mut Vec<BakedLine>,
+                      word: &mut Vec<Shaped>,
+                      word_w: &mut f32| {
+        if word.is_empty() {
+            return;
+        }
+        if *word_w > max_width {
+            // Word longer than the line: flush the current line, then hard-split.
+            if !cur.is_empty() {
+                lines.push(BakedLine {
+                    glyphs: std::mem::take(cur),
+                    width: *cur_w,
+                });
+                *cur_w = 0.0;
+            }
+            for g in word.drain(..) {
+                if *cur_w + g.advance > max_width && !cur.is_empty() {
+                    lines.push(BakedLine {
+                        glyphs: std::mem::take(cur),
+                        width: *cur_w,
+                    });
+                    *cur_w = 0.0;
+                }
+                cur.push((g.clone(), *cur_w));
+                *cur_w += g.advance;
+            }
+            *word_w = 0.0;
+            return;
+        }
+        if *cur_w + *word_w > max_width && !cur.is_empty() {
+            lines.push(BakedLine {
+                glyphs: std::mem::take(cur),
+                width: *cur_w,
+            });
+            *cur_w = 0.0;
+        }
+        for g in word.drain(..) {
+            cur.push((g.clone(), *cur_w));
+            *cur_w += g.advance;
+        }
+        *word_w = 0.0;
+    };
+
+    for g in glyphs {
+        if g.ch == ' ' {
+            flush_word(&mut cur, &mut cur_w, &mut lines, &mut word, &mut word_w);
+            if cur_w + g.advance > max_width && !cur.is_empty() {
+                lines.push(BakedLine {
+                    glyphs: std::mem::take(&mut cur),
+                    width: cur_w,
+                });
+                cur_w = 0.0;
+            } else if !cur.is_empty() || !lines.is_empty() || cur_w > 0.0 {
+                cur.push((g.clone(), cur_w));
+                cur_w += g.advance;
+            }
+            // Leading spaces at the very start are skipped.
+            continue;
+        }
+        word.push(g.clone());
+        word_w += g.advance;
+    }
+    flush_word(&mut cur, &mut cur_w, &mut lines, &mut word, &mut word_w);
+    // Trailing-space trim is cosmetic; keep lines even when empty.
+    lines.push(BakedLine {
+        glyphs: cur,
+        width: cur_w,
+    });
+    lines
+}
+
+#[derive(Debug, Clone)]
+pub struct BakedText {
+    pub tex: TexImage,
+    pub width_px: f32,
+    pub height_px: f32,
+}
+
+/// Layout + rasterize styled text. Returns the RGBA block texture (font pixels,
+/// top-left origin), the content size, and whether any ink was drawn.
+pub fn bake_text(
+    font: &FontPack,
+    raw_json: &str,
+    line_width: f32,
+    alignment: &str,
+    text_opacity: u8,
+    shadow: bool,
+) -> BakedText {
+    let mut runs = Vec::new();
+    let base = Style {
+        color: [255, 255, 255],
+        ..Default::default()
+    };
+    match serde_json::from_str::<serde_json::Value>(raw_json) {
+        Ok(v) => collect_runs(&v, base, &mut runs),
+        Err(_) => runs.push(Run {
+            text: raw_json.to_owned(),
+            style: base,
+        }),
+    }
+    let shaped = shape_runs(&runs, font);
+    let max_width = line_width.max(1.0);
+    let mut lines: Vec<BakedLine> = Vec::new();
+    let mut para: Vec<Shaped> = Vec::new();
+    for g in shaped {
+        if g.ch == '\n' {
+            for l in wrap_paragraph(&para, max_width) {
+                lines.push(l);
+            }
+            para.clear();
+            continue;
+        }
+        para.push(g);
+    }
+    for l in wrap_paragraph(&para, max_width) {
+        lines.push(l);
+    }
+    if lines.is_empty() {
+        lines.push(BakedLine {
+            glyphs: Vec::new(),
+            width: 0.0,
+        });
+    }
+
+    let block_w = lines.iter().map(|l| l.width).fold(0.0f32, f32::max);
+    let block_h = lines.len() as f32 * LINE_HEIGHT_PX;
+    // +2px right/bottom margin for bold/shadow/italic overhang.
+    let tex_w = (block_w.ceil() as usize + 2).max(1);
+    let tex_h = (block_h.ceil() as usize + 2).max(1);
+    let mut pix = vec![
+        Texel {
+            r: 0,
+            g: 0,
+            b: 0,
+            a: 0,
+        };
+        tex_w * tex_h
+    ];
+
+    let alpha = text_opacity as f32 / 255.0;
+    let put = |pix: &mut [Texel], x: i32, y: i32, r: u8, g: u8, b: u8, a: u8| {
+        if x < 0 || y < 0 || x >= tex_w as i32 || y >= tex_h as i32 || a == 0 {
+            return;
+        }
+        let i = y as usize * tex_w + x as usize;
+        // Normal-over compositing for overlapping bold/shadow copies.
+        let sa = a as f32 / 255.0;
+        let da = pix[i].a as f32 / 255.0;
+        let out_a = sa + da * (1.0 - sa);
+        if out_a <= 0.0 {
+            return;
+        }
+        let f = |s: u8, d: u8| ((s as f32 * sa + d as f32 * da * (1.0 - sa)) / out_a) as u8;
+        pix[i] = Texel {
+            r: f(r, pix[i].r),
+            g: f(g, pix[i].g),
+            b: f(b, pix[i].b),
+            a: (out_a * 255.0) as u8,
+        };
+    };
+
+    for (li, line) in lines.iter().enumerate() {
+        let x0 = match alignment {
+            "left" => 0.0,
+            "right" => block_w - line.width,
+            _ => (block_w - line.width) * 0.5,
+        };
+        let top = li as f32 * LINE_HEIGHT_PX;
+        for (g, dx) in &line.glyphs {
+            if g.space || g.ch == '\n' {
+                continue;
+            }
+            let Some(gl) = font.glyphs.get(&g.ch) else {
+                continue;
+            };
+            let baseline = top + 7.0;
+            let gx = x0 + dx;
+            let draw_glyph = |pix: &mut [Texel], ox: f32, oy: f32, col: [u8; 3], a_mul: f32| {
+                let gw = gl.tex.w as f32;
+                let gh = gl.tex.h as f32;
+                for row in 0..gl.tex.h {
+                    let sy = row as f32 / gh;
+                    let v = gl.v0 + (gl.v1 - gl.v0) * sy;
+                    let ty = gl.tex.h as f32 * v;
+                    for col_i in 0..gl.tex.w {
+                        let sx = col_i as f32 / gw;
+                        let u = gl.u0 + (gl.u1 - gl.u0) * sx;
+                        let tx = gl.tex.w as f32 * u;
+                        let t = gl.tex.sample(u, v);
+                        if t.a < 128 {
+                            continue;
+                        }
+                        let mut px = gx + (tx - (gl.u0 * gl.tex.w as f32)) + ox;
+                        let py = baseline - gl.ascent + (ty - (gl.v0 * gl.tex.h as f32)) + oy;
+                        if g.style.italic {
+                            px += (gl.ascent - (ty - gl.v0 * gl.tex.h as f32)) * 0.15;
+                        }
+                        let _ = sx;
+                        let _ = sy;
+                        let aa = (t.a as f32 / 255.0 * a_mul * 255.0) as u8;
+                        put(
+                            pix,
+                            px.round() as i32,
+                            py.round() as i32,
+                            col[0],
+                            col[1],
+                            col[2],
+                            aa,
+                        );
+                    }
+                }
+            };
+            if shadow {
+                let sc = [
+                    g.style.color[0] / 4,
+                    g.style.color[1] / 4,
+                    g.style.color[2] / 4,
+                ];
+                draw_glyph(&mut pix, 1.0, 1.0, sc, alpha);
+                if g.style.bold {
+                    draw_glyph(&mut pix, 2.0, 1.0, sc, alpha);
+                }
+            }
+            draw_glyph(&mut pix, 0.0, 0.0, g.style.color, alpha);
+            if g.style.bold {
+                draw_glyph(&mut pix, 1.0, 0.0, g.style.color, alpha);
+            }
+            // Decorations span the glyph advance.
+            let deco = |pix: &mut [Texel], y: f32, col: [u8; 3], a_mul: f32| {
+                let n = g.advance.ceil() as i32;
+                for i in 0..n {
+                    let px = (gx
+                        + i as f32
+                        + if g.style.italic {
+                            (7.0 - (y - top)) * 0.15
+                        } else {
+                            0.0
+                        })
+                    .round() as i32;
+                    put(
+                        pix,
+                        px,
+                        y.round() as i32,
+                        col[0],
+                        col[1],
+                        col[2],
+                        (255.0 * a_mul) as u8,
+                    );
+                }
+            };
+            if shadow {
+                let sc = [
+                    g.style.color[0] / 4,
+                    g.style.color[1] / 4,
+                    g.style.color[2] / 4,
+                ];
+                if g.style.underlined {
+                    deco(&mut pix, baseline + 2.0, sc, alpha);
+                }
+                if g.style.strikethrough {
+                    deco(&mut pix, baseline - 3.0 + 1.0, sc, alpha);
+                }
+            }
+            if g.style.underlined {
+                deco(&mut pix, baseline + 1.0, g.style.color, alpha);
+            }
+            if g.style.strikethrough {
+                deco(&mut pix, baseline - 3.0, g.style.color, alpha);
+            }
+        }
+    }
+
+    let has_translucent = pix.iter().any(|t| t.a > 12 && t.a < 250);
+    BakedText {
+        tex: TexImage {
+            w: tex_w,
+            h: tex_h,
+            pix,
+            has_transparent: true,
+            has_translucent,
+        },
+        width_px: block_w,
+        height_px: block_h,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn named_and_hex_colors_parse() {
+        assert_eq!(parse_text_color("red"), Some([0xFF, 0x55, 0x55]));
+        assert_eq!(parse_text_color("#CC1E1E"), Some([0xCC, 0x1E, 0x1E]));
+        assert_eq!(parse_text_color("nope"), None);
+    }
+
+    #[test]
+    fn wrap_splits_long_words_and_breaks_at_spaces() {
+        let st = Style {
+            color: [255, 255, 255],
+            ..Default::default()
+        };
+        let mk = |ch: char| Shaped {
+            ch,
+            style: st,
+            advance: 8.0,
+            space: ch == ' ',
+        };
+        let para: Vec<Shaped> = "ab cd".chars().map(mk).collect();
+        let lines = wrap_paragraph(&para, 20.0);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].width, 16.0);
+        let long: Vec<Shaped> = "abcdef".chars().map(mk).collect();
+        let lines = wrap_paragraph(&long, 20.0);
+        assert_eq!(lines.len(), 3);
+    }
+}
