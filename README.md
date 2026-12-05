@@ -6,7 +6,7 @@ Fast, standalone, headless Rust 3D renderer for Minecraft 1.21+ Anvil worlds (`.
 
 - **Real Minecraft & mod assets (`render-assets.zip`)**: resolves `variants` and `multipart` (`OR`/`AND`/`|`), model `parent` chains, `#ref` textures, Mojang `BlockModelRotation` X/Y + `uvlock`, arbitrary element rotations with `rescale`, animated PNG strips, biome tints, fluids, and `builtin/entity` fallbacks.
 - **Vanilla-accurate lighting**: reads Anvil `SkyLight`/`BlockLight` nibble arrays or runs exact 15-level 3D BFS propagation (including invisible `minecraft:light` sources), Mojang `LightTexture` 16×16 LUT, `ClientLevel.getShade`, and 4-corner smooth lighting & vertex AO.
-- **Entities & atmosphere**: renders `minecraft:block_display` entities (`Pos`, `Rotation`, `transformation`, `brightness`), Overworld sky dome, 3D Fancy clouds (`clouds.png`), distance fog, and adaptive 2×2 edge anti-aliasing.
+- **Entities & atmosphere**: renders `block_display`, `item_display`, and `text_display` entities (`Pos`, `Rotation`, `transformation`, `brightness`, `billboard`, `see_through`), Overworld sky dome, 3D Fancy clouds (`clouds.png`), distance fog, and adaptive 2×2 edge anti-aliasing. Item displays resolve item models (block parents, `builtin/generated` sprite extrusion) with per-mode `display` transforms; text displays shape vanilla JSON components with the default bitmap font (`line_width` wrap, alignment, background, `text_opacity`) at the vanilla 1/40-block scale.
 - **Zero-dependency static binary**: 100% pure-Rust crates (~1.2 MB stripped) with a persistent JSON-lines stdio worker mode (bounded LRU world cache) and a one-shot CLI mode.
 
 ## Usage
