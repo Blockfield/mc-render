@@ -562,7 +562,7 @@ fn build_display_assets_zip() -> Vec<u8> {
         ),
         (
             "assets/minecraft/font/default.json",
-            br#"{"providers":[{"type":"reference","id":"minecraft:include/test"}]}"#.to_vec(),
+            br#"{"providers":[{"type":"reference","id":"minecraft:include/test"},{"type":"reference","id":"minecraft:include/late"}]}"#.to_vec(),
         ),
         (
             "assets/minecraft/font/include/test.json",
@@ -574,6 +574,16 @@ fn build_display_assets_zip() -> Vec<u8> {
             .to_vec(),
         ),
         ("assets/minecraft/textures/font/test.png", make_font_png()),
+        // Later reference must NOT shadow the earlier bitmap glyph ('A' would
+        // get unihex advance 8.0 instead of bitmap 9.0 if load order inverted).
+        (
+            "assets/minecraft/font/include/late.json",
+            br#"{"providers":[{"type":"unihex","hex_file":"minecraft:late.hex"}]}"#.to_vec(),
+        ),
+        (
+            "assets/minecraft/font/late.hex",
+            br#"41:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF"#.to_vec(),
+        ),
     ];
     for (name, data) in files {
         zw.start_file(*name, opts).unwrap();
@@ -702,7 +712,7 @@ fn font_reference_chain_loads_bitmap_and_space() {
     let font = assets.font().unwrap();
     assert!(font.glyphs.contains_key(&'A'));
     assert_eq!(font.spaces.get(&' '), Some(&4.0));
-    assert_eq!(font.glyphs.get(&'A').unwrap().advance, 8.0);
+    assert_eq!(font.glyphs.get(&'A').unwrap().advance, 9.0);
 }
 
 #[test]
@@ -717,13 +727,24 @@ fn text_bake_measures_wrap_and_alignment() {
         255,
         false,
     );
-    assert_eq!(one.width_px, 8.0);
+    assert_eq!(one.width_px, 9.0);
     assert_eq!(one.height_px, mc_render::text::LINE_HEIGHT_PX);
     assert!(one.tex.pix.iter().any(|t| t.a > 12));
     // "A A" at line_width 10 wraps: space does not fit, second A moves down.
     let two =
         mc_render::text::bake_text(font.as_ref(), r#"{"text":"A A"}"#, 10.0, "left", 255, false);
-    assert_eq!(two.height_px, 2.0 * mc_render::text::LINE_HEIGHT_PX);
+    assert_eq!(two.height_px, 2.0 * mc_render::text::LINE_ADVANCE_PX - 1.0);
+    // Bare JSON list of components (vanilla allows it): bold middle adds 1px.
+    let arr = mc_render::text::bake_text(
+        font.as_ref(),
+        r#"["A",{"text":"A","bold":true},"A"]"#,
+        200.0,
+        "left",
+        255,
+        false,
+    );
+    assert_eq!(arr.width_px, 28.0);
+    assert!(arr.tex.pix.iter().any(|t| t.a > 12));
 }
 
 #[test]
@@ -755,11 +776,12 @@ fn displays_ingest_and_text_changes_the_shot() {
         );
     }
 
+    // Text front faces +Z (south): view it from the south side.
     let cam = Camera {
         x: 6.0,
         y: 66.1,
-        z: 3.0,
-        yaw: 0.0,
+        z: 13.0,
+        yaw: 180.0,
         pitch: 0.0,
         fov: 70.0,
         width: 160,
@@ -779,6 +801,26 @@ fn displays_ingest_and_text_changes_the_shot() {
     )
     .unwrap();
     assert_ne!(a, b, "text display must change the rendered shot");
+
+    // Backside view (from the north) must stay blank: vanilla culls text backs.
+    let back = Camera {
+        yaw: 0.0,
+        z: 3.0,
+        ..cam
+    };
+    let c = render_png(
+        &load_world(&with, Some(&assets)).unwrap(),
+        Some(&assets),
+        back,
+    )
+    .unwrap();
+    let d = render_png(
+        &load_world(&without, Some(&assets)).unwrap(),
+        Some(&assets),
+        back,
+    )
+    .unwrap();
+    assert_eq!(c, d, "text backside must stay invisible like vanilla");
 
     let _ = std::fs::remove_file(&with);
     let _ = std::fs::remove_file(&without);

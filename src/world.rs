@@ -986,11 +986,14 @@ fn ingest_entity_chunk(
                         .get("item_display")
                         .and_then(NbtValue::as_str)
                         .unwrap_or("none");
-                    // Vanilla renders the item centred at the entity position (unlike
-                    // block_display, whose geometry corner sits at Pos).
+                    // Vanilla ItemDisplayRenderer rotates the item 180deg about Y
+                    // after the entity transform, then applies the mode
+                    // `display` transform about the model centre.
                     let center = Affine3x4::translation(-0.5, -0.5, -0.5);
                     if let Some(baked) = assets.and_then(|ap| ap.resolve_item(&full)) {
-                        let extra = baked.display_matrix(mode).mul(&center);
+                        let extra = Affine3x4::from_axis_angle(0.0, 1.0, 0.0, std::f64::consts::PI)
+                            .mul(&baked.display_matrix(mode))
+                            .mul(&center);
                         push_display(
                             scene,
                             &base,
@@ -1306,29 +1309,37 @@ fn bake_text_display(
     let mut elements = Vec::new();
     let has_ink = baked.tex.pix.iter().any(|t| t.a > 12);
     if has_ink && baked.width_px > 0.0 && baked.height_px > 0.0 {
-        let hw = baked.width_px as f64 * s / 2.0;
-        let hh = baked.height_px as f64 * s / 2.0;
-        let bb = Aabb::new(-hw, -hh, -0.0002, hw, hh, 0.0002);
+        // Vanilla TextDisplayRenderer: PoseStack RotY(PI) * Scale(-0.025) *
+        // Translate(1-w/2, -h, 0). In entity-local space (after Base*Tail)
+        // the ink spans x 0.025*(1-w/2)..0.025*(w/2+1), y 0..0.025*h,
+        // bottom-center anchored at Pos, front facing +Z (south).
+        let w = baked.width_px as f64;
+        let hgt = baked.height_px as f64;
+        let x0 = s * (1.0 - w / 2.0);
+        let x1 = s * (w / 2.0 + 1.0);
+        let y1 = s * hgt;
+        let bb = Aabb::new(x0, 0.0, -0.0002, x1, y1, 0.0002);
         let tex = Arc::new(baked.tex);
         let bg_a = tex.has_translucent;
         let u1 = baked.width_px / tex.w as f32;
         let v1 = baked.height_px / tex.h as f32;
         let mut faces: [BakedFace; 6] = Default::default();
-        for fi in [FACE_SOUTH, FACE_NORTH] {
-            faces[fi] = BakedFace {
-                present: true,
-                tex: Some(tex.clone()),
-                u0: 0.0,
-                v0: 0.0,
-                u1,
-                v1,
-                uv_rot: 0,
-                tint: [1.0, 1.0, 1.0],
-                shade: false,
-                translucent: bg_a,
-                emissive: false,
-            };
-        }
+        faces[FACE_SOUTH] = BakedFace {
+            present: true,
+            tex: Some(tex.clone()),
+            u0: 0.0,
+            v0: 0.0,
+            u1,
+            v1,
+            uv_rot: 0,
+            tint: [1.0, 1.0, 1.0],
+            shade: false,
+            translucent: bg_a,
+            // Vanilla TextDisplayRenderer passes the entity light coords, so
+            // ink follows world lighting (verified: torch-lit room renders
+            // warm-dim, not fullbright). Fullbright only via brightness NBT.
+            emissive: false,
+        };
         elements.push(BakedElement {
             box_aabb: bb,
             faces,
@@ -1336,14 +1347,21 @@ fn bake_text_display(
             inv_mat: Affine3x4::IDENTITY,
             fwd_rot: Mat3([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]),
             bounds: bb,
+            single_sided: true,
         });
     }
     let bg_a = ((bg >> 24) & 0xFF) as u8;
     if bg_a > 12 {
-        let pad = text::BACKGROUND_PAD_PX as f64 * s;
-        let hw = baked.width_px as f64 * s / 2.0 + pad;
-        let hh = baked.height_px as f64 * s / 2.0 + pad;
-        let bb = Aabb::new(-hw, -hh, -0.0012, hw, hh, -0.0004);
+        // Vanilla background quad: rect (-1,-1) size (w,h) in the same
+        // transformed space as the ink, i.e. x in [-w/2, +w/2]*s and
+        // y in [1, h+1]*s — 1px pad on the left/top only.
+        let w = baked.width_px as f64;
+        let hgt = baked.height_px as f64;
+        let x0 = s * (-w / 2.0);
+        let x1 = s * (w / 2.0);
+        let y0 = s;
+        let y1 = s * (hgt + 1.0);
+        let bb = Aabb::new(x0, y0, -0.0012, x1, y1, -0.0004);
         let solid = Arc::new(TexImage {
             w: 1,
             h: 1,
@@ -1357,21 +1375,20 @@ fn bake_text_display(
             has_translucent: bg_a < 250,
         });
         let mut faces: [BakedFace; 6] = Default::default();
-        for face in faces.iter_mut() {
-            *face = BakedFace {
-                present: true,
-                tex: Some(solid.clone()),
-                u0: 0.0,
-                v0: 0.0,
-                u1: 1.0,
-                v1: 1.0,
-                uv_rot: 0,
-                tint: [1.0, 1.0, 1.0],
-                shade: false,
-                translucent: bg_a < 250,
-                emissive: false,
-            };
-        }
+        faces[FACE_SOUTH] = BakedFace {
+            present: true,
+            tex: Some(solid.clone()),
+            u0: 0.0,
+            v0: 0.0,
+            u1: 1.0,
+            v1: 1.0,
+            uv_rot: 0,
+            tint: [1.0, 1.0, 1.0],
+            shade: false,
+            translucent: bg_a < 250,
+            // Same draw call as the ink: follows world lighting too.
+            emissive: false,
+        };
         elements.push(BakedElement {
             box_aabb: bb,
             faces,
@@ -1379,6 +1396,7 @@ fn bake_text_display(
             inv_mat: Affine3x4::IDENTITY,
             fwd_rot: Mat3([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]),
             bounds: bb,
+            single_sided: true,
         });
     }
     if elements.is_empty() {

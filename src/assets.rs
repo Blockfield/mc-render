@@ -40,6 +40,9 @@ pub struct TexImage {
 }
 
 impl TexImage {
+    /// Vanilla-style bilinear tap (GPU linear filtering without mipmaps).
+    /// Nearest-neighbor here widens every glyph/sprite edge by up to a pixel
+    /// versus the client, which tanks thin-stroke silhouette IoU.
     #[inline]
     pub fn sample(&self, u: f32, v: f32) -> Texel {
         if self.w == 0 || self.h == 0 {
@@ -50,11 +53,32 @@ impl TexImage {
                 a: 255,
             };
         }
-        let u = u.clamp(0.0, 1.0);
-        let v = v.clamp(0.0, 1.0);
-        let x = ((u * self.w as f32) as usize).min(self.w - 1);
-        let y = ((v * self.h as f32) as usize).min(self.h - 1);
-        self.pix[y * self.w + x]
+        let fx = (u.clamp(0.0, 1.0) * self.w as f32 - 0.5).clamp(0.0, self.w as f32 - 1.0);
+        let fy = (v.clamp(0.0, 1.0) * self.h as f32 - 0.5).clamp(0.0, self.h as f32 - 1.0);
+        let x0 = fx as usize;
+        let y0 = fy as usize;
+        let x1 = (x0 + 1).min(self.w - 1);
+        let y1 = (y0 + 1).min(self.h - 1);
+        let tx = fx - x0 as f32;
+        let ty = fy - y0 as f32;
+        let a = &self.pix[y0 * self.w + x0];
+        let b = &self.pix[y0 * self.w + x1];
+        let c = &self.pix[y1 * self.w + x0];
+        let d = &self.pix[y1 * self.w + x1];
+        // Straight (non-premultiplied) blend; alpha coverage drives cutouts.
+        let ch = |f: fn(&Texel) -> u8| {
+            let v = f(a) as f32 * (1.0 - tx) * (1.0 - ty)
+                + f(b) as f32 * tx * (1.0 - ty)
+                + f(c) as f32 * (1.0 - tx) * ty
+                + f(d) as f32 * tx * ty;
+            v.round().clamp(0.0, 255.0) as u8
+        };
+        Texel {
+            r: ch(|t| t.r),
+            g: ch(|t| t.g),
+            b: ch(|t| t.b),
+            a: ch(|t| t.a),
+        }
     }
 }
 
@@ -142,6 +166,10 @@ pub struct BakedElement {
     pub inv_mat: Affine3x4,
     pub fwd_rot: Mat3,
     pub bounds: Aabb,
+    /// Vanilla single-sided quads (text ink/background): visible from the
+    /// front only; a missed/transparent entry does not fall through to the
+    /// back face.
+    pub single_sided: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -694,6 +722,7 @@ impl AssetPack {
             inv_mat: Affine3x4::IDENTITY,
             fwd_rot: Mat3([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]),
             bounds: box_aabb,
+            single_sided: false,
         };
         Some(BakedModel {
             elements: vec![elem],
@@ -755,6 +784,7 @@ impl AssetPack {
                 inv_mat: Affine3x4::IDENTITY,
                 fwd_rot: Mat3([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]),
                 bounds: b,
+                single_sided: false,
             }
         };
 
@@ -953,6 +983,7 @@ impl AssetPack {
                 inv_mat: Affine3x4::IDENTITY,
                 fwd_rot: Mat3([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]),
                 bounds: box_aabb,
+                single_sided: false,
             });
         }
 
@@ -970,6 +1001,7 @@ impl AssetPack {
             inv_mat: inv,
             fwd_rot: Affine3x4::normal_matrix_from_inverse(&inv),
             bounds,
+            single_sided: false,
         })
     }
 }
@@ -1011,9 +1043,17 @@ impl AssetPack {
     fn load_font_pack(&self) -> Option<FontPack> {
         let mut pack = FontPack::default();
         let mut visited = rustc_hash::FxHashSet::default();
-        let mut stack = vec!["assets/minecraft/font/default.json".to_owned()];
+        // Queue (not a stack): vanilla resolves `reference` providers in
+        // document order, and glyph lookup is first-provider-wins, so the
+        // pop order must match the push order (space, then bitmaps, then
+        // unifont fallback). A LIFO stack would invert that and let unifont
+        // shadow the bitmap glyphs whenever the hex file is present.
+        let mut queue = vec!["assets/minecraft/font/default.json".to_owned()];
+        let mut head = 0;
         let mut any = false;
-        while let Some(path) = stack.pop() {
+        while head < queue.len() {
+            let path = queue[head].clone();
+            head += 1;
             if !visited.insert(path.clone()) {
                 continue;
             }
@@ -1043,7 +1083,7 @@ impl AssetPack {
                         }
                         if let Some(id) = obj.get("id").and_then(|i| i.as_str()) {
                             let (ns, fp) = split_ns(id);
-                            stack.push(format!("assets/{ns}/font/{fp}.json"));
+                            queue.push(format!("assets/{ns}/font/{fp}.json"));
                         }
                     }
                     Some("space") => {
@@ -1112,7 +1152,17 @@ impl AssetPack {
             return;
         }
         let ascent = obj.get("ascent").and_then(|a| a.as_f64()).unwrap_or(7.0) as f32;
+        let height = obj.get("height").and_then(|a| a.as_f64()).unwrap_or(8.0);
         let tex = Arc::new(tex);
+        let cell_w = tex.w / cols;
+        let cell_h = tex.h / rows;
+        // Vanilla advance: rightmost inked column (1-based) scaled by
+        // height/cell-height, rounded, plus 1px. Leading empties count.
+        let pixel_scale = if cell_h > 0 {
+            height / cell_h as f64
+        } else {
+            1.0
+        };
         for (r, row) in chars.iter().enumerate() {
             let Some(s) = row.as_str() else {
                 continue;
@@ -1123,13 +1173,24 @@ impl AssetPack {
                 }
                 let u0 = c as f32 / cols as f32;
                 let v0 = r as f32 / rows as f32;
+                let mut ink_w = 0usize;
+                'scan: for x in (0..cell_w).rev() {
+                    for y in 0..cell_h {
+                        let t = &tex.pix[(r * cell_h + y) * tex.w + c * cell_w + x];
+                        if t.a > 0 && (t.r > 0 || t.g > 0 || t.b > 0) {
+                            ink_w = x + 1;
+                            break 'scan;
+                        }
+                    }
+                }
+                let advance = (0.5 + ink_w as f64 * pixel_scale).floor() as f32 + 1.0;
                 pack.glyphs.entry(ch).or_insert(FontGlyph {
                     tex: tex.clone(),
                     u0,
                     v0,
                     u1: (c + 1) as f32 / cols as f32,
                     v1: (r + 1) as f32 / rows as f32,
-                    advance: tex.w as f32 / cols as f32,
+                    advance,
                     ascent,
                 });
             }

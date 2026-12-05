@@ -8,7 +8,9 @@ use crate::assets::{FontPack, TexImage, Texel};
 
 pub const FONT_SCALE: f64 = 0.025;
 pub const LINE_HEIGHT_PX: f32 = 9.0;
-pub const BACKGROUND_PAD_PX: f32 = 2.0;
+/// Vanilla `Font.lineHeight` advance: 9px glyphs + 1px leading.
+pub const LINE_ADVANCE_PX: f32 = 10.0;
+pub const BACKGROUND_PAD_PX: f32 = 1.0;
 
 /// 16 vanilla `TextColor` names plus `#RRGGBB`.
 pub fn parse_text_color(name: &str) -> Option<[u8; 3]> {
@@ -68,6 +70,13 @@ fn collect_runs(val: &serde_json::Value, parent: Style, out: &mut Vec<Run>) {
                 text: s.to_owned(),
                 style: parent,
             });
+        }
+        return;
+    }
+    // Vanilla text components may be a bare list of components.
+    if let Some(items) = val.as_array() {
+        for sub in items {
+            collect_runs(sub, parent, out);
         }
         return;
     }
@@ -313,7 +322,8 @@ pub fn bake_text(
     }
 
     let block_w = lines.iter().map(|l| l.width).fold(0.0f32, f32::max);
-    let block_h = lines.len() as f32 * LINE_HEIGHT_PX;
+    // Vanilla: lineHeight 9 + 1 leading; block height lines*10-1.
+    let block_h = lines.len() as f32 * LINE_ADVANCE_PX - 1.0;
     // +2px right/bottom margin for bold/shadow/italic overhang.
     let tex_w = (block_w.ceil() as usize + 2).max(1);
     let tex_h = (block_h.ceil() as usize + 2).max(1);
@@ -355,7 +365,7 @@ pub fn bake_text(
             "right" => block_w - line.width,
             _ => (block_w - line.width) * 0.5,
         };
-        let top = li as f32 * LINE_HEIGHT_PX;
+        let top = li as f32 * LINE_ADVANCE_PX;
         for (g, dx) in &line.glyphs {
             if g.space || g.ch == '\n' {
                 continue;

@@ -1207,6 +1207,9 @@ fn intersect_element_faces(
     if let Some(hit) = test_face(enter, enx, eny, enz, false) {
         return hit;
     }
+    if e.single_sided {
+        return ModelHit::default();
+    }
     if let Some(hit) = test_face(exit, xnx, xny, xnz, true) {
         return hit;
     }
