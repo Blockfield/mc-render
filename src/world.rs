@@ -1282,14 +1282,12 @@ fn bake_text_display(
     {
         bg = 0x4000_0000;
     }
-    let mut opacity = em
+    // A signed NBT byte: -1 (default) is 255, -128 is 128.
+    let opacity = em
         .get("text_opacity")
         .and_then(NbtValue::as_i32)
-        .unwrap_or(255)
-        .clamp(-1, 255);
-    if opacity < 0 {
-        opacity = 255;
-    }
+        .unwrap_or(-1)
+        & 0xFF;
     let shadow = em.get("shadow").and_then(NbtValue::as_i32).unwrap_or(0) != 0;
     let see_through = em
         .get("see_through")
@@ -1321,8 +1319,9 @@ fn bake_text_display(
         let bb = Aabb::new(x0, 0.0, -0.0002, x1, y1, 0.0002);
         let tex = Arc::new(baked.tex);
         let bg_a = tex.has_translucent;
-        let u1 = baked.width_px / tex.w as f32;
-        let v1 = baked.height_px / tex.h as f32;
+        let k = text::OVERSAMPLE as f32;
+        let u1 = baked.width_px * k / tex.w as f32;
+        let v1 = baked.height_px * k / tex.h as f32;
         let mut faces: [BakedFace; 6] = Default::default();
         faces[FACE_SOUTH] = BakedFace {
             present: true,
@@ -1352,14 +1351,14 @@ fn bake_text_display(
     }
     let bg_a = ((bg >> 24) & 0xFF) as u8;
     if bg_a > 12 {
-        // Vanilla background quad: rect (-1,-1) size (w,h) in the same
-        // transformed space as the ink, i.e. x in [-w/2, +w/2]*s and
-        // y in [1, h+1]*s — 1px pad on the left/top only.
+        // Vanilla background quad: rect (-1,-1)..(w,h) in text pixels, through
+        // the same RotY(PI)*Scale(-0.025)*Translate(1-w/2,-h,0) as the ink:
+        // x in [-w/2, w/2+1]*s, y in [0, h+1]*s.
         let w = baked.width_px as f64;
         let hgt = baked.height_px as f64;
         let x0 = s * (-w / 2.0);
-        let x1 = s * (w / 2.0);
-        let y0 = s;
+        let x1 = s * (w / 2.0 + 1.0);
+        let y0 = 0.0;
         let y1 = s * (hgt + 1.0);
         let bb = Aabb::new(x0, y0, -0.0012, x1, y1, -0.0004);
         let solid = Arc::new(TexImage {

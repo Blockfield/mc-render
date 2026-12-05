@@ -728,12 +728,13 @@ fn text_bake_measures_wrap_and_alignment() {
         false,
     );
     assert_eq!(one.width_px, 9.0);
-    assert_eq!(one.height_px, mc_render::text::LINE_HEIGHT_PX);
+    // Client-measured: a one-line block is 10px (background 11px with its pad).
+    assert_eq!(one.height_px, mc_render::text::LINE_ADVANCE_PX);
     assert!(one.tex.pix.iter().any(|t| t.a > 12));
     // "A A" at line_width 10 wraps: space does not fit, second A moves down.
     let two =
         mc_render::text::bake_text(font.as_ref(), r#"{"text":"A A"}"#, 10.0, "left", 255, false);
-    assert_eq!(two.height_px, 2.0 * mc_render::text::LINE_ADVANCE_PX - 1.0);
+    assert_eq!(two.height_px, 2.0 * mc_render::text::LINE_ADVANCE_PX);
     // Bare JSON list of components (vanilla allows it): bold middle adds 1px.
     let arr = mc_render::text::bake_text(
         font.as_ref(),
@@ -744,6 +745,18 @@ fn text_bake_measures_wrap_and_alignment() {
         false,
     );
     assert_eq!(arr.width_px, 28.0);
+    // A bold space is one pixel wider, as in the client (4 + 1).
+    let spaced = mc_render::text::bake_text(
+        font.as_ref(),
+        r#"{"text":" ","bold":true}"#,
+        200.0,
+        "left",
+        255,
+        false,
+    );
+    assert_eq!(spaced.width_px, 5.0);
+    // The space a line wraps at is dropped: "A A" wraps to two 9px lines.
+    assert_eq!(two.width_px, 9.0);
     assert!(arr.tex.pix.iter().any(|t| t.a > 12));
 }
 
@@ -824,4 +837,47 @@ fn displays_ingest_and_text_changes_the_shot() {
 
     let _ = std::fs::remove_file(&with);
     let _ = std::fs::remove_file(&without);
+}
+
+#[test]
+fn glyph_bake_covers_exactly_its_cell() {
+    // An 8x8 inked cell is 8x8 font pixels: no stroke spills into neighbours
+    // (the client draws one nearest-sampled quad per glyph).
+    let assets = AssetPack::from_bytes(build_display_assets_zip()).unwrap();
+    let font = assets.font().unwrap();
+    let baked =
+        mc_render::text::bake_text(font.as_ref(), r#"{"text":"A"}"#, 200.0, "left", 255, false);
+    let k = mc_render::text::OVERSAMPLE;
+    let inked: Vec<(usize, usize)> = (0..baked.tex.h)
+        .flat_map(|y| (0..baked.tex.w).map(move |x| (x, y)))
+        .filter(|&(x, y)| baked.tex.pix[y * baked.tex.w + x].a > 12)
+        .collect();
+    assert_eq!(inked.len(), 64 * k * k);
+    assert!(inked.iter().all(|&(x, y)| x < 8 * k && y < 8 * k));
+}
+
+#[test]
+fn textures_sample_nearest_texel() {
+    // Block, item and font atlases are nearest-filtered in the client.
+    let black = mc_render::assets::Texel {
+        r: 0,
+        g: 0,
+        b: 0,
+        a: 255,
+    };
+    let white = mc_render::assets::Texel {
+        r: 255,
+        g: 255,
+        b: 255,
+        a: 255,
+    };
+    let tex = mc_render::assets::TexImage {
+        w: 2,
+        h: 1,
+        pix: vec![black, white],
+        has_transparent: false,
+        has_translucent: false,
+    };
+    assert_eq!(tex.sample(0.45, 0.5).r, 0);
+    assert_eq!(tex.sample(0.55, 0.5).r, 255);
 }

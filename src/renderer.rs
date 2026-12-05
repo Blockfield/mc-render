@@ -239,6 +239,7 @@ pub fn render_png(
     let w = cam.width as usize;
     let h = cam.height as usize;
     let cb = CamBasis::from_camera(cam);
+    let cam_rot = (cam.yaw, cam.pitch);
     let clouds = assets.and_then(|a| a.clouds.as_ref());
     let lut = if cam.night_vision {
         minecraft_night_vision_lightmap()
@@ -259,7 +260,8 @@ pub fn render_png(
             for px in 0..w {
                 let u = 2.0 * (px as f64 + 0.5) / w as f64 - 1.0;
                 let (dx, dy, dz) = cb.ray_dir(u, v);
-                let (c, m) = trace_ray(scene, clouds, lut, cb.ox, cb.oy, cb.oz, dx, dy, dz);
+                let (c, m) =
+                    trace_ray(scene, clouds, lut, cam_rot, cb.ox, cb.oy, cb.oz, dx, dy, dz);
                 col_row[px] = c;
                 meta_row[px] = m;
             }
@@ -285,7 +287,7 @@ pub fn render_png(
                         let v = 1.0 - 2.0 * (py as f64 + 0.5 + oy) / h as f64;
                         let (dx, dy, dz) = cb.ray_dir(u, v);
                         let (sc, _) =
-                            trace_ray(scene, clouds, lut, cb.ox, cb.oy, cb.oz, dx, dy, dz);
+                            trace_ray(scene, clouds, lut, cam_rot, cb.ox, cb.oy, cb.oz, dx, dy, dz);
                         r += sc.r;
                         g += sc.g;
                         b += sc.b;
@@ -377,6 +379,8 @@ struct ModelHit {
     shade: bool,
     translucent: bool,
     emissive: bool,
+    /// Block/item display face: lit like an entity, not like a world block.
+    entity_light: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -384,6 +388,7 @@ fn trace_ray(
     w: &WorldScene,
     clouds: Option<&CloudPattern>,
     lut: &[[Rgb; 16]; 16],
+    cam_rot: (f64, f64),
     ox: f64,
     oy: f64,
     oz: f64,
@@ -438,6 +443,9 @@ fn trace_ray(
     let mut accum = Rgb::default();
     let mut transmittance = 1.0f32;
     let mut translucent_hits = 0usize;
+    // A display plane on a voxel boundary is seen from both voxels: a
+    // translucent display hit must not be blended twice.
+    let mut disp_t_min = 0.0f64;
     let mut first_meta = RayMeta::default();
     let mut have_meta = false;
 
@@ -475,20 +483,21 @@ fn trace_ray(
                         inv_x,
                         inv_y,
                         inv_z,
-                        t_cur,
+                        t_cur.max(disp_t_min),
                         disp_hit.t.min(t_next),
                     ) {
                         continue;
                     }
                     let h = intersect_display(
                         de,
+                        cam_rot,
                         ox,
                         oy,
                         oz,
                         dx,
                         dy,
                         dz,
-                        t_cur,
+                        t_cur.max(disp_t_min),
                         disp_hit.t.min(t_next),
                     );
                     if h.hit && h.t < disp_hit.t {
@@ -605,6 +614,9 @@ fn trace_ray(
                 accum.b += transmittance * alpha * col.b;
                 transmittance *= 1.0 - alpha;
                 translucent_hits += 1;
+                if is_disp {
+                    disp_t_min = chosen.t + 1e-6;
+                }
             }
         }
 
@@ -648,7 +660,7 @@ fn trace_ray(
             {
                 continue;
             }
-            let h = intersect_display(de, ox, oy, oz, dx, dy, dz, 0.0, t_end);
+            let h = intersect_display(de, cam_rot, ox, oy, oz, dx, dy, dz, 0.0, t_end);
             if h.hit {
                 hits.push((h.t, h, de.brightness_override));
             }
@@ -756,6 +768,7 @@ fn intersect_full_water(
         shade: f.shade,
         translucent: true,
         emissive: f.emissive,
+        entity_light: false,
     }
 }
 
@@ -800,34 +813,28 @@ fn intersect_fallback_cube(
         shade: def.light_level < 12,
         translucent: def.transparent,
         emissive: def.light_level >= 12,
+        entity_light: false,
     }
 }
 
 /// Camera-facing rotation for non-fixed `billboard` displays, matching vanilla
 /// `DisplayRenderer`: vertical yaws to the camera, horizontal pitches to it,
 /// center does both. `None` means fixed (use the baked matrices).
-fn billboard_matrices(de: &DisplayEntity, ox: f64, oy: f64, oz: f64) -> Option<(Affine3x4, Mat3)> {
+/// Vanilla DisplayRenderer.calculateOrientation: billboards take the camera
+/// angles (yaw - 180, -pitch), not the direction to the entity.
+fn billboard_matrices(de: &DisplayEntity, cam_rot: (f64, f64)) -> Option<(Affine3x4, Mat3)> {
     if de.billboard == 0 {
         return None;
     }
-    let dx = ox - de.anchor[0];
-    let dy = oy - de.anchor[1];
-    let dz = oz - de.anchor[2];
-    let theta = dx.atan2(dz);
-    let len = dx.hypot(dy).hypot(dz).max(1e-6);
-    let p_cam = (-dy / len).asin();
-    let rot_yaw = Affine3x4::from_axis_angle(0.0, 1.0, 0.0, theta);
-    let rot = match de.billboard {
-        1 => rot_yaw.mul(&Affine3x4::from_axis_angle(
-            1.0,
-            0.0,
-            0.0,
-            de.pitch.to_radians(),
-        )),
-        2 => Affine3x4::from_axis_angle(0.0, 1.0, 0.0, (-de.yaw).to_radians())
-            .mul(&Affine3x4::from_axis_angle(1.0, 0.0, 0.0, p_cam)),
-        _ => rot_yaw.mul(&Affine3x4::from_axis_angle(1.0, 0.0, 0.0, p_cam)),
+    let (cam_yaw, cam_pitch) = (cam_rot.0 - 180.0, -cam_rot.1);
+    let (yaw, pitch) = match de.billboard {
+        1 => (cam_yaw, de.pitch),
+        2 => (de.yaw, cam_pitch),
+        _ => (cam_yaw, cam_pitch),
     };
+    let rot = Affine3x4::from_axis_angle(0.0, 1.0, 0.0, (-yaw).to_radians()).mul(
+        &Affine3x4::from_axis_angle(1.0, 0.0, 0.0, pitch.to_radians()),
+    );
     let fwd = Affine3x4::translation(de.anchor[0], de.anchor[1], de.anchor[2])
         .mul(&rot)
         .mul(&de.tail);
@@ -839,6 +846,7 @@ fn billboard_matrices(de: &DisplayEntity, ox: f64, oy: f64, oz: f64) -> Option<(
 #[allow(clippy::too_many_arguments)]
 fn intersect_display(
     de: &DisplayEntity,
+    cam_rot: (f64, f64),
     ox: f64,
     oy: f64,
     oz: f64,
@@ -848,7 +856,7 @@ fn intersect_display(
     t_min: f64,
     t_max: f64,
 ) -> ModelHit {
-    let (inv, fwd_rot) = match billboard_matrices(de, ox, oy, oz) {
+    let (inv, fwd_rot) = match billboard_matrices(de, cam_rot) {
         Some((inv, fr)) => (inv, fr),
         None => (de.inv_mat, de.fwd_rot),
     };
@@ -888,6 +896,9 @@ fn intersect_display(
     h.in_x = in_x;
     h.in_y = in_y;
     h.in_z = in_z;
+    // shortcut: text quads are the only shade=false display faces we build;
+    // a block/item model element with "shade": false would also go unlit.
+    h.entity_light = h.shade;
     h
 }
 
@@ -970,6 +981,7 @@ fn intersect_unit_box_fallback(
         shade: true,
         translucent: color.a < 250,
         emissive: false,
+        entity_light: false,
     }
 }
 
@@ -1048,6 +1060,7 @@ fn intersect_baked_model(
             shade: f.shade,
             translucent: f.translucent,
             emissive: f.emissive,
+            entity_light: false,
         };
     }
 
@@ -1201,6 +1214,7 @@ fn intersect_element_faces(
             shade: f.shade,
             translucent: f.translucent,
             emissive: f.emissive,
+            entity_light: false,
         })
     };
 
@@ -1214,6 +1228,17 @@ fn intersect_element_faces(
         return hit;
     }
     ModelHit::default()
+}
+
+/// `minecraft_mix_light`: ambient 0.4 plus 0.6 per level light
+/// (0.2, 1, -0.7) and (-0.2, 1, 0.7), normalized, capped at 1.
+fn entity_diffuse(nx: f64, ny: f64, nz: f64) -> f32 {
+    let len = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-9);
+    let (nx, ny, nz) = (nx / len, ny / len, nz / len);
+    let k = 1.0 / (0.2f64 * 0.2 + 1.0 + 0.7 * 0.7).sqrt();
+    let l0 = ((0.2 * nx + ny - 0.7 * nz) * k).max(0.0);
+    let l1 = ((-0.2 * nx + ny + 0.7 * nz) * k).max(0.0);
+    ((l0 + l1) * 0.6 + 0.4).min(1.0) as f32
 }
 
 /// Shades a surface hit using Mojang's exact vanilla sRGB framebuffer pipeline:
@@ -1241,8 +1266,11 @@ fn shade_hit(
         return apply_fog(Rgb::new(ar, ag, ab), sky, h.t);
     }
 
-    // Exact Mojang ClientLevel.getShade directional multipliers.
-    let face_shade: f32 = if h.shade {
+    // Displays go through the entity shaders (minecraft_mix_light with the
+    // level lights of Lighting.setupLevel); world blocks use ClientLevel.getShade.
+    let face_shade: f32 = if h.entity_light {
+        entity_diffuse(h.nx, h.ny, h.nz)
+    } else if h.shade {
         if h.in_y > 0 {
             1.00
         } else if h.in_y < 0 {
@@ -1610,5 +1638,21 @@ fn dominant_axis_normal(dx: f64, dy: f64, dz: f64) -> (i32, i32, i32) {
         (0, if dy >= 0.0 { 1 } else { -1 }, 0)
     } else {
         (0, 0, if dz >= 0.0 { 1 } else { -1 })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::entity_diffuse;
+
+    #[test]
+    fn display_faces_use_entity_lighting() {
+        // minecraft_mix_light with the level lights: top full, bottom ambient,
+        // north/south 0.74, east/west 0.50 (block shading would give 0.8/0.6).
+        assert!((entity_diffuse(0.0, 1.0, 0.0) - 1.0).abs() < 1e-6);
+        assert!((entity_diffuse(0.0, -1.0, 0.0) - 0.4).abs() < 1e-6);
+        assert!((entity_diffuse(0.0, 0.0, -1.0) - 0.7395).abs() < 1e-3);
+        assert!((entity_diffuse(0.0, 0.0, 1.0) - 0.7395).abs() < 1e-3);
+        assert!((entity_diffuse(1.0, 0.0, 0.0) - 0.4970).abs() < 1e-3);
     }
 }

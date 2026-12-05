@@ -40,9 +40,7 @@ pub struct TexImage {
 }
 
 impl TexImage {
-    /// Vanilla-style bilinear tap (GPU linear filtering without mipmaps).
-    /// Nearest-neighbor here widens every glyph/sprite edge by up to a pixel
-    /// versus the client, which tanks thin-stroke silhouette IoU.
+    /// Nearest texel, as the client samples block, item and font atlases.
     #[inline]
     pub fn sample(&self, u: f32, v: f32) -> Texel {
         if self.w == 0 || self.h == 0 {
@@ -53,32 +51,11 @@ impl TexImage {
                 a: 255,
             };
         }
-        let fx = (u.clamp(0.0, 1.0) * self.w as f32 - 0.5).clamp(0.0, self.w as f32 - 1.0);
-        let fy = (v.clamp(0.0, 1.0) * self.h as f32 - 0.5).clamp(0.0, self.h as f32 - 1.0);
-        let x0 = fx as usize;
-        let y0 = fy as usize;
-        let x1 = (x0 + 1).min(self.w - 1);
-        let y1 = (y0 + 1).min(self.h - 1);
-        let tx = fx - x0 as f32;
-        let ty = fy - y0 as f32;
-        let a = &self.pix[y0 * self.w + x0];
-        let b = &self.pix[y0 * self.w + x1];
-        let c = &self.pix[y1 * self.w + x0];
-        let d = &self.pix[y1 * self.w + x1];
-        // Straight (non-premultiplied) blend; alpha coverage drives cutouts.
-        let ch = |f: fn(&Texel) -> u8| {
-            let v = f(a) as f32 * (1.0 - tx) * (1.0 - ty)
-                + f(b) as f32 * tx * (1.0 - ty)
-                + f(c) as f32 * (1.0 - tx) * ty
-                + f(d) as f32 * tx * ty;
-            v.round().clamp(0.0, 255.0) as u8
-        };
-        Texel {
-            r: ch(|t| t.r),
-            g: ch(|t| t.g),
-            b: ch(|t| t.b),
-            a: ch(|t| t.a),
-        }
+        let u = u.clamp(0.0, 1.0);
+        let v = v.clamp(0.0, 1.0);
+        let x = ((u * self.w as f32) as usize).min(self.w - 1);
+        let y = ((v * self.h as f32) as usize).min(self.h - 1);
+        self.pix[y * self.w + x]
     }
 }
 
@@ -480,43 +457,58 @@ impl AssetPack {
             }
             let ux = 16.0 / tex.w as f64;
             let uy = 16.0 / tex.h as f64;
+            let opaque = |x: i64, y: i64| {
+                x >= 0
+                    && y >= 0
+                    && (x as usize) < tex.w
+                    && (y as usize) < tex.h
+                    && tex.pix[y as usize * tex.w + x as usize].a > 12
+            };
+            // ItemModelGenerator: one front and back quad plus a side quad on
+            // every edge towards a transparent pixel, coloured by that pixel.
+            // Interior sides must not exist: they leak as bright seams.
             for y in 0..tex.h {
-                let mut x = 0;
-                while x < tex.w {
-                    if tex.pix[y * tex.w + x].a <= 12 {
-                        x += 1;
+                for x in 0..tex.w {
+                    let (xi, yi) = (x as i64, y as i64);
+                    if !opaque(xi, yi) {
                         continue;
                     }
-                    let x0 = x;
-                    while x < tex.w && tex.pix[y * tex.w + x].a > 12 {
-                        x += 1;
-                    }
+                    let (u0, u1) = (x as f64 * ux, (x + 1) as f64 * ux);
+                    let (v0, v1) = (y as f64 * uy, (y + 1) as f64 * uy);
+                    let px_uv = Some(vec![u0, v0, u1, v1]);
+                    let faces = [
+                        ("north", true),
+                        ("south", true),
+                        ("up", !opaque(xi, yi - 1)),
+                        ("down", !opaque(xi, yi + 1)),
+                        ("west", !opaque(xi - 1, yi)),
+                        ("east", !opaque(xi + 1, yi)),
+                    ]
+                    .into_iter()
+                    .filter(|&(_, on)| on)
+                    .map(|(n, _)| {
+                        let uv = if n == "north" || n == "south" {
+                            None
+                        } else {
+                            px_uv.clone()
+                        };
+                        (
+                            n.to_owned(),
+                            RawElemFace {
+                                uv,
+                                texture: resolved.clone(),
+                                rotation: 0,
+                                tintindex: None,
+                            },
+                        )
+                    })
+                    .collect();
                     let re = RawElement {
-                        from: [x0 as f64 * ux, (tex.h - y - 1) as f64 * uy, 7.5],
-                        to: [x as f64 * ux, (tex.h - y) as f64 * uy, 8.5],
+                        from: [x as f64 * ux, (tex.h - y - 1) as f64 * uy, 7.5],
+                        to: [(x + 1) as f64 * ux, (tex.h - y) as f64 * uy, 8.5],
                         rotation: None,
                         shade: None,
-                        faces: [
-                            ("down", resolved.as_str()),
-                            ("up", resolved.as_str()),
-                            ("north", resolved.as_str()),
-                            ("south", resolved.as_str()),
-                            ("west", resolved.as_str()),
-                            ("east", resolved.as_str()),
-                        ]
-                        .into_iter()
-                        .map(|(n, t)| {
-                            (
-                                n.to_owned(),
-                                RawElemFace {
-                                    uv: None,
-                                    texture: t.to_owned(),
-                                    rotation: 0,
-                                    tintindex: None,
-                                },
-                            )
-                        })
-                        .collect(),
+                        faces,
                     };
                     if let Some(be) =
                         self.bake_element(&re, textures, 0, 0, false, "generated", false, false)
@@ -1018,6 +1010,8 @@ pub struct FontGlyph {
     pub v1: f32,
     pub advance: f32,
     pub ascent: f32,
+    /// Font pixels per texel: provider `height` / cell height (unifont 0.5).
+    pub scale: f32,
 }
 
 /// Vanilla `default.json` font: ordered provider merge of bitmap glyphs,
@@ -1192,6 +1186,7 @@ impl AssetPack {
                     v1: (r + 1) as f32 / rows as f32,
                     advance,
                     ascent,
+                    scale: pixel_scale as f32,
                 });
             }
         }
@@ -1271,6 +1266,7 @@ impl AssetPack {
                 v1: 1.0,
                 advance: if wide { 16.0 } else { 8.0 },
                 ascent: 7.0,
+                scale: 0.5,
             });
         }
     }

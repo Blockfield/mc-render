@@ -11,6 +11,8 @@ pub const LINE_HEIGHT_PX: f32 = 9.0;
 /// Vanilla `Font.lineHeight` advance: 9px glyphs + 1px leading.
 pub const LINE_ADVANCE_PX: f32 = 10.0;
 pub const BACKGROUND_PAD_PX: f32 = 1.0;
+/// Bake texels per font pixel: italic shear moves in fractions of a pixel.
+pub const OVERSAMPLE: usize = 4;
 
 /// 16 vanilla `TextColor` names plus `#RRGGBB`.
 pub fn parse_text_color(name: &str) -> Option<[u8; 3]> {
@@ -147,10 +149,11 @@ fn shape_runs(runs: &[Run], font: &FontPack) -> Vec<Shaped> {
                 continue;
             }
             if let Some(w) = font.spaces.get(&ch) {
+                // GlyphInfo.getAdvance(bold): spaces widen by the bold offset too.
                 out.push(Shaped {
                     ch,
                     style: run.style,
-                    advance: *w,
+                    advance: *w + if run.style.bold { 1.0 } else { 0.0 },
                     space: true,
                 });
                 continue;
@@ -249,18 +252,26 @@ fn wrap_paragraph(glyphs: &[Shaped], max_width: f32) -> Vec<BakedLine> {
                     width: cur_w,
                 });
                 cur_w = 0.0;
-            } else if !cur.is_empty() || !lines.is_empty() || cur_w > 0.0 {
+            } else {
+                // Typed leading spaces stay, as in StringSplitter.
                 cur.push((g.clone(), cur_w));
                 cur_w += g.advance;
             }
-            // Leading spaces at the very start are skipped.
             continue;
         }
         word.push(g.clone());
         word_w += g.advance;
     }
     flush_word(&mut cur, &mut cur_w, &mut lines, &mut word, &mut word_w);
-    // Trailing-space trim is cosmetic; keep lines even when empty.
+    // StringSplitter drops the space a line breaks at: wrapped lines end at
+    // their last glyph (right/centre alignment depends on it). The final
+    // line keeps typed trailing spaces.
+    for line in &mut lines {
+        while line.glyphs.last().is_some_and(|(g, _)| g.ch == ' ') {
+            let (_, x) = line.glyphs.pop().unwrap();
+            line.width = x;
+        }
+    }
     lines.push(BakedLine {
         glyphs: cur,
         width: cur_w,
@@ -322,11 +333,12 @@ pub fn bake_text(
     }
 
     let block_w = lines.iter().map(|l| l.width).fold(0.0f32, f32::max);
-    // Vanilla: lineHeight 9 + 1 leading; block height lines*10-1.
-    let block_h = lines.len() as f32 * LINE_ADVANCE_PX - 1.0;
+    // Vanilla: lineHeight 9 + 1 leading per line, block height lines*10
+    // (measured against the client: one line's background is 11px tall).
+    let block_h = lines.len() as f32 * LINE_ADVANCE_PX;
     // +2px right/bottom margin for bold/shadow/italic overhang.
-    let tex_w = (block_w.ceil() as usize + 2).max(1);
-    let tex_h = (block_h.ceil() as usize + 2).max(1);
+    let tex_w = (block_w.ceil() as usize + 2) * OVERSAMPLE;
+    let tex_h = (block_h.ceil() as usize + 2) * OVERSAMPLE;
     let mut pix = vec![
         Texel {
             r: 0,
@@ -358,6 +370,28 @@ pub fn bake_text(
             a: (out_a * 255.0) as u8,
         };
     };
+    // Fills the bake texels whose centres fall in the font-pixel rect; italic
+    // shears each texel row by BakedGlyph's 1 - 0.25 * (y - line top).
+    let k = OVERSAMPLE as f32;
+    let fill = |pix: &mut [Texel],
+                x: f32,
+                y: f32,
+                w: f32,
+                h: f32,
+                italic: Option<f32>,
+                col: [u8; 3],
+                a: u8| {
+        let ty0 = (y * k - 0.5).ceil() as i32;
+        let ty1 = ((y + h) * k - 0.5).ceil() as i32;
+        for ty in ty0..ty1 {
+            let shift = italic.map_or(0.0, |top| 1.0 - 0.25 * ((ty as f32 + 0.5) / k - top));
+            let tx0 = ((x + shift) * k - 0.5).ceil() as i32;
+            let tx1 = ((x + shift + w) * k - 0.5).ceil() as i32;
+            for tx in tx0..tx1 {
+                put(pix, tx, ty, col[0], col[1], col[2], a);
+            }
+        }
+    };
 
     for (li, line) in lines.iter().enumerate() {
         let x0 = match alignment {
@@ -375,37 +409,33 @@ pub fn bake_text(
             };
             let baseline = top + 7.0;
             let gx = x0 + dx;
+            // Vanilla draws each glyph as one quad over its cell, sampled
+            // nearest: a texel covers `scale` font pixels (unifont 0.5).
+            let italic = g.style.italic.then_some(top);
             let draw_glyph = |pix: &mut [Texel], ox: f32, oy: f32, col: [u8; 3], a_mul: f32| {
-                let gw = gl.tex.w as f32;
-                let gh = gl.tex.h as f32;
-                for row in 0..gl.tex.h {
-                    let sy = row as f32 / gh;
-                    let v = gl.v0 + (gl.v1 - gl.v0) * sy;
-                    let ty = gl.tex.h as f32 * v;
-                    for col_i in 0..gl.tex.w {
-                        let sx = col_i as f32 / gw;
-                        let u = gl.u0 + (gl.u1 - gl.u0) * sx;
-                        let tx = gl.tex.w as f32 * u;
-                        let t = gl.tex.sample(u, v);
-                        if t.a < 128 {
+                let t = &gl.tex;
+                let cx0 = (gl.u0 * t.w as f32).round() as usize;
+                let cy0 = (gl.v0 * t.h as f32).round() as usize;
+                let cw = ((gl.u1 - gl.u0) * t.w as f32).round() as usize;
+                let ch = ((gl.v1 - gl.v0) * t.h as f32).round() as usize;
+                let sc = gl.scale;
+                for cy in 0..ch {
+                    for cx in 0..cw {
+                        let tx = &t.pix[(cy0 + cy) * t.w + cx0 + cx];
+                        if tx.a < 128 {
                             continue;
                         }
-                        let mut px = gx + (tx - (gl.u0 * gl.tex.w as f32)) + ox;
-                        let py = baseline - gl.ascent + (ty - (gl.v0 * gl.tex.h as f32)) + oy;
-                        if g.style.italic {
-                            px += (gl.ascent - (ty - gl.v0 * gl.tex.h as f32)) * 0.15;
-                        }
-                        let _ = sx;
-                        let _ = sy;
-                        let aa = (t.a as f32 / 255.0 * a_mul * 255.0) as u8;
-                        put(
+                        let y0 = baseline - gl.ascent + cy as f32 * sc + oy;
+                        let x0 = gx + cx as f32 * sc + ox;
+                        fill(
                             pix,
-                            px.round() as i32,
-                            py.round() as i32,
-                            col[0],
-                            col[1],
-                            col[2],
-                            aa,
+                            x0,
+                            y0,
+                            sc,
+                            sc,
+                            italic,
+                            col,
+                            (tx.a as f32 * a_mul) as u8,
                         );
                     }
                 }
@@ -427,26 +457,16 @@ pub fn bake_text(
             }
             // Decorations span the glyph advance.
             let deco = |pix: &mut [Texel], y: f32, col: [u8; 3], a_mul: f32| {
-                let n = g.advance.ceil() as i32;
-                for i in 0..n {
-                    let px = (gx
-                        + i as f32
-                        + if g.style.italic {
-                            (7.0 - (y - top)) * 0.15
-                        } else {
-                            0.0
-                        })
-                    .round() as i32;
-                    put(
-                        pix,
-                        px,
-                        y.round() as i32,
-                        col[0],
-                        col[1],
-                        col[2],
-                        (255.0 * a_mul) as u8,
-                    );
-                }
+                fill(
+                    pix,
+                    gx,
+                    y,
+                    g.advance,
+                    1.0,
+                    italic,
+                    col,
+                    (255.0 * a_mul) as u8,
+                );
             };
             if shadow {
                 let sc = [
