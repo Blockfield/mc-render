@@ -102,13 +102,14 @@ pub fn biome_climate(id: &str) -> (f32, f32) {
         "grove" => (-0.2, 0.8),
         "frozen_peaks" | "jagged_peaks" => (-0.7, 0.9),
         "desert" | "badlands" | "eroded_badlands" | "wooded_badlands" => (2.0, 0.0),
-        "savanna" | "savanna_plateau" | "windswept_savanna" => (1.2, 0.0),
-        "jungle" | "bamboo_jungle" | "sparse_jungle" => (0.95, 0.9),
+        "savanna" | "savanna_plateau" | "windswept_savanna" => (2.0, 0.0),
+        "jungle" | "bamboo_jungle" => (0.95, 0.9),
+        "sparse_jungle" => (0.95, 0.8),
         "swamp" => (0.8, 0.9),
-        "mangrove_swamp" => (0.85, 0.9),
+        "mangrove_swamp" => (0.8, 0.9),
         "windswept_hills" | "windswept_gravelly_hills" | "windswept_forest" => (0.2, 0.3),
         "stony_peaks" => (1.0, 0.3),
-        "meadow" => (0.25, 0.8),
+        "meadow" => (0.5, 0.8),
         "cherry_grove" => (0.5, 0.8),
         "pale_garden" => (0.9, 0.4),
         "stony_shore" => (0.2, 0.3),
@@ -116,6 +117,21 @@ pub fn biome_climate(id: &str) -> (f32, f32) {
         | "basalt_deltas" => (2.0, 0.0),
         _ => (0.8, 0.4),
     }
+}
+
+/// Biomes whose vanilla grass/foliage colour is a fixed override or a modifier
+/// (badlands, swamps, dark forest): keep the hardcoded colours, not the colormap.
+pub fn has_fixed_tint(id: &str) -> bool {
+    let name = id.rsplit_once(':').map_or(id, |(_, n)| n);
+    matches!(
+        name,
+        "badlands"
+            | "eroded_badlands"
+            | "wooded_badlands"
+            | "swamp"
+            | "mangrove_swamp"
+            | "dark_forest"
+    )
 }
 
 /// Redstone wire colour for a `power` of 0..=15 (vanilla `RedStoneWireBlock.getColorForPower`).
@@ -146,6 +162,14 @@ mod tests {
         assert_ne!(biome_colors("minecraft:desert").grass, PLAINS.grass);
         assert_ne!(biome_colors("swamp").water, PLAINS.water);
         assert_eq!(biome_colors("modpack:strange").grass, PLAINS.grass);
+    }
+
+    #[test]
+    fn fixed_tint_biomes_skip_the_colormap() {
+        assert!(has_fixed_tint("minecraft:swamp") && has_fixed_tint("badlands"));
+        assert!(!has_fixed_tint("minecraft:plains"));
+        assert_eq!(biome_climate("minecraft:savanna"), (2.0, 0.0));
+        assert_eq!(biome_climate("meadow"), (0.5, 0.8));
     }
 
     #[test]

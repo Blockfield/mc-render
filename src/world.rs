@@ -758,6 +758,10 @@ impl WorldScene {
             let Some(slot) = self.biome_colors.get_mut(usize::from(id)) else {
                 continue;
             };
+            // Vanilla overrides or modifies these colours instead of reading the colormap.
+            if crate::biome::has_fixed_tint(&name) {
+                continue;
+            }
             let (temperature, downfall) = biome_climate(&name);
             if let Some(map) = &assets.grass_map {
                 slot.grass = crate::assets::colormap_color(map, temperature, downfall);
