@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::assets::{AssetPack, BakedElement, BakedModel, CloudPattern, Texel, TintKind};
+use crate::assets::{AssetPack, BakedElement, BakedModel, BakedTri, CloudPattern, Texel, TintKind};
 use crate::math::{Aabb, Affine3x4, Mat3, floor_div16, safe_inv};
 use crate::world::{BlockDef, DisplayEntity, WorldScene, normal_to_face};
 
@@ -569,6 +569,67 @@ fn trace_ray(
                     {
                         voxel_hits[n_voxel] = h;
                         n_voxel += 1;
+                    }
+                    if n_voxel == 2 && voxel_hits[1].t < voxel_hits[0].t {
+                        voxel_hits.swap(0, 1);
+                    }
+                }
+            }
+
+            // Geometry protruding from neighbouring blocks (tall doors, wire, teeth) reaches
+            // into this voxel, which may itself be air; the neighbour's own pass stops at
+            // its voxel boundary.
+            if let Some(refs) = w.overhang_index.get(&(vx, vy, vz)) {
+                let mut over = ModelHit::default();
+                for &(bx, by, bz) in refs {
+                    if bx == vx && by == vy && bz == vz {
+                        continue;
+                    }
+                    let nid = w.block_id_at(bx, by, bz);
+                    if nid == 0 {
+                        continue;
+                    }
+                    let ndef = &w.defs[nid as usize];
+                    let Some(nm) = ndef.model.as_ref() else {
+                        continue;
+                    };
+                    if nm.invisible {
+                        continue;
+                    }
+                    let nmask = if ndef.cull_same_neighbor {
+                        compute_cull_mask(w, bx, by, bz, nid, ndef.is_water)
+                    } else {
+                        0
+                    };
+                    let h = intersect_baked_model(
+                        nm,
+                        ox - f64::from(bx),
+                        oy - f64::from(by),
+                        oz - f64::from(bz),
+                        dx,
+                        dy,
+                        dz,
+                        inv_x,
+                        inv_y,
+                        inv_z,
+                        t_cur,
+                        t_next,
+                        false,
+                        0,
+                        0,
+                        0,
+                        nmask,
+                    );
+                    if h.hit && (!over.hit || h.t < over.t) {
+                        over = h;
+                    }
+                }
+                if over.hit {
+                    if n_voxel < 2 {
+                        voxel_hits[n_voxel] = over;
+                        n_voxel += 1;
+                    } else if over.t < voxel_hits[1].t {
+                        voxel_hits[1] = over;
                     }
                     if n_voxel == 2 && voxel_hits[1].t < voxel_hits[0].t {
                         voxel_hits.swap(0, 1);
@@ -1395,7 +1456,90 @@ fn intersect_baked_model(
             best = h;
         }
     }
+    for t in &m.tris {
+        if let Some(h) = intersect_tri(t, ox, oy, oz, dx, dy, dz, t_min, best.t) {
+            best = h;
+        }
+    }
     best
+}
+
+/// Double-sided Möller–Trumbore hit on one baked OBJ triangle (block space).
+#[allow(clippy::too_many_arguments)]
+fn intersect_tri(
+    t: &BakedTri,
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    t_min: f64,
+    t_max: f64,
+) -> Option<ModelHit> {
+    let (e1x, e1y, e1z) = (t.v1[0] - t.v0[0], t.v1[1] - t.v0[1], t.v1[2] - t.v0[2]);
+    let (e2x, e2y, e2z) = (t.v2[0] - t.v0[0], t.v2[1] - t.v0[1], t.v2[2] - t.v0[2]);
+    let (px, py, pz) = (
+        dy * e2z - dz * e2y,
+        dz * e2x - dx * e2z,
+        dx * e2y - dy * e2x,
+    );
+    let det = e1x * px + e1y * py + e1z * pz;
+    if det.abs() < 1e-12 {
+        return None;
+    }
+    let inv = 1.0 / det;
+    let (tx, ty, tz) = (ox - t.v0[0], oy - t.v0[1], oz - t.v0[2]);
+    let u = (tx * px + ty * py + tz * pz) * inv;
+    if !(0.0..=1.0).contains(&u) {
+        return None;
+    }
+    let (qx, qy, qz) = (
+        ty * e1z - tz * e1y,
+        tz * e1x - tx * e1z,
+        tx * e1y - ty * e1x,
+    );
+    let v = (dx * qx + dy * qy + dz * qz) * inv;
+    if v < 0.0 || u + v > 1.0 {
+        return None;
+    }
+    let th = (e2x * qx + e2y * qy + e2z * qz) * inv;
+    if th < t_min || th > t_max {
+        return None;
+    }
+    let w0 = 1.0 - u - v;
+    let (su, sv) = (
+        (t.uv0[0] as f64 * w0 + t.uv1[0] as f64 * u + t.uv2[0] as f64 * v) as f32,
+        (t.uv0[1] as f64 * w0 + t.uv1[1] as f64 * u + t.uv2[1] as f64 * v) as f32,
+    );
+    let sample = t
+        .tex
+        .as_ref()
+        .map(|tex| tex.sample(su, sv))
+        .unwrap_or_default();
+    if sample.a <= 12 {
+        return None;
+    }
+    let (in_x, in_y, in_z) = dominant_axis_normal(t.n[0], t.n[1], t.n[2]);
+    Some(ModelHit {
+        hit: true,
+        t: th,
+        nx: t.n[0],
+        ny: t.n[1],
+        nz: t.n[2],
+        in_x,
+        in_y,
+        in_z,
+        u: su,
+        v: sv,
+        sample,
+        shade: t.shade,
+        translucent: t.translucent,
+        emissive: t.emissive,
+        entity_light: false,
+        tint_index: None,
+        tint_kind: TintKind::None,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

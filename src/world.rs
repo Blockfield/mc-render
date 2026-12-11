@@ -165,6 +165,12 @@ pub struct ChunkData {
     pub max_section_y: i32,
 }
 
+/// Voxels reached by block geometry protruding outside its own cube:
+/// voxel -> protruding block positions. The raymarcher tests each voxel's own
+/// model only, so without this index overhanging decor (tall doors, wire,
+/// teeth) is clipped at the voxel border.
+pub type OverhangIndex = FxHashMap<(i32, i32, i32), Vec<(i32, i32, i32)>>;
+
 #[derive(Debug, Default, Clone, Copy, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EntityWarnings {
@@ -219,6 +225,7 @@ pub struct WorldScene {
     pub overlays: Vec<DisplayEntity>, // see-through text displays, composited over everything
     biome_colors: Vec<BiomeColors>,
     biome_index: FxHashMap<String, u8>,
+    pub overhang_index: OverhangIndex,
 }
 
 impl WorldScene {
@@ -258,6 +265,107 @@ impl WorldScene {
             overlays: Vec::new(),
             biome_colors: vec![PLAINS],
             biome_index: FxHashMap::from_iter([("minecraft:plains".to_owned(), 0)]),
+            overhang_index: OverhangIndex::default(),
+        }
+    }
+
+    /// Index every block whose baked geometry sticks out of its own cube, so
+    /// the raymarcher can test protruding parts from the voxels they reach.
+    /// Runs once after all chunks are ingested; skips sections whose palette
+    /// holds no overhanging def, and models spanning over 8 voxels per axis.
+    fn build_overhang_index(&mut self) {
+        const MAX_SPAN: i32 = 8;
+        const MAX_ENTRIES: usize = 512_000;
+        let overhanging: FxHashSet<u16> = self
+            .defs
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| d.model.as_ref().is_some_and(|m| m.overhang().is_some()))
+            .map(|(i, _)| i as u16)
+            .collect();
+        if overhanging.is_empty() {
+            return;
+        }
+        let mut entries = 0usize;
+        'chunks: for (&(ckx, ckz), ch) in &self.chunks {
+            for (&sy, sec) in &ch.sections {
+                let check = |id: u16| overhanging.contains(&id);
+                let uniform_hit = if sec.blocks.is_none() {
+                    Some(check(sec.uniform))
+                } else {
+                    None
+                };
+                if uniform_hit == Some(false) {
+                    continue;
+                }
+                // Collect overhanging voxels in this section.
+                let mut hits: Vec<(usize, u16)> = Vec::new();
+                if let Some(arr) = sec.blocks.as_ref() {
+                    for (i, &id) in arr.iter().enumerate() {
+                        if id != 0 && check(id) {
+                            hits.push((i, id));
+                        }
+                    }
+                } else if uniform_hit == Some(true) {
+                    // Uniform overhanging section: every voxel protrudes.
+                    for i in 0..4096usize {
+                        hits.push((i, sec.uniform));
+                    }
+                }
+                if hits.is_empty() {
+                    continue;
+                }
+                for (i, id) in hits {
+                    let Some(model) = self.defs[id as usize].model.as_ref() else {
+                        continue;
+                    };
+                    let Some(local) = model.overhang() else {
+                        continue;
+                    };
+                    let (lx, ly, lz) = (i & 15, (i >> 8) & 15, (i >> 4) & 15);
+                    let (bx, by, bz) = (
+                        ckx * 16 + lx as i32,
+                        sy * 16 + ly as i32,
+                        ckz * 16 + lz as i32,
+                    );
+                    let (x0, x1) = (
+                        (bx as f64 + local.min_x).floor() as i32,
+                        (bx as f64 + local.max_x).ceil() as i32,
+                    );
+                    let (y0, y1) = (
+                        (by as f64 + local.min_y).floor() as i32,
+                        (by as f64 + local.max_y).ceil() as i32,
+                    );
+                    let (z0, z1) = (
+                        (bz as f64 + local.min_z).floor() as i32,
+                        (bz as f64 + local.max_z).ceil() as i32,
+                    );
+                    if x1 - x0 > MAX_SPAN || y1 - y0 > MAX_SPAN || z1 - z0 > MAX_SPAN {
+                        continue;
+                    }
+                    for oy in y0..y1 {
+                        for oz in z0..z1 {
+                            for ox in x0..x1 {
+                                if ox == bx && oy == by && oz == bz {
+                                    continue;
+                                }
+                                self.overhang_index
+                                    .entry((ox, oy, oz))
+                                    .or_default()
+                                    .push((bx, by, bz));
+                                entries += 1;
+                                if entries >= MAX_ENTRIES {
+                                    self.warn(
+                                        "overhang index capped: some protruding decor may clip"
+                                            .to_owned(),
+                                    );
+                                    break 'chunks;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -302,6 +410,12 @@ impl WorldScene {
             return 0;
         }
         let model = assets.and_then(|ap| ap.resolve_model(full_name, props, &key));
+        // An intentionally empty model (air parent, blank variant) is not a
+        // missing model: the block is invisible, never a fallback cube.
+        if model.as_ref().is_some_and(|m| m.invisible) {
+            self.def_index.insert(key, 0);
+            return 0;
+        }
         let light_level = model
             .as_ref()
             .map(|m| m.light_level)
@@ -1068,6 +1182,7 @@ impl<'a> AnvilLoader<'a> {
             }
             self.scene.has_light = true;
         }
+        self.scene.build_overhang_index();
         Ok(self.scene)
     }
 }
@@ -1606,6 +1721,8 @@ fn ingest_signs(
         if !elements.is_empty() {
             let model = BakedModel {
                 elements,
+                tris: Vec::new(),
+                invisible: false,
                 full_opaque: false,
                 is_full_cube: false,
                 transparent: true,
@@ -2105,11 +2222,24 @@ fn push_display(
     }
     let inv = fwd.invert()?;
     let local_bounds = match &model {
-        Some(m) if !m.elements.is_empty() => m
-            .elements
-            .iter()
-            .skip(1)
-            .fold(m.elements[0].bounds, |acc, e| acc.union(e.bounds)),
+        Some(m) if !m.elements.is_empty() || !m.tris.is_empty() => {
+            let mut acc: Option<Aabb> = None;
+            for e in &m.elements {
+                acc = Some(acc.map_or(e.bounds, |a: Aabb| a.union(e.bounds)));
+            }
+            for t in &m.tris {
+                let b = Aabb::new(
+                    t.v0[0].min(t.v1[0]).min(t.v2[0]),
+                    t.v0[1].min(t.v1[1]).min(t.v2[1]),
+                    t.v0[2].min(t.v1[2]).min(t.v2[2]),
+                    t.v0[0].max(t.v1[0]).max(t.v2[0]),
+                    t.v0[1].max(t.v1[1]).max(t.v2[1]),
+                    t.v0[2].max(t.v1[2]).max(t.v2[2]),
+                );
+                acc = Some(acc.map_or(b, |a: Aabb| a.union(b)));
+            }
+            acc.unwrap_or(Aabb::UNIT)
+        }
         _ => Aabb::UNIT,
     };
     let world_fixed = local_bounds.transform(&fwd);
@@ -2304,6 +2434,8 @@ fn bake_text_display(
                 bounds: box_aabb,
                 single_sided: true,
             }],
+            tris: Vec::new(),
+            invisible: false,
             full_opaque: false,
             is_full_cube: false,
             transparent: true,

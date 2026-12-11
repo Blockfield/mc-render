@@ -1930,6 +1930,171 @@ fn build_fluid_assets_zip() -> Vec<u8> {
     buf.into_inner()
 }
 
+fn decor_png(r: u8, g: u8, b: u8) -> Vec<u8> {
+    make_solid_png(r, g, b, 255)
+}
+
+fn build_decor_assets_zip() -> Vec<u8> {
+    let mut buf = Cursor::new(Vec::new());
+    let mut zw = ZipWriter::new(&mut buf);
+    let opts = SimpleFileOptions::default();
+    let cube_all = br##"{
+        "elements":[{
+            "from":[0,0,0],"to":[16,16,16],
+            "faces":{
+                "down":{"texture":"#all"},"up":{"texture":"#all"},
+                "north":{"texture":"#all"},"south":{"texture":"#all"},
+                "west":{"texture":"#all"},"east":{"texture":"#all"}
+            }
+        }]
+    }"##;
+    let spinner = br##"{
+        "textures":{
+            "n":"test:block/face_n","s":"test:block/face_s",
+            "w":"test:block/face_w","e":"test:block/face_e",
+            "u":"test:block/face_u","d":"test:block/face_d"
+        },
+        "elements":[{
+            "from":[0,0,0],"to":[16,16,16],
+            "rotation":{"origin":[8,8,8],"axis":"x","angle":45},
+            "faces":{
+                "north":{"texture":"#n"},"south":{"texture":"#s"},
+                "west":{"texture":"#w"},"east":{"texture":"#e"},
+                "up":{"texture":"#u"},"down":{"texture":"#d"}
+            }
+        }]
+    }"##;
+    let files: &[(&str, Vec<u8>)] = &[
+        (
+            "assets/minecraft/blockstates/widget.json",
+            br#"{"variants":{"":{"model":"minecraft:block/widget"}}}"#.to_vec(),
+        ),
+        (
+            "assets/minecraft/models/block/cube_all.json",
+            cube_all.to_vec(),
+        ),
+        (
+            "assets/minecraft/models/block/widget.json",
+            br#"{"parent":"minecraft:block/cube_all","textures":{"all":"minecraft:block/widget_red"}}"#.to_vec(),
+        ),
+        (
+            "assets/minecraft/models/block/air.json",
+            br#"{}"#.to_vec(),
+        ),
+        (
+            "assets/minecraft/textures/block/widget_red.png",
+            decor_png(255, 0, 0),
+        ),
+        (
+            "assets/minecraft/blockstates/stone.json",
+            br#"{"variants":{"":{"model":"minecraft:block/stone"}}}"#.to_vec(),
+        ),
+        (
+            "assets/minecraft/models/block/stone.json",
+            br#"{"parent":"minecraft:block/cube_all","textures":{"all":"minecraft:block/widget_red"}}"#.to_vec(),
+        ),
+        (
+            "assets/test/blockstates/gadget.json",
+            br#"{"variants":{"":{"model":"test:block/gadget"}}}"#.to_vec(),
+        ),
+        (
+            "assets/test/models/block/gadget.json",
+            br#"{"parent":"minecraft:block/cube_all","textures":{"all":"test:block/gadget_green"}}"#.to_vec(),
+        ),
+        (
+            "assets/test/textures/block/gadget_green.png",
+            decor_png(0, 255, 0),
+        ),
+        (
+            "assets/test/blockstates/blanky.json",
+            br#"{"variants":{"":{"model":"test:block/blanky"}}}"#.to_vec(),
+        ),
+        (
+            "assets/test/models/block/blanky.json",
+            br#"{"parent":"minecraft:block/air"}"#.to_vec(),
+        ),
+        (
+            "assets/test/blockstates/spinner.json",
+            br#"{"variants":{
+                "facing=north":{"model":"test:block/spinner"},
+                "facing=east":{"model":"test:block/spinner","y":90},
+                "facing=south":{"model":"test:block/spinner","y":180,"uvlock":true}
+            }}"#
+            .to_vec(),
+        ),
+        (
+            "assets/test/models/block/spinner.json",
+            spinner.to_vec(),
+        ),
+        ("assets/test/textures/block/face_n.png", decor_png(255, 0, 0)),
+        ("assets/test/textures/block/face_s.png", decor_png(0, 0, 255)),
+        ("assets/test/textures/block/face_w.png", decor_png(0, 255, 0)),
+        ("assets/test/textures/block/face_e.png", decor_png(255, 255, 0)),
+        ("assets/test/textures/block/face_u.png", decor_png(255, 255, 255)),
+        ("assets/test/textures/block/face_d.png", decor_png(0, 0, 0)),
+        (
+            "assets/test/blockstates/fused.json",
+            br#"{"variants":{"":{"model":"test:block/fused"}}}"#.to_vec(),
+        ),
+        (
+            "assets/test/models/block/fused.json",
+            br#"{"loader":"fusion:model","parent":"minecraft:block/cube_all","textures":{"all":"test:block/fused_base"}}"#.to_vec(),
+        ),
+        (
+            "assets/test/textures/block/fused_base.png",
+            decor_png(255, 128, 0),
+        ),
+        (
+            "assets/test/blockstates/meshy.json",
+            br#"{"variants":{"":{"model":"test:block/meshy"}}}"#.to_vec(),
+        ),
+        (
+            "assets/test/models/block/meshy.json",
+            br#"{
+                "loader":"neoforge:composite",
+                "children":{"part1":{
+                    "loader":"neoforge:obj",
+                    "model":"test:models/block/tiny.obj",
+                    "textures":{"mat":"test:block/tiny"}
+                }},
+                "textures":{"particle":"test:block/tiny"}
+            }"#
+            .to_vec(),
+        ),
+        (
+            "assets/test/models/block/tiny.obj",
+            b"o tiny\nv 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nusemtl mat\nf 1/1 2/2 3/3 4/4\n".to_vec(),
+        ),
+        ("assets/test/textures/block/tiny.png", decor_png(0, 0, 255)),
+        (
+            "assets/test/blockstates/tallpillar.json",
+            br#"{"variants":{"":{"model":"test:block/tallpillar"}}}"#.to_vec(),
+        ),
+        (
+            "assets/test/models/block/tallpillar.json",
+            br##"{
+                "textures":{"all":"test:block/pillar"},
+                "elements":[{
+                    "from":[0,-16,0],"to":[16,16,16],
+                    "faces":{
+                        "down":{"texture":"#all"},"up":{"texture":"#all"},
+                        "north":{"texture":"#all"},"south":{"texture":"#all"},
+                        "west":{"texture":"#all"},"east":{"texture":"#all"}
+                    }
+                }]
+            }"##
+            .to_vec(),
+        ),
+        ("assets/test/textures/block/pillar.png", decor_png(255, 255, 255)),
+    ];
+    for (name, data) in files {
+        zw.start_file(*name, opts).unwrap();
+        zw.write_all(data).unwrap();
+    }
+    zw.finish().unwrap();
+    buf.into_inner()
+}
+
 fn fluid_assets() -> AssetPack {
     AssetPack::from_bytes(build_fluid_assets_zip()).unwrap()
 }
@@ -2230,4 +2395,215 @@ fn vanilla_light_emitters_use_their_luminance() {
     assert_eq!(lvl("copper_bulb", &[("lit", "true")]), 15);
     assert_eq!(lvl("exposed_copper_bulb", &[("lit", "true")]), 12);
     assert_eq!(lvl("stone", &[]), 0);
+}
+
+fn decor_model(
+    assets: &AssetPack,
+    name: &str,
+    props: &[(&str, &str)],
+) -> Option<std::sync::Arc<mc_render::assets::BakedModel>> {
+    use std::collections::BTreeMap;
+    let props: BTreeMap<String, String> = props
+        .iter()
+        .map(|(k, v)| ((*k).into(), (*v).into()))
+        .collect();
+    assets.resolve_model(name, &props, &format!("{name}:{props:?}"))
+}
+
+#[test]
+fn decor_mod_blocks_resolve_exactly_or_stay_missing() {
+    let assets = AssetPack::from_bytes(build_decor_assets_zip()).unwrap();
+    // `test:widget` has no blockstate: the same-named `minecraft:widget`
+    // must not leak in as a wrong-mod model.
+    assert!(decor_model(&assets, "test:widget", &[]).is_none());
+    let mine = decor_model(&assets, "minecraft:widget", &[]).unwrap();
+    assert!(!mine.invisible);
+    assert_eq!(
+        mine.elements[0].faces[mc_render::assets::FACE_NORTH]
+            .tex
+            .as_ref()
+            .unwrap()
+            .pix[0]
+            .r,
+        255
+    );
+    // Exact same-namespace resolution keeps working.
+    let gadget = decor_model(&assets, "test:gadget", &[]).unwrap();
+    assert!(!gadget.invisible);
+    assert_eq!(
+        gadget.elements[0].faces[mc_render::assets::FACE_NORTH]
+            .tex
+            .as_ref()
+            .unwrap()
+            .pix[0]
+            .g,
+        255
+    );
+    // An air-parent (intentionally blank) model is invisible, not a cube.
+    let blanky = decor_model(&assets, "test:blanky", &[]).unwrap();
+    assert!(blanky.invisible);
+    assert!(blanky.elements.is_empty() && blanky.tris.is_empty());
+    // Fusion connecting models render their base texture at minimum.
+    let fused = decor_model(&assets, "test:fused", &[]).unwrap();
+    assert!(!fused.invisible && fused.elements.len() == 1);
+    assert_eq!(
+        fused.elements[0].faces[mc_render::assets::FACE_UP]
+            .tex
+            .as_ref()
+            .unwrap()
+            .pix[0]
+            .r,
+        255
+    );
+    // Composite custom-mesh children bake to triangle soup with UVs.
+    let meshy = decor_model(&assets, "test:meshy", &[]).unwrap();
+    assert!(!meshy.invisible && meshy.tris.len() == 2);
+    assert_eq!(meshy.tris[0].tex.as_ref().unwrap().pix[0].b, 255);
+}
+
+#[test]
+fn decor_element_rotation_matches_discrete_variant_rotation() {
+    let assets = AssetPack::from_bytes(build_decor_assets_zip()).unwrap();
+    let north = decor_model(&assets, "test:spinner", &[("facing", "north")]).unwrap();
+    let face = |m: &std::sync::Arc<mc_render::assets::BakedModel>, fi: usize| {
+        m.elements[0].faces[fi].tex.as_ref().unwrap().pix[0]
+    };
+    // Sanity: unrotated element shows its own north (red) face to the north.
+    assert_eq!(
+        (
+            face(&north, mc_render::assets::FACE_NORTH).r,
+            face(&north, mc_render::assets::FACE_NORTH).g
+        ),
+        (255, 0)
+    );
+    // y=90 permutes facings like the rotation-free path: baked west (green)
+    // ends up on world north, even with a 45-degree element rotation.
+    let east = decor_model(&assets, "test:spinner", &[("facing", "east")]).unwrap();
+    let px = face(&east, mc_render::assets::FACE_NORTH);
+    assert_eq!(
+        (px.r, px.g, px.b),
+        (0, 255, 0),
+        "variant rotation must permute facings with element rotation"
+    );
+    // uvlock=false rotates top-face UVs with the variant...
+    assert_eq!(
+        east.elements[0].faces[mc_render::assets::FACE_UP].uv_rot,
+        90
+    );
+    // ...while uvlock=true keeps them locked.
+    let south = decor_model(&assets, "test:spinner", &[("facing", "south")]).unwrap();
+    assert_eq!(
+        south.elements[0].faces[mc_render::assets::FACE_UP].uv_rot,
+        0
+    );
+}
+
+fn build_decor_world_zip(path: &std::path::PathBuf) {
+    // Section Y=4: stone floor at y=64, tallpillar (geometry dips into y=65)
+    // at (6,66,6), intentionally-blank box at (5,65,5).
+    let mut nbt = Vec::new();
+    nbt_tag_header(&mut nbt, 10, "");
+    nbt_tag_header(&mut nbt, 3, "xPos");
+    nbt.extend_from_slice(&0i32.to_be_bytes());
+    nbt_tag_header(&mut nbt, 3, "zPos");
+    nbt.extend_from_slice(&0i32.to_be_bytes());
+    nbt_tag_header(&mut nbt, 9, "sections");
+    nbt.push(10);
+    nbt.extend_from_slice(&1i32.to_be_bytes());
+    {
+        nbt_tag_header(&mut nbt, 1, "Y");
+        nbt.push(4);
+        nbt_tag_header(&mut nbt, 10, "block_states");
+        {
+            nbt_tag_header(&mut nbt, 9, "palette");
+            nbt.push(10);
+            nbt.extend_from_slice(&4i32.to_be_bytes());
+            let entries: &[(&str, &[(&str, &str)])] = &[
+                ("minecraft:air", &[]),
+                ("minecraft:stone", &[]),
+                ("test:tallpillar", &[]),
+                ("test:blanky", &[]),
+            ];
+            for (name, props) in entries {
+                nbt_tag_header(&mut nbt, 8, "Name");
+                nbt_write_str(&mut nbt, name);
+                if !props.is_empty() {
+                    nbt_tag_header(&mut nbt, 10, "Properties");
+                    for (k, v) in *props {
+                        nbt_tag_header(&mut nbt, 8, k);
+                        nbt_write_str(&mut nbt, v);
+                    }
+                    nbt.push(0);
+                }
+                nbt.push(0);
+            }
+            let mut blocks = [0u16; 4096];
+            for z in 0..16 {
+                for x in 0..16 {
+                    blocks[(z << 4) | x] = 1;
+                }
+            }
+            blocks[(2 << 8) | (6 << 4) | 6] = 2;
+            blocks[(1 << 8) | (5 << 4) | 5] = 3;
+            nbt_tag_header(&mut nbt, 12, "data");
+            nbt.extend_from_slice(&256i32.to_be_bytes());
+            for chunk16 in blocks.as_chunks::<16>().0 {
+                let mut word = 0u64;
+                for (k, &v) in chunk16.iter().enumerate() {
+                    word |= ((v as u64) & 0xf) << (k * 4);
+                }
+                nbt.extend_from_slice(&(word as i64).to_be_bytes());
+            }
+            nbt.push(0);
+        }
+        nbt.push(0);
+    }
+    nbt.push(0);
+    let region_mca = make_single_chunk_mca(&nbt);
+    let file = std::fs::File::create(path).unwrap();
+    let mut zw = ZipWriter::new(file);
+    let opts = SimpleFileOptions::default();
+    zw.start_file("world/region/r.0.0.mca", opts).unwrap();
+    zw.write_all(&region_mca).unwrap();
+    zw.finish().unwrap();
+}
+
+fn center_pixel(png: &[u8]) -> [u8; 3] {
+    let mut reader = png::Decoder::new(Cursor::new(png)).read_info().unwrap();
+    let mut pixels = vec![0; reader.output_buffer_size()];
+    reader.next_frame(&mut pixels).unwrap();
+    let (w, h) = (reader.info().width as usize, reader.info().height as usize);
+    let i = ((h / 2) * w + w / 2) * 3;
+    [pixels[i], pixels[i + 1], pixels[i + 2]]
+}
+
+#[test]
+fn decor_protruding_geometry_renders_from_neighbor_voxel() {
+    let assets = AssetPack::from_bytes(build_decor_assets_zip()).unwrap();
+    let tmp = std::env::temp_dir().join(format!("mc_render_decor_{}.zip", std::process::id()));
+    build_decor_world_zip(&tmp);
+    let scene = load_world(&tmp, Some(&assets)).unwrap();
+    // The blank box is intentionally empty: air id, never a fallback cube.
+    assert_eq!(scene.block_id_at(5, 65, 5), 0);
+    // The pillar dips a full block below its own voxel: the air voxel below
+    // must index it.
+    let refs = scene.overhang_index.get(&(6, 65, 6));
+    assert!(refs.is_some_and(|r| r == &vec![(6, 66, 6)]));
+    let camera = Camera {
+        x: 6.5,
+        y: 65.5,
+        z: 2.5,
+        yaw: 0.0,
+        pitch: 0.0,
+        fov: 60.0,
+        width: 96,
+        height: 96,
+        night_vision: false,
+    };
+    let [r, g, b] = center_pixel(&render_png(&scene, Some(&assets), camera).unwrap());
+    assert!(
+        r > 140 && g > 140 && b > 140 && r.abs_diff(g) < 40 && g.abs_diff(b) < 40,
+        "protruding pillar face must render bright gray, got [{r},{g},{b}]"
+    );
+    std::fs::remove_file(tmp).unwrap();
 }
