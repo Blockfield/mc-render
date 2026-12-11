@@ -14,17 +14,50 @@ use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 
 use crate::assets::AssetPack;
-use crate::renderer::{Camera, render_png};
+use crate::renderer::{Camera, render_png_env};
+use crate::sky::Environment;
 use crate::world::{EntityWarnings, SceneCache};
 
+/// A render request. The camera object also carries the optional `timeOfDay`
+/// (day ticks) and `weather` (`clear`, `rain`, `thunder`) fields, parsed into `env`.
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(from = "RawRequest")]
 pub struct WorkerRequest {
     pub id: String,
     pub package_path: String,
-    #[serde(default)]
     pub map_id: String,
     pub camera: Camera,
+    pub env: Environment,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawRequest {
+    id: String,
+    package_path: String,
+    #[serde(default)]
+    map_id: String,
+    camera: RawCamera,
+}
+
+#[derive(Deserialize)]
+struct RawCamera {
+    #[serde(flatten)]
+    camera: Camera,
+    #[serde(flatten)]
+    env: Environment,
+}
+
+impl From<RawRequest> for WorkerRequest {
+    fn from(raw: RawRequest) -> Self {
+        Self {
+            id: raw.id,
+            package_path: raw.package_path,
+            map_id: raw.map_id,
+            camera: raw.camera.camera,
+            env: raw.camera.env,
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -59,7 +92,7 @@ pub fn handle_request(
     }
     let path = Path::new(&req.package_path);
     match cache.get(path, assets).and_then(|scene| {
-        render_png(&scene, assets, req.camera)
+        render_png_env(&scene, assets, req.camera, req.env)
             .map(|png| (png, scene.warnings.clone(), scene.entity_warnings))
     }) {
         Ok((png, warnings, entity_warnings)) => WorkerResponse {

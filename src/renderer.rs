@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::assets::{AssetPack, BakedElement, BakedModel, BakedTri, CloudPattern, Texel, TintKind};
 use crate::math::{Aabb, Affine3x4, Mat3, floor_div16, safe_inv};
+use crate::sky::{Environment, Sky};
 use crate::world::{BlockDef, DisplayEntity, WorldScene, normal_to_face};
 
 const MAX_RAY_DIST: f64 = 256.0;
@@ -62,20 +63,20 @@ impl Camera {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
-struct Rgb {
-    r: f32,
-    g: f32,
-    b: f32,
+pub(crate) struct Rgb {
+    pub(crate) r: f32,
+    pub(crate) g: f32,
+    pub(crate) b: f32,
 }
 
 impl Rgb {
     #[inline]
-    const fn new(r: f32, g: f32, b: f32) -> Self {
+    pub(crate) const fn new(r: f32, g: f32, b: f32) -> Self {
         Self { r, g, b }
     }
 
     #[inline]
-    fn lerp(self, other: Self, t: f32) -> Self {
+    pub(crate) fn lerp(self, other: Self, t: f32) -> Self {
         let inv = 1.0 - t;
         Self {
             r: self.r * inv + other.r * t,
@@ -96,50 +97,59 @@ struct RayMeta {
 /// (skyDarken = 0, brightness/gamma = 0.75 — matching typical Minecraft "Bright" setting).
 fn minecraft_lightmap() -> &'static [[Rgb; 16]; 16] {
     static LUT: OnceLock<[[Rgb; 16]; 16]> = OnceLock::new();
-    LUT.get_or_init(|| {
-        let mut lut = [[Rgb::default(); 16]; 16];
-        let curve = |level: usize| -> f32 {
-            let v = level as f32 / 15.0;
-            v / (4.0 - 3.0 * v)
-        };
-        let not_gamma = |x: f32| -> f32 {
-            let inv = 1.0 - x.clamp(0.0, 1.0);
-            1.0 - inv * inv * inv * inv
-        };
-        // Brightness setting ~0.75 (between Default 0.5 and Bright 1.0).
-        const GAMMA: f32 = 0.75;
+    LUT.get_or_init(|| build_lightmap(&Sky::LEGACY))
+}
 
-        for (s, row) in lut.iter_mut().enumerate() {
-            let sky = curve(s);
-            for (b, cell) in row.iter_mut().enumerate() {
-                let blk = curve(b);
-                // Mojang LightTexture warm block-light curve.
-                let br = blk;
-                let bg = blk * ((blk * 0.6 + 0.4) * 0.6 + 0.4);
-                let bb = blk * (blk * blk * 0.6 + 0.4);
+/// The lightmap for a sky: the sky-light column is scaled and tinted by the time
+/// of day and weather, the block-light row is not.
+fn build_lightmap(sky_env: &Sky) -> [[Rgb; 16]; 16] {
+    let mut lut = [[Rgb::default(); 16]; 16];
+    let curve = |level: usize| -> f32 {
+        let v = level as f32 / 15.0;
+        v / (4.0 - 3.0 * v)
+    };
+    let not_gamma = |x: f32| -> f32 {
+        let inv = 1.0 - x.clamp(0.0, 1.0);
+        1.0 - inv * inv * inv * inv
+    };
+    // Brightness setting ~0.75 (between Default 0.5 and Bright 1.0).
+    const GAMMA: f32 = 0.75;
 
-                let mut r = (sky + br).min(1.0);
-                let mut g = (sky + bg).min(1.0);
-                let mut bl = (sky + bb).min(1.0);
+    for (s, row) in lut.iter_mut().enumerate() {
+        let sky = curve(s) * sky_env.light_scale;
+        let (sky_r, sky_g, sky_b) = (
+            sky * sky_env.light_tint.r,
+            sky * sky_env.light_tint.g,
+            sky * sky_env.light_tint.b,
+        );
+        for (b, cell) in row.iter_mut().enumerate() {
+            let blk = curve(b);
+            // Mojang LightTexture warm block-light curve.
+            let br = blk;
+            let bg = blk * ((blk * 0.6 + 0.4) * 0.6 + 0.4);
+            let bb = blk * (blk * blk * 0.6 + 0.4);
 
-                // Slight lift toward (0.75, 0.75, 0.75) by 0.04, then notGamma lerp.
-                r = r * 0.96 + 0.75 * 0.04;
-                g = g * 0.96 + 0.75 * 0.04;
-                bl = bl * 0.96 + 0.75 * 0.04;
+            let mut r = (sky_r + br).min(1.0);
+            let mut g = (sky_g + bg).min(1.0);
+            let mut bl = (sky_b + bb).min(1.0);
 
-                r = (r * (1.0 - GAMMA) + not_gamma(r) * GAMMA).clamp(0.0, 1.0);
-                g = (g * (1.0 - GAMMA) + not_gamma(g) * GAMMA).clamp(0.0, 1.0);
-                bl = (bl * (1.0 - GAMMA) + not_gamma(bl) * GAMMA).clamp(0.0, 1.0);
+            // Slight lift toward (0.75, 0.75, 0.75) by 0.04, then notGamma lerp.
+            r = r * 0.96 + 0.75 * 0.04;
+            g = g * 0.96 + 0.75 * 0.04;
+            bl = bl * 0.96 + 0.75 * 0.04;
 
-                r = (r * 0.96 + 0.04).clamp(0.0, 1.0);
-                g = (g * 0.96 + 0.04).clamp(0.0, 1.0);
-                bl = (bl * 0.96 + 0.04).clamp(0.0, 1.0);
+            r = (r * (1.0 - GAMMA) + not_gamma(r) * GAMMA).clamp(0.0, 1.0);
+            g = (g * (1.0 - GAMMA) + not_gamma(g) * GAMMA).clamp(0.0, 1.0);
+            bl = (bl * (1.0 - GAMMA) + not_gamma(bl) * GAMMA).clamp(0.0, 1.0);
 
-                *cell = Rgb::new(r, g, bl);
-            }
+            r = (r * 0.96 + 0.04).clamp(0.0, 1.0);
+            g = (g * 0.96 + 0.04).clamp(0.0, 1.0);
+            bl = (bl * 0.96 + 0.04).clamp(0.0, 1.0);
+
+            *cell = Rgb::new(r, g, bl);
         }
-        lut
-    })
+    }
+    lut
 }
 
 /// Night-vision lightmap: lifts dark interiors to a readable floor (`sky >= 13`)
@@ -228,22 +238,40 @@ impl CamBasis {
     }
 }
 
-/// Renders `scene` from `camera` into an encoded PNG byte buffer.
+/// Renders `scene` from `camera` into an encoded PNG byte buffer (legacy daytime sky).
 pub fn render_png(
     scene: &WorldScene,
     assets: Option<&AssetPack>,
     camera: Camera,
+) -> Result<Vec<u8>, String> {
+    render_png_env(scene, assets, camera, Environment::default())
+}
+
+/// Like [`render_png`], with the requested time of day and weather.
+pub fn render_png_env(
+    scene: &WorldScene,
+    assets: Option<&AssetPack>,
+    camera: Camera,
+    env: Environment,
 ) -> Result<Vec<u8>, String> {
     let cam = camera.normalized();
     let w = cam.width as usize;
     let h = cam.height as usize;
     let cb = CamBasis::from_camera(cam);
     let cam_rot = (cam.yaw, cam.pitch);
-    let clouds = assets.and_then(|a| a.clouds.as_ref());
+    let sky = SkyCtx {
+        clouds: assets.and_then(|a| a.clouds.as_ref()),
+        sky: env.sky(),
+    };
+    // Night vision ignores the time of day: it lifts the sky light to a fixed floor.
+    let timed_lut;
     let lut = if cam.night_vision {
         minecraft_night_vision_lightmap()
-    } else {
+    } else if sky.sky.is_legacy() {
         minecraft_lightmap()
+    } else {
+        timed_lut = build_lightmap(&sky.sky);
+        &timed_lut
     };
 
     // Pass 1: primary pixel-center rays in parallel across scanlines.
@@ -259,8 +287,7 @@ pub fn render_png(
             for px in 0..w {
                 let u = 2.0 * (px as f64 + 0.5) / w as f64 - 1.0;
                 let (dx, dy, dz) = cb.ray_dir(u, v);
-                let (c, m) =
-                    trace_ray(scene, clouds, lut, cam_rot, cb.ox, cb.oy, cb.oz, dx, dy, dz);
+                let (c, m) = trace_ray(scene, &sky, lut, cam_rot, cb.ox, cb.oy, cb.oz, dx, dy, dz);
                 col_row[px] = c;
                 meta_row[px] = m;
             }
@@ -286,7 +313,7 @@ pub fn render_png(
                         let v = 1.0 - 2.0 * (py as f64 + 0.5 + oy) / h as f64;
                         let (dx, dy, dz) = cb.ray_dir(u, v);
                         let (sc, _) =
-                            trace_ray(scene, clouds, lut, cam_rot, cb.ox, cb.oy, cb.oz, dx, dy, dz);
+                            trace_ray(scene, &sky, lut, cam_rot, cb.ox, cb.oy, cb.oz, dx, dy, dz);
                         r += sc.r;
                         g += sc.g;
                         b += sc.b;
@@ -385,10 +412,16 @@ struct ModelHit {
     entity_light: bool,
 }
 
+/// Clouds and the resolved sky of one render.
+struct SkyCtx<'a> {
+    clouds: Option<&'a CloudPattern>,
+    sky: Sky,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn trace_ray(
     w: &WorldScene,
-    clouds: Option<&CloudPattern>,
+    sky_ctx: &SkyCtx,
     lut: &[[Rgb; 16]; 16],
     cam_rot: (f64, f64),
     ox: f64,
@@ -398,7 +431,7 @@ fn trace_ray(
     dy: f64,
     dz: f64,
 ) -> (Rgb, RayMeta) {
-    let sky = eval_sky(clouds, ox, oy, oz, dx, dy, dz);
+    let sky = eval_sky(sky_ctx, ox, oy, oz, dx, dy, dz);
     if !w.has_data {
         return (sky, RayMeta::default());
     }
@@ -1875,27 +1908,11 @@ fn smooth_minecraft_light(
     bot.lerp(top, v)
 }
 
-/// Vanilla Overworld daytime sky dome (plains `#78a7ff` zenith, `#c0d8ff` horizon)
-/// + 3D Fancy blocky Minecraft clouds at `y = 192..196`.
-fn eval_sky(
-    clouds: Option<&CloudPattern>,
-    ox: f64,
-    oy: f64,
-    oz: f64,
-    dx: f64,
-    dy: f64,
-    dz: f64,
-) -> Rgb {
-    // Mojang 1.21.1 plains daytime sky & horizon colors in sRGB.
-    let zenith = Rgb::new(0.471, 0.655, 1.000); // #78a7ff
-    let horizon = Rgb::new(0.753, 0.847, 1.000); // #c0d8ff
-    let t = (dy * 1.65).clamp(0.0, 1.0).powf(0.55) as f32;
-    let mut c = horizon.lerp(zenith, t);
-    if dy < 0.0 {
-        let d = (-dy * 2.5).clamp(0.0, 1.0) as f32;
-        let void_col = Rgb::new(0.55, 0.68, 0.88);
-        c = c.lerp(void_col, d * 0.65);
-    }
+/// Vanilla Overworld sky dome (plains `#78a7ff` zenith, `#c0d8ff` horizon at noon),
+/// sun, moon and stars from the requested time, + 3D Fancy blocky Minecraft clouds
+/// at `y = 192..196`.
+fn eval_sky(ctx: &SkyCtx, ox: f64, oy: f64, oz: f64, dx: f64, dy: f64, dz: f64) -> Rgb {
+    let mut c = ctx.sky.base(dx, dy, dz);
 
     // Classic 3D Fancy Minecraft clouds: 4-block thick slabs at y = 192..196.
     const CLOUD_BOT: f64 = 192.0;
@@ -1905,7 +1922,8 @@ fn eval_sky(
         let t1 = (CLOUD_TOP - oy) / dy;
         if t1 > t0
             && t0 < 900.0
-            && let Some(col) = trace_cloud_slab(clouds, ox, oz, dx, dz, t0, t1)
+            && let Some(col) =
+                trace_cloud_slab(ctx.clouds, ctx.sky.cloud_tint, ox, oz, dx, dz, t0, t1)
         {
             let fade = (((dy - 0.03) * 4.5).clamp(0.0, 1.0) as f32) * 0.82;
             c = c.lerp(col, fade);
@@ -1933,8 +1951,10 @@ fn hash2d(seed: u32, x: i32, z: i32) -> u32 {
     h ^ (h >> 16)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn trace_cloud_slab(
     clouds: Option<&CloudPattern>,
+    tint: Rgb,
     ox: f64,
     oz: f64,
     dx: f64,
@@ -1950,7 +1970,7 @@ fn trace_cloud_slab(
     let mut cz = pz.floor() as i32;
     if is_cloud_cell(clouds, cx, cz) {
         // Underside of Minecraft cloud slab: ~0.70 brightness with cool sky tint.
-        return Some(Rgb::new(0.75, 0.79, 0.87));
+        return Some(tinted(Rgb::new(0.75, 0.79, 0.87), tint));
     }
     let step_x = if dx >= 0.0 { 1 } else { -1 };
     let step_z = if dz >= 0.0 { 1 } else { -1 };
@@ -1979,14 +1999,22 @@ fn trace_cloud_slab(
         }
         if is_cloud_cell(clouds, cx, cz) {
             // Minecraft Fancy cloud sides: E/W = 0.9, N/S = 0.8.
-            return Some(if is_x {
-                Rgb::new(0.90, 0.92, 0.96)
-            } else {
-                Rgb::new(0.83, 0.86, 0.92)
-            });
+            return Some(tinted(
+                if is_x {
+                    Rgb::new(0.90, 0.92, 0.96)
+                } else {
+                    Rgb::new(0.83, 0.86, 0.92)
+                },
+                tint,
+            ));
         }
     }
     None
+}
+
+#[inline]
+fn tinted(c: Rgb, tint: Rgb) -> Rgb {
+    Rgb::new(c.r * tint.r, c.g * tint.g, c.b * tint.b)
 }
 
 #[inline]
