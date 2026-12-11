@@ -14,16 +14,16 @@ use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
 
 fn make_solid_png(r: u8, g: u8, b: u8, a: u8) -> Vec<u8> {
+    make_texture_png(&[r, g, b, a].repeat(16 * 16))
+}
+
+fn make_texture_png(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut enc = png::Encoder::new(&mut out, 16, 16);
     enc.set_color(png::ColorType::Rgba);
     enc.set_depth(png::BitDepth::Eight);
     let mut w = enc.write_header().unwrap();
-    let mut data = Vec::with_capacity(16 * 16 * 4);
-    for _ in 0..(16 * 16) {
-        data.extend_from_slice(&[r, g, b, a]);
-    }
-    w.write_image_data(&data).unwrap();
+    w.write_image_data(data).unwrap();
     drop(w);
     out
 }
@@ -362,8 +362,8 @@ fn decorations_render_in_an_entity_only_world() {
             &scene,
             Some(&assets),
             Camera {
-                width: 320,
-                height: 320,
+                width: 64,
+                height: 64,
                 ..camera
             },
         )
@@ -371,8 +371,7 @@ fn decorations_render_in_an_entity_only_world() {
         let mut reader = png::Decoder::new(Cursor::new(png)).read_info().unwrap();
         let mut pixels = vec![0; reader.output_buffer_size()];
         reader.next_frame(&mut pixels).unwrap();
-        let (w, h) = (reader.info().width as usize, reader.info().height as usize);
-        let center = ((h / 2) * w + w / 2) * 3;
+        let center = (32 * 64 + 32) * 3;
         [pixels[center], pixels[center + 1], pixels[center + 2]]
     };
     let painting_camera = Camera {
@@ -412,7 +411,7 @@ fn worker_reports_skipped_entities_and_missing_painting_textures() {
     let request = serde_json::json!({
         "id": "decorations",
         "packagePath": dir,
-        "camera": {"x": 7.5, "y": 2.5, "z": 12, "yaw": 180, "pitch": 0, "width": 320, "height": 320},
+        "camera": {"x": 7.5, "y": 2.5, "z": 12, "yaw": 180, "pitch": 0, "width": 64, "height": 64},
     });
     let mut response = Vec::new();
     run_stdio_loop(Cursor::new(request.to_string()), &mut response, None).unwrap();
@@ -451,8 +450,8 @@ fn renders_synthetic_world_with_assets_display_water_and_light() {
             yaw: 0.0,
             pitch: 2.0,
             fov: 70.0,
-            width: 480,
-            height: 270,
+            width: 160,
+            height: 90,
             night_vision: false,
         },
     )
@@ -461,7 +460,7 @@ fn renders_synthetic_world_with_assets_display_water_and_light() {
     let mut reader = dec.read_info().unwrap();
     let mut pixels = vec![0u8; reader.output_buffer_size()];
     let info = reader.next_frame(&mut pixels).unwrap();
-    assert_eq!((info.width, info.height), (480, 270));
+    assert_eq!((info.width, info.height), (160, 90));
 
     // Center pixel should hit the red_concrete block_display (R strongly > G and B).
     let cx = (info.width / 2) as usize;
@@ -489,19 +488,19 @@ fn stdio_worker_protocol_roundtrip_and_error_recovery() {
             "id": "shot-1",
             "packagePath": tmp.to_string_lossy(),
             "mapId": "test",
-            "camera": {"x": 5.5, "y": 67.0, "z": 2.0, "yaw": 0.0, "pitch": 15.0, "fov": 75.0, "width": 480, "height": 270}
+            "camera": {"x": 5.5, "y": 67.0, "z": 2.0, "yaw": 0.0, "pitch": 15.0, "fov": 75.0, "width": 128, "height": 72}
         }),
         serde_json::json!({
             "id": "shot-missing",
             "packagePath": "/nonexistent/package.zip",
             "mapId": "test",
-            "camera": {"x": 0.0, "y": 70.0, "z": 0.0, "width": 480, "height": 270}
+            "camera": {"x": 0.0, "y": 70.0, "z": 0.0, "width": 128, "height": 72}
         }),
         serde_json::json!({
             "id": "shot-2",
             "packagePath": tmp.to_string_lossy(),
             "mapId": "test",
-            "camera": {"x": 5.5, "y": 67.0, "z": 2.0, "yaw": 10.0, "pitch": 15.0, "fov": 75.0, "width": 480, "height": 270}
+            "camera": {"x": 5.5, "y": 67.0, "z": 2.0, "yaw": 10.0, "pitch": 15.0, "fov": 75.0, "width": 128, "height": 72}
         }),
     );
 
@@ -597,12 +596,12 @@ fn night_vision_brightens_unlit_interior() {
         serde_json::json!({
             "id": "dark",
             "packagePath": tmp.to_string_lossy(),
-            "camera": {"x": 7.0, "y": 66.5, "z": 5.0, "yaw": 0.0, "pitch": 0.0, "width": 480, "height": 320, "nightVision": false}
+            "camera": {"x": 7.0, "y": 66.5, "z": 5.0, "yaw": 0.0, "pitch": 0.0, "width": 96, "height": 64, "nightVision": false}
         }),
         serde_json::json!({
             "id": "lit",
             "packagePath": tmp.to_string_lossy(),
-            "camera": {"x": 7.0, "y": 66.5, "z": 5.0, "yaw": 0.0, "pitch": 0.0, "width": 480, "height": 320, "nightVision": true}
+            "camera": {"x": 7.0, "y": 66.5, "z": 5.0, "yaw": 0.0, "pitch": 0.0, "width": 96, "height": 64, "nightVision": true}
         }),
     );
     let mut out = Vec::new();
@@ -713,7 +712,7 @@ fn worker_reports_unknown_version_and_invalid_packed_palette() {
     let request = serde_json::json!({
         "id": "integrity",
         "packagePath": dir,
-        "camera": {"x": 8, "y": 30, "z": 8, "yaw": 0, "pitch": 70, "width": 320, "height": 320},
+        "camera": {"x": 8, "y": 30, "z": 8, "yaw": 0, "pitch": 70, "width": 64, "height": 64},
     });
     let render = |data: &[u8]| {
         std::fs::write(&region, data).unwrap();
@@ -759,6 +758,11 @@ fn nbt_tag_int(out: &mut Vec<u8>, name: &str, v: i32) {
     out.extend_from_slice(&v.to_be_bytes());
 }
 
+fn nbt_tag_float(out: &mut Vec<u8>, name: &str, v: f32) {
+    nbt_tag_header(out, 5, name);
+    out.extend_from_slice(&v.to_be_bytes());
+}
+
 fn nbt_tag_byte(out: &mut Vec<u8>, name: &str, v: i8) {
     nbt_tag_header(out, 1, name);
     out.push(v as u8);
@@ -779,7 +783,8 @@ fn nbt_doubles(out: &mut Vec<u8>, name: &str, vals: &[f64]) {
 }
 
 fn make_font_png() -> Vec<u8> {
-    // 128x8: cell 0 all white (glyph 'A'), rest transparent.
+    // 128x8: cell 0 all white (glyph 'A'), cell 1 left-half white (glyph 'B'),
+    // rest transparent.
     let mut out = Vec::new();
     let mut enc = png::Encoder::new(&mut out, 128, 8);
     enc.set_color(png::ColorType::Rgba);
@@ -788,6 +793,10 @@ fn make_font_png() -> Vec<u8> {
     let mut data = vec![0u8; 128 * 8 * 4];
     for y in 0..8 {
         for x in 0..8 {
+            let o = (y * 128 + x) * 4;
+            data[o..o + 4].copy_from_slice(&[255, 255, 255, 255]);
+        }
+        for x in 8..12 {
             let o = (y * 128 + x) * 4;
             data[o..o + 4].copy_from_slice(&[255, 255, 255, 255]);
         }
@@ -866,7 +875,17 @@ fn build_display_assets_zip() -> Vec<u8> {
             br#"{"providers":[
                 {"type":"space","advances":{" ":4}},
                 {"type":"bitmap","file":"minecraft:font/test.png","ascent":7,
-                 "chars":["A               "] }
+                 "chars":["AB              "] }
+            ]}"#
+            .to_vec(),
+        ),
+        // Per-component font: same texture, swapped cells ('A' reads the
+        // half-inked cell, 'B' the full one), so a font switch changes pixels.
+        (
+            "assets/minecraft/font/alt.json",
+            br#"{"providers":[
+                {"type":"bitmap","file":"minecraft:font/test.png","ascent":7,
+                 "chars":["BA              "] }
             ]}"#
             .to_vec(),
         ),
@@ -1020,25 +1039,17 @@ fn font_reference_chain_loads_bitmap_and_space() {
 fn text_bake_measures_wrap_and_alignment() {
     let assets = AssetPack::from_bytes(build_display_assets_zip()).unwrap();
     let font = assets.font().unwrap();
-    let one = mc_render::text::bake_text(
-        font.as_ref(),
-        r#"{"text":"A"}"#,
-        200.0,
-        "center",
-        255,
-        false,
-    );
+    let one = bake(&font, r#"{"text":"A"}"#, 200.0, "center", 255, false);
     assert_eq!(one.width_px, 9.0);
     // Client-measured: a one-line block is 10px (background 11px with its pad).
     assert_eq!(one.height_px, mc_render::text::LINE_ADVANCE_PX);
     assert!(one.tex.pix.iter().any(|t| t.a > 12));
     // "A A" at line_width 10 wraps: space does not fit, second A moves down.
-    let two =
-        mc_render::text::bake_text(font.as_ref(), r#"{"text":"A A"}"#, 10.0, "left", 255, false);
+    let two = bake(&font, r#"{"text":"A A"}"#, 10.0, "left", 255, false);
     assert_eq!(two.height_px, 2.0 * mc_render::text::LINE_ADVANCE_PX);
     // Bare JSON list of components (vanilla allows it): bold middle adds 1px.
-    let arr = mc_render::text::bake_text(
-        font.as_ref(),
+    let arr = bake(
+        &font,
         r#"["A",{"text":"A","bold":true},"A"]"#,
         200.0,
         "left",
@@ -1047,8 +1058,8 @@ fn text_bake_measures_wrap_and_alignment() {
     );
     assert_eq!(arr.width_px, 28.0);
     // A bold space is one pixel wider, as in the client (4 + 1).
-    let spaced = mc_render::text::bake_text(
-        font.as_ref(),
+    let spaced = bake(
+        &font,
         r#"{"text":" ","bold":true}"#,
         200.0,
         "left",
@@ -1098,8 +1109,8 @@ fn displays_ingest_and_text_changes_the_shot() {
         yaw: 180.0,
         pitch: 0.0,
         fov: 70.0,
-        width: 480,
-        height: 270,
+        width: 160,
+        height: 90,
         night_vision: false,
     };
     let a = render_png(
@@ -1154,6 +1165,90 @@ fn write_display_entities(path: &std::path::Path, count: i32, write: impl FnOnce
 }
 
 #[test]
+fn see_through_text_blends_nearest_layers_by_depth() {
+    let assets = AssetPack::from_bytes(build_display_assets_zip()).unwrap();
+    let path =
+        std::env::temp_dir().join(format!("mc_render_overlay_layers_{}", std::process::id()));
+    let camera = cam(8.0, 6.2, 13.0, 180.0, 0.0, 45.0, 64);
+    let render = |layers: &[(f64, u32)]| {
+        write_display_entities(&path, layers.len() as i32, |nbt| {
+            for &(z, background) in layers {
+                nbt_tag_string(nbt, "id", "minecraft:text_display");
+                nbt_doubles(nbt, "Pos", &[8.0, 6.0, z]);
+                nbt_tag_byte(nbt, "see_through", 1);
+                nbt_tag_string(nbt, "text", r#"{"text":"A"}"#);
+                // Discard-range opacity (vanilla drops 4..=26): background-only
+                // layers, so the blend test sees no text ink.
+                nbt_tag_byte(nbt, "text_opacity", 8);
+                nbt_tag_int(nbt, "background", background as i32);
+                nbt.push(0);
+            }
+        });
+        let request = serde_json::json!({"id":"layers", "packagePath": path, "camera": camera});
+        let mut output = Vec::new();
+        run_stdio_loop(
+            Cursor::new(format!("{request}\n")),
+            &mut output,
+            Some(&assets),
+        )
+        .unwrap();
+        let response: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(response["ok"], true, "{response}");
+        let png = STANDARD
+            .decode(response["pngBase64"].as_str().unwrap())
+            .unwrap();
+        (
+            png,
+            response["entityWarnings"]["overlayLayersDropped"]
+                .as_u64()
+                .unwrap_or(0),
+        )
+    };
+    let front = (8.0, 0x80ff0000);
+    let back = (7.0, 0x8000ff00);
+    let (pair, dropped) = render(&[front, back]);
+    assert_eq!(dropped, 0);
+    assert_eq!(
+        pair,
+        render(&[back, front]).0,
+        "NBT order must not affect depth order"
+    );
+    let [r, g, _] = center_pixel(&pair);
+    assert!(r > g, "nearer red must blend over green");
+    assert!(
+        g > center_pixel(&render(&[front]).0)[1],
+        "farther green must contribute"
+    );
+    assert!(
+        r > center_pixel(&render(&[back]).0)[0],
+        "nearer red must contribute"
+    );
+
+    let nearest = [
+        front,
+        back,
+        (6.0, 0x20000000),
+        (5.0, 0x20000000),
+        (4.0, 0x20000000),
+        (3.0, 0x20000000),
+        (2.0, 0x20000000),
+        (1.0, 0x20000000),
+    ];
+    let (eight, dropped) = render(&nearest);
+    assert_eq!(dropped, 0);
+    let mut crowded = vec![(0.5, 0xff0000ff)];
+    crowded.extend(nearest);
+    let (nine, dropped) = render(&crowded);
+    assert!(dropped > 0, "overflow must be reported by the worker");
+    assert_eq!(
+        center_pixel(&eight),
+        center_pixel(&nine),
+        "the farthest layer must be dropped"
+    );
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
 fn display_bounds_include_empty_sections_and_chunk_limits_reject_whole_entities() {
     let assets = AssetPack::from_bytes(build_test_assets_zip()).unwrap();
     let path =
@@ -1184,16 +1279,16 @@ fn display_bounds_include_empty_sections_and_chunk_limits_reject_whole_entities(
         yaw: 180.0,
         pitch: 0.0,
         fov: 50.0,
-        width: 480,
-        height: 300,
+        width: 160,
+        height: 100,
         night_vision: false,
     };
     let png = render_png(&scene, Some(&assets), camera).unwrap();
     let mut image = png::Decoder::new(Cursor::new(png)).read_info().unwrap();
     let mut pixels = vec![0; image.output_buffer_size()];
     let info = image.next_frame(&mut pixels).unwrap();
-    for x in [195, 285] {
-        let offset = 150 * info.line_size + x * 3;
+    for x in [65, 95] {
+        let offset = 50 * info.line_size + x * 3;
         assert!(
             pixels[offset] > 2 * pixels[offset + 1],
             "display is red on both sides of x=16"
@@ -1289,8 +1384,8 @@ fn display_item_components_and_text_appearance_survive_nbt_loading() {
         yaw: 180.0,
         pitch: 0.0,
         fov: 50.0,
-        width: 480,
-        height: 300,
+        width: 160,
+        height: 100,
         night_vision: false,
     };
     assert_ne!(
@@ -1302,8 +1397,8 @@ fn display_item_components_and_text_appearance_survive_nbt_loading() {
     // Unihex rows decode on first use, not at font load.
     assert!(!font.glyphs.contains_key(&'🚀'));
     assert_eq!(font.glyph('🚀').unwrap().tex.h, 16);
-    let direct = mc_render::text::bake_text(&font, r#"["🚀"," A %"]"#, 15.0, "center", 84, false);
-    let translated = mc_render::text::bake_text(
+    let direct = bake(&font, r#"["🚀"," A %"]"#, 15.0, "center", 84, false);
+    let translated = bake(
         &font,
         r#"{"translate":"test.status","with":["A","🚀"]}"#,
         15.0,
@@ -1326,8 +1421,7 @@ fn glyph_bake_covers_exactly_its_cell() {
     // (the client draws one nearest-sampled quad per glyph).
     let assets = AssetPack::from_bytes(build_display_assets_zip()).unwrap();
     let font = assets.font().unwrap();
-    let baked =
-        mc_render::text::bake_text(font.as_ref(), r#"{"text":"A"}"#, 200.0, "left", 255, false);
+    let baked = bake(&font, r#"{"text":"A"}"#, 200.0, "left", 255, false);
     let k = mc_render::text::OVERSAMPLE;
     let inked: Vec<(usize, usize)> = (0..baked.tex.h)
         .flat_map(|y| (0..baked.tex.w).map(move |x| (x, y)))
@@ -1449,8 +1543,8 @@ fn block_entity_atlases_replace_fallbacks_and_banner_patterns_change_pixels() {
         yaw: 180.0,
         pitch: 10.0,
         fov: 55.0,
-        width: 480,
-        height: 300,
+        width: 320,
+        height: 200,
         night_vision: false,
     };
     let fallback = render_png(&fixture(false, false), Some(&assets), camera).unwrap();
@@ -1527,8 +1621,8 @@ fn sign_faces_render_their_own_four_lines() {
             yaw: 180.0,
             pitch: 0.0,
             fov: 38.0,
-            width: 320,
-            height: 320,
+            width: 160,
+            height: 160,
             night_vision: false,
         };
         let back = Camera {
@@ -1840,9 +1934,6 @@ fn render_frame(
 }
 
 fn cam(x: f64, y: f64, z: f64, yaw: f64, pitch: f64, fov: f64, size: u32) -> Camera {
-    // Legacy square sizes predate the unified MCP-facing limits
-    // (320..1280 x 240..720); scale them up preserving the square frame.
-    let s = (size * 5).clamp(320, 720);
     Camera {
         x,
         y,
@@ -1850,10 +1941,45 @@ fn cam(x: f64, y: f64, z: f64, yaw: f64, pitch: f64, fov: f64, size: u32) -> Cam
         yaw,
         pitch,
         fov,
-        width: s,
-        height: s,
+        width: size,
+        height: size,
         night_vision: false,
     }
+}
+
+fn bake(
+    font: &std::sync::Arc<mc_render::assets::FontPack>,
+    raw: &str,
+    width: f32,
+    align: &str,
+    opacity: u8,
+    shadow: bool,
+) -> mc_render::text::BakedText {
+    bake_seeded(font, raw, width, align, opacity, shadow, 0)
+}
+
+fn bake_seeded(
+    font: &std::sync::Arc<mc_render::assets::FontPack>,
+    raw: &str,
+    width: f32,
+    align: &str,
+    opacity: u8,
+    shadow: bool,
+    seed: u64,
+) -> mc_render::text::BakedText {
+    let extra = rustc_hash::FxHashMap::default();
+    mc_render::text::bake_text(
+        &mc_render::text::FontSet {
+            default: font,
+            extra: &extra,
+        },
+        raw,
+        width,
+        align,
+        opacity,
+        shadow,
+        seed,
+    )
 }
 
 fn build_fluid_assets_zip() -> Vec<u8> {
@@ -1951,6 +2077,17 @@ fn build_fluid_assets_zip() -> Vec<u8> {
         (
             "assets/minecraft/textures/block/water_still.png",
             make_solid_png(220, 220, 220, 170),
+        ),
+        (
+            "assets/minecraft/textures/block/lava_still.png",
+            make_solid_png(255, 100, 0, 255),
+        ),
+        (
+            "assets/minecraft/textures/block/lava_flow.png",
+            // A red upstream half and yellow downstream half expose UV rotation.
+            make_texture_png(
+                &[[255, 0, 0, 255].repeat(128), [255, 255, 0, 255].repeat(128)].concat(),
+            ),
         ),
         (
             "assets/minecraft/textures/block/water_flow.png",
@@ -2136,6 +2273,91 @@ fn fluid_assets() -> AssetPack {
     AssetPack::from_bytes(build_fluid_assets_zip()).unwrap()
 }
 
+#[test]
+fn fluid_levels_share_sloped_edges_and_rotate_the_flow_texture() {
+    let assets = fluid_assets();
+    let mut sec = TestSection::new(
+        4,
+        vec![
+            ("minecraft:air", &[]),
+            ("minecraft:lava", &[("level", "0")]),
+            ("minecraft:lava", &[("level", "3")]),
+            ("minecraft:lava", &[("level", "7")]),
+        ],
+    );
+    for x in 7..=9 {
+        sec.set(x, 1, 8, (x - 6) as u16);
+    }
+    let scene = load_test_world("fluid_slope", &[sec], None, &assets);
+    let side = render_frame(
+        "fluid_side",
+        &scene,
+        &assets,
+        cam(8.5, 65.0, 13.5, 180.0, 0.0, 42.0, 192),
+    );
+    let top = render_frame(
+        "fluid_top",
+        &scene,
+        &assets,
+        cam(8.5, 68.5, 8.5, 180.0, 89.9, 50.0, 192),
+    );
+
+    // The middle block spans columns 68..124. Its silhouette must descend
+    // inside the block and meet both neighbours without a step or a hole.
+    let is_lava = |frame: &Frame, x: usize, y: usize| frame.rgb[(y * frame.w + x) * 3 + 2] < 40;
+    let edge = |x| (0..96).find(|&y| is_lava(&side, x, y)).unwrap();
+    assert!(edge(115) > edge(77) + 12, "flat middle cell");
+    for x in 63..130 {
+        assert!(edge(x).abs_diff(edge(x + 1)) <= 2, "step at x={x}");
+        assert!(
+            (edge(x)..95).all(|y| is_lava(&side, x, y)),
+            "side gap at x={x}"
+        );
+    }
+    for y in 84..108 {
+        assert!((24..168).all(|x| is_lava(&top, x, y)), "top gap at y={y}");
+    }
+    let upstream = top.mean(76, 90, 84, 102);
+    let downstream = top.mean(108, 90, 116, 102);
+    assert!(
+        upstream[1] < 10.0 && downstream[1] > 245.0,
+        "flow must follow +X"
+    );
+}
+
+#[test]
+fn water_beside_a_stacked_column_reaches_the_full_shared_edge() {
+    let assets = fluid_assets();
+    let mut sec = TestSection::new(
+        4,
+        vec![
+            ("minecraft:air", &[]),
+            ("minecraft:water", &[("level", "0")]),
+            ("minecraft:water", &[("level", "7")]),
+            ("minecraft:stone", &[]),
+        ],
+    );
+    sec.set(7, 1, 8, 1);
+    sec.set(7, 2, 8, 1);
+    sec.set(8, 1, 8, 2);
+    // A neutral backdrop makes gaps visible through the translucent water.
+    for x in 6..=10 {
+        for y in 1..=3 {
+            sec.set(x, y, 7, 3);
+        }
+    }
+    let scene = load_test_world("water_column", &[sec], None, &assets);
+    let frame = render_frame(
+        "water_column",
+        &scene,
+        &assets,
+        cam(8.5, 65.0, 13.5, 180.0, 0.0, 42.0, 192),
+    );
+    // Just inside the shallow cell, the slope starts at y=66 and descends east.
+    assert_eq!(frame.blue_pixels(74, 55, 78, 60), 20);
+    assert_eq!(frame.blue_pixels(110, 55, 114, 60), 0);
+}
+
 fn stairs_world(name: &str, waterlogged: &'static str, assets: &AssetPack) -> Frame {
     let props: Props = if waterlogged == "true" {
         &[("waterlogged", "true")]
@@ -2167,8 +2389,8 @@ fn waterlogged_stairs_show_water() {
     let dry = stairs_world("stairs_dry", "false", &assets);
     let wet = stairs_world("stairs_waterlogged", "true", &assets);
     let (dry_blue, wet_blue) = (
-        dry.blue_pixels(80, 80, 240, 240),
-        wet.blue_pixels(80, 80, 240, 240),
+        dry.blue_pixels(16, 16, 48, 48),
+        wet.blue_pixels(16, 16, 48, 48),
     );
     assert_eq!(dry_blue, 0, "dry stairs must not look wet");
     assert!(
@@ -2229,8 +2451,8 @@ fn grass_tint_changes_across_a_biome_border_inside_one_section() {
         (vec!["minecraft:plains", "minecraft:desert"], cells),
         &assets,
     );
-    let left = frame.mean(20, 120, 70, 200);
-    let right = frame.mean(250, 120, 300, 200);
+    let left = frame.mean(4, 24, 14, 40);
+    let right = frame.mean(50, 24, 60, 40);
     // The top-down camera maps +X to the left of the frame: the left strip is
     // the desert half (x4 2..3), the right strip is plains (x4 0..1).
     assert!(
@@ -2633,8 +2855,8 @@ fn decor_protruding_geometry_renders_from_neighbor_voxel() {
         yaw: 0.0,
         pitch: 0.0,
         fov: 60.0,
-        width: 480,
-        height: 480,
+        width: 96,
+        height: 96,
         night_vision: false,
     };
     let [r, g, b] = center_pixel(&render_png(&scene, Some(&assets), camera).unwrap());
@@ -2736,8 +2958,7 @@ fn run_worker(lines: &[serde_json::Value], assets: &AssetPack) -> Vec<serde_json
 
 #[test]
 fn requests_without_time_or_weather_render_like_v0_5_0() {
-    // Hashes of the decoded frames on this scene (stable across runs;
-    // resolutions follow the unified MCP-facing camera limits).
+    // Hashes of the decoded frames, taken with the v0.5.0 renderer on this scene.
     let assets = fluid_assets();
     let scene = lit_and_unlit_floors("legacy_frames", &assets);
     let horizon = cam(8.5, 66.0, 8.5, 20.0, 12.0, 75.0, 96);
@@ -2746,10 +2967,10 @@ fn requests_without_time_or_weather_render_like_v0_5_0() {
     let mut night_vision = cave;
     night_vision.night_vision = true;
     let golden = [
-        ("horizon", horizon, 0xabb2_8506_ebce_46d6_u64),
-        ("up", up, 0xf3f0_0e2d_8337_c27d_u64),
-        ("cave", cave, 0x19f2_bd11_861f_4325_u64),
-        ("night_vision", night_vision, 0x1fad_ca38_3997_bf25_u64),
+        ("horizon", horizon, 0x2293_6494_07a4_cd0e_u64),
+        ("up", up, 0x5c10_8fe8_bbcc_8b1b),
+        ("cave", cave, 0x7a8e_d986_a52c_4325),
+        ("night_vision", night_vision, 0x73be_9364_0d08_1f25),
     ];
     for (label, camera, hash) in golden {
         let frame = render_frame(label, &scene, &assets, camera);
@@ -2766,7 +2987,7 @@ fn requests_without_time_or_weather_render_like_v0_5_0() {
     // The worker path: no fields, `weather: "clear"` and nulls all keep the legacy sky.
     let path = write_region_zip("legacy_worker", &chunk_nbt(&[], None));
     let shot = |id: &str, extra: serde_json::Value| {
-        let mut camera = serde_json::json!({"x": 8.5, "y": 66.0, "z": 8.5, "yaw": 200.0, "pitch": -89.9, "fov": 75.0, "width": 480, "height": 480});
+        let mut camera = serde_json::json!({"x": 8.5, "y": 66.0, "z": 8.5, "yaw": 200.0, "pitch": -89.9, "fov": 75.0, "width": 96, "height": 96});
         camera
             .as_object_mut()
             .unwrap()
@@ -2929,7 +3150,7 @@ fn worker_parses_time_and_weather_and_rejects_unknown_weather() {
     let assets = fluid_assets();
     let path = write_region_zip("weather_worker", &chunk_nbt(&[], None));
     let shot = |id: &str, extra: serde_json::Value| {
-        let mut camera = serde_json::json!({"x": 8.5, "y": 66.0, "z": 8.5, "pitch": -89.9, "width": 320, "height": 320});
+        let mut camera = serde_json::json!({"x": 8.5, "y": 66.0, "z": 8.5, "pitch": -89.9, "width": 64, "height": 64});
         camera
             .as_object_mut()
             .unwrap()
@@ -2968,12 +3189,474 @@ fn worker_parses_time_and_weather_and_rejects_unknown_weather() {
     );
 }
 
+fn ink(tex: &mc_render::assets::TexImage) -> Vec<(u8, u8, u8, u8)> {
+    tex.pix.iter().map(|t| (t.r, t.g, t.b, t.a)).collect()
+}
+
+#[test]
+fn obfuscated_text_differs_but_keeps_width() {
+    let assets = AssetPack::from_bytes(build_display_assets_zip()).unwrap();
+    let font = assets.font().unwrap();
+    let plain = bake(&font, r#"{"text":"AAAAAAAAAA"}"#, 200.0, "left", 255, false);
+    let seed = 1234u64;
+    let obf = bake_seeded(
+        &font,
+        r#"{"text":"AAAAAAAAAA","obfuscated":true}"#,
+        200.0,
+        "left",
+        255,
+        false,
+        seed,
+    );
+    assert_eq!(
+        plain.width_px, obf.width_px,
+        "obfuscation swaps glyphs, never advances"
+    );
+    assert_ne!(
+        ink(&plain.tex),
+        ink(&obf.tex),
+        "obfuscated text must differ from the plain text"
+    );
+    // Deterministic per seed: the bake keeps one stable frame.
+    let again = bake_seeded(
+        &font,
+        r#"{"text":"AAAAAAAAAA","obfuscated":true}"#,
+        200.0,
+        "left",
+        255,
+        false,
+        seed,
+    );
+    assert_eq!(ink(&obf.tex), ink(&again.tex));
+}
+
+#[test]
+fn component_font_changes_pixels_and_falls_back() {
+    let assets = AssetPack::from_bytes(build_display_assets_zip()).unwrap();
+    let font = assets.font().unwrap();
+    let alt = assets
+        .font_for("minecraft:alt")
+        .expect("pack ships minecraft:alt");
+    let extra = rustc_hash::FxHashMap::from_iter([("minecraft:alt".to_owned(), alt)]);
+    let fonts = mc_render::text::FontSet {
+        default: &font,
+        extra: &extra,
+    };
+    let bake_with =
+        |raw: &str| mc_render::text::bake_text(&fonts, raw, 200.0, "left", 255, false, 0);
+    let plain = bake_with(r#"{"text":"A"}"#);
+    let alted = bake_with(r#"{"text":"A","font":"minecraft:alt"}"#);
+    assert_ne!(
+        ink(&plain.tex),
+        ink(&alted.tex),
+        "minecraft:alt must render its own glyphs"
+    );
+    assert_ne!(plain.width_px, alted.width_px);
+    let missing = bake_with(r#"{"text":"A","font":"minecraft:nope"}"#);
+    assert_eq!(
+        ink(&plain.tex),
+        ink(&missing.tex),
+        "unknown font ids fall back to default"
+    );
+}
+
+fn make_bidi_font_png() -> Vec<u8> {
+    // 32x8, four cells: full ink (A), left-half ink (B), top-half ink (alef),
+    // bottom-half ink (bet) — distinct patterns and advances (9, 5, 9, 9).
+    let mut out = Vec::new();
+    let mut enc = png::Encoder::new(&mut out, 32, 8);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    let mut w = enc.write_header().unwrap();
+    let mut data = vec![0u8; 32 * 8 * 4];
+    let mut px = |x: usize, y: usize| {
+        let o = (y * 32 + x) * 4;
+        data[o..o + 4].copy_from_slice(&[255, 255, 255, 255]);
+    };
+    for y in 0..8 {
+        for x in 0..8 {
+            px(x, y);
+        }
+        for x in 8..12 {
+            px(x, y);
+        }
+        for x in 16..24 {
+            if y < 4 {
+                px(x, y);
+            }
+        }
+        for x in 24..32 {
+            if y >= 4 {
+                px(x, y);
+            }
+        }
+    }
+    w.write_image_data(&data).unwrap();
+    drop(w);
+    out
+}
+
+fn build_bidi_assets_zip() -> Vec<u8> {
+    let mut buf = Cursor::new(Vec::new());
+    let mut zw = ZipWriter::new(&mut buf);
+    let opts = SimpleFileOptions::default();
+    let files: &[(&str, Vec<u8>)] = &[
+        (
+            "assets/minecraft/font/default.json",
+            br#"{"providers":[
+                {"type":"space","advances":{" ":4}},
+                {"type":"bitmap","file":"minecraft:font/bidi.png","ascent":7,
+                 "chars":["AB\u05d0\u05d1"] }
+            ]}"#
+            .to_vec(),
+        ),
+        (
+            "assets/minecraft/textures/font/bidi.png",
+            make_bidi_font_png(),
+        ),
+    ];
+    for (name, data) in files {
+        zw.start_file(*name, opts).unwrap();
+        zw.write_all(data).unwrap();
+    }
+    zw.finish().unwrap();
+    buf.into_inner()
+}
+
+/// First-glyph texel rect of a left-aligned single-line bake.
+fn first_glyph_rect(baked: &mc_render::text::BakedText, glyph_w_px: f32) -> Vec<(u8, u8, u8, u8)> {
+    let k = mc_render::text::OVERSAMPLE;
+    let cols = (glyph_w_px * k as f32).round() as usize;
+    let rows = (mc_render::text::LINE_ADVANCE_PX * k as f32).round() as usize;
+    let mut out = Vec::new();
+    for y in 0..rows {
+        for x in 0..cols {
+            let t = baked.tex.pix[y * baked.tex.w + x];
+            out.push((t.r, t.g, t.b, t.a));
+        }
+    }
+    out
+}
+
+#[test]
+fn rtl_runs_render_in_visual_order() {
+    let assets = AssetPack::from_bytes(build_bidi_assets_zip()).unwrap();
+    let font = assets.font().unwrap();
+    // Logical order alef,bet must paint as bet,alef (mirrored).
+    let ab = bake(&font, r#"{"text":"אב"}"#, 200.0, "left", 255, false);
+    let alef = bake(&font, r#"{"text":"א"}"#, 200.0, "left", 255, false);
+    let bet = bake(&font, r#"{"text":"ב"}"#, 200.0, "left", 255, false);
+    assert_eq!(ab.width_px, alef.width_px + bet.width_px);
+    assert_eq!(
+        first_glyph_rect(&ab, bet.width_px),
+        first_glyph_rect(&bet, bet.width_px),
+        "the RTL run must start with the last logical glyph"
+    );
+    assert_ne!(
+        first_glyph_rect(&ab, bet.width_px),
+        first_glyph_rect(&alef, bet.width_px),
+        "guard: the two glyphs really differ"
+    );
+}
+
+#[test]
+fn text_opacity_threshold_matches_vanilla() {
+    // minecraft.wiki/w/Display: 0..=3 render fully opaque, 4..=26 discard
+    // the text entirely.
+    let assets = AssetPack::from_bytes(build_display_assets_zip()).unwrap();
+    let font = assets.font().unwrap();
+    for op in [4u8, 8, 26] {
+        let baked = bake(&font, r#"{"text":"A"}"#, 200.0, "left", op, false);
+        assert!(
+            !baked.tex.pix.iter().any(|t| t.a > 0),
+            "opacity {op} must discard the text"
+        );
+    }
+    for op in [0u8, 1, 2, 3] {
+        let baked = bake(&font, r#"{"text":"A"}"#, 200.0, "left", op, false);
+        assert_eq!(
+            baked.tex.pix.iter().map(|t| t.a).max(),
+            Some(255),
+            "opacity {op} must render fully opaque"
+        );
+    }
+}
+
+fn build_text_world_zip(
+    path: &PathBuf,
+    ceiling: bool,
+    write_entities: impl FnOnce(&mut Vec<u8>) -> i32,
+) {
+    // Flat stone floor at y=64 (section Y=4, ly=0); optional stone ceiling at
+    // y=67 over x 0..8 (casts a sky-light shadow on the left half).
+    let mut nbt = Vec::new();
+    nbt_tag_header(&mut nbt, 10, "");
+    nbt_tag_header(&mut nbt, 3, "xPos");
+    nbt.extend_from_slice(&0i32.to_be_bytes());
+    nbt_tag_header(&mut nbt, 3, "zPos");
+    nbt.extend_from_slice(&0i32.to_be_bytes());
+    nbt_tag_header(&mut nbt, 9, "sections");
+    nbt.push(10);
+    nbt.extend_from_slice(&1i32.to_be_bytes());
+    {
+        nbt_tag_header(&mut nbt, 1, "Y");
+        nbt.push(4);
+        nbt_tag_header(&mut nbt, 10, "block_states");
+        {
+            nbt_tag_header(&mut nbt, 9, "palette");
+            nbt.push(10);
+            nbt.extend_from_slice(&2i32.to_be_bytes());
+            for name in ["minecraft:air", "minecraft:stone"] {
+                nbt_tag_header(&mut nbt, 8, "Name");
+                nbt_write_str(&mut nbt, name);
+                nbt.push(0);
+            }
+            let mut blocks = [0u16; 4096];
+            for z in 0..16 {
+                for x in 0..16 {
+                    blocks[(z << 4) | x] = 1;
+                }
+            }
+            if ceiling {
+                for z in 0..16 {
+                    for x in 0..8 {
+                        blocks[(3 << 8) | (z << 4) | x] = 1;
+                    }
+                }
+            }
+            nbt_tag_header(&mut nbt, 12, "data");
+            nbt.extend_from_slice(&256i32.to_be_bytes());
+            for chunk16 in blocks.as_chunks::<16>().0 {
+                let mut word = 0u64;
+                for (k, &v) in chunk16.iter().enumerate() {
+                    word |= ((v as u64) & 0xf) << (k * 4);
+                }
+                nbt.extend_from_slice(&(word as i64).to_be_bytes());
+            }
+            nbt.push(0);
+        }
+        nbt.push(0);
+    }
+    nbt.push(0);
+    let region_mca = make_single_chunk_mca(&nbt);
+
+    let mut inner = Vec::new();
+    let count = write_entities(&mut inner);
+    let mut ent = Vec::new();
+    nbt_tag_header(&mut ent, 10, "");
+    nbt_tag_header(&mut ent, 9, "Entities");
+    ent.push(10);
+    ent.extend_from_slice(&count.to_be_bytes());
+    ent.extend_from_slice(&inner);
+    ent.push(0);
+    let ent_mca = make_single_chunk_mca(&ent);
+
+    let file = std::fs::File::create(path).unwrap();
+    let mut zw = ZipWriter::new(file);
+    let opts = SimpleFileOptions::default();
+    zw.start_file("world/region/r.0.0.mca", opts).unwrap();
+    zw.write_all(&region_mca).unwrap();
+    zw.start_file("world/entities/r.0.0.mca", opts).unwrap();
+    zw.write_all(&ent_mca).unwrap();
+    zw.finish().unwrap();
+}
+
+fn decode_rgb(png: &[u8]) -> (usize, usize, Vec<u8>) {
+    let mut reader = png::Decoder::new(Cursor::new(png)).read_info().unwrap();
+    let mut pixels = vec![0; reader.output_buffer_size()];
+    reader.next_frame(&mut pixels).unwrap();
+    let (w, h) = (reader.info().width as usize, reader.info().height as usize);
+    (w, h, pixels)
+}
+
+#[test]
+fn display_beyond_view_range_is_absent() {
+    let assets = AssetPack::from_bytes(build_display_assets_zip()).unwrap();
+    let with =
+        std::env::temp_dir().join(format!("mc_render_view_range_{}.zip", std::process::id()));
+    let without = std::env::temp_dir().join(format!(
+        "mc_render_view_range_empty_{}.zip",
+        std::process::id()
+    ));
+    for (path, text) in [(&with, r#"{"text":"A"}"#), (&without, r#"{"text":""}"#)] {
+        build_text_world_zip(path, false, |nbt| {
+            nbt_tag_string(nbt, "id", "minecraft:text_display");
+            nbt_doubles(nbt, "Pos", &[7.0, 66.0, 8.0]);
+            nbt_tag_string(nbt, "text", text);
+            nbt_tag_string(nbt, "alignment", "center");
+            nbt_tag_int(nbt, "background", 0xFF20_1010u32 as i32);
+            // Vanilla: culled past view_range * 64 blocks (3.2 here).
+            nbt_tag_float(nbt, "view_range", 0.05);
+            nbt.push(0);
+            1
+        });
+    }
+    let scene = load_world(&with, Some(&assets)).unwrap();
+    assert!(
+        !scene.chunks.get(&(0, 0)).unwrap().displays.is_empty(),
+        "text display ingested"
+    );
+    let empty = load_world(&without, Some(&assets)).unwrap();
+    // Two blocks away: inside 3.2 blocks, the display renders.
+    let near = Camera {
+        x: 7.0,
+        y: 66.1,
+        z: 10.0,
+        yaw: 180.0,
+        pitch: 0.0,
+        fov: 70.0,
+        width: 160,
+        height: 90,
+        night_vision: false,
+    };
+    assert_ne!(
+        render_png(&scene, Some(&assets), near).unwrap(),
+        render_png(&empty, Some(&assets), near).unwrap(),
+        "display inside view_range must render"
+    );
+    // Twelve blocks away: past 3.2 blocks, the client culls it.
+    let far = Camera { z: 20.0, ..near };
+    assert_eq!(
+        render_png(&scene, Some(&assets), far).unwrap(),
+        render_png(&empty, Some(&assets), far).unwrap(),
+        "display beyond view_range must be absent"
+    );
+    let _ = std::fs::remove_file(&with);
+    let _ = std::fs::remove_file(&without);
+}
+
+#[test]
+fn display_light_is_sampled_at_entity_position() {
+    let assets = AssetPack::from_bytes(build_display_assets_zip()).unwrap();
+    let path =
+        std::env::temp_dir().join(format!("mc_render_entity_light_{}.zip", std::process::id()));
+    // Wide opaque-green quad straddling a ceiling shadow edge at x=8; the
+    // entity anchor (8,66,8) stands in the open half.
+    build_text_world_zip(&path, true, |nbt| {
+        nbt_tag_string(nbt, "id", "minecraft:text_display");
+        nbt_doubles(nbt, "Pos", &[8.0, 66.0, 8.0]);
+        nbt_tag_string(nbt, "text", r#"{"text":"AAAAAAAAAAAAAAAAAAAA"}"#);
+        nbt_tag_string(nbt, "alignment", "center");
+        nbt_tag_int(nbt, "background", 0xFF00_C800u32 as i32);
+        // Discard-range opacity: background-only quad, no text-ink edges.
+        nbt_tag_byte(nbt, "text_opacity", 8);
+        nbt.push(0);
+        1
+    });
+    let scene = load_world(&path, Some(&assets)).unwrap();
+    let cam = Camera {
+        x: 8.0,
+        y: 66.2,
+        z: 10.5,
+        yaw: 180.0,
+        pitch: 0.0,
+        fov: 70.0,
+        width: 160,
+        height: 90,
+        night_vision: false,
+    };
+    let (w, h, px) = decode_rgb(&render_png(&scene, Some(&assets), cam).unwrap());
+    let mut sides = [Vec::new(), Vec::new()];
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) * 3;
+            let (r, g, b) = (px[i], px[i + 1], px[i + 2]);
+            // Green-dominant pixels are the display background under light;
+            // stone floor and sky never pass this filter.
+            if g > 20 && u16::from(g) > u16::from(r) * 3 / 2 && u16::from(g) > u16::from(b) * 3 / 2
+            {
+                sides[usize::from(x >= w / 2)].push((r, g, b));
+            }
+        }
+    }
+    let mean = |v: &[(u8, u8, u8)]| {
+        let n = v.len() as f32;
+        (
+            v.iter().map(|&(r, _, _)| f32::from(r)).sum::<f32>() / n,
+            v.iter().map(|&(_, g, _)| f32::from(g)).sum::<f32>() / n,
+            v.iter().map(|&(_, _, b)| f32::from(b)).sum::<f32>() / n,
+        )
+    };
+    assert!(
+        sides[0].len() > 100 && sides[1].len() > 100,
+        "quad must cover both halves ({} vs {})",
+        sides[0].len(),
+        sides[1].len()
+    );
+    let (lr, lg, lb) = mean(&sides[0]);
+    let (rr, rg, rb) = mean(&sides[1]);
+    for (l, r, ch) in [(lr, rr, "r"), (lg, rg, "g"), (lb, rb, "b")] {
+        assert!(
+            (l - r).abs() <= 5.0,
+            "one light value per entity: {ch} means differ ({l} vs {r})"
+        );
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn glow_color_override_is_counted_not_drawn() {
+    let assets = AssetPack::from_bytes(build_display_assets_zip()).unwrap();
+    let path = std::env::temp_dir().join(format!("mc_render_glow_override_{}", std::process::id()));
+    write_display_entities(&path, 2, |nbt| {
+        nbt_tag_string(nbt, "id", "minecraft:text_display");
+        nbt_doubles(nbt, "Pos", &[8.0, 6.0, 8.0]);
+        nbt_tag_string(nbt, "text", r#"{"text":"A"}"#);
+        nbt_tag_byte(nbt, "Glowing", 1);
+        nbt_tag_int(nbt, "glow_color_override", 5);
+        nbt.push(0);
+        nbt_tag_string(nbt, "id", "minecraft:text_display");
+        nbt_doubles(nbt, "Pos", &[9.0, 6.0, 8.0]);
+        nbt_tag_string(nbt, "text", r#"{"text":"A"}"#);
+        nbt.push(0);
+    });
+    let scene = load_world(&path, Some(&assets)).unwrap();
+    assert_eq!(
+        serde_json::to_value(scene.entity_warnings).unwrap()["ignoredGlowColorOverride"],
+        1,
+        "Glowing + glow_color_override is counted (never drawn, like vanilla text)"
+    );
+    std::fs::remove_dir_all(path).unwrap();
+}
+
 // ---- T-584 camera fixes ----
+
+/// Wide renderer limits are unchanged: width 64..2560, height 64..1440,
+/// FOV 25..120, pitch clamped to ±89.9 (the MCP-facing caps live in the CP).
+#[test]
+fn normalized_keeps_previous_wide_limits() {
+    let cam = Camera {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+        yaw: 0.0,
+        pitch: 90.0,
+        fov: 500.0,
+        width: 9999,
+        height: 10,
+        night_vision: false,
+    }
+    .normalized();
+    assert_eq!((cam.width, cam.height), (2560, 64));
+    assert_eq!(cam.fov, 120.0);
+    assert_eq!(cam.pitch, 89.9);
+    let cam = Camera {
+        pitch: -100.0,
+        fov: 0.0,
+        width: 0,
+        height: 0,
+        ..cam
+    }
+    .normalized();
+    assert_eq!((cam.width, cam.height), (1280, 720));
+    assert_eq!(cam.fov, 75.0);
+    assert_eq!(cam.pitch, -89.9);
+}
 
 /// A camera ~275 blocks above the floor is beyond the old 256-block ray cap:
 /// it must still see fogged terrain, not pure sky.
 #[test]
-fn far_camera_above_the_old_ray_cap_still_sees_terrain() {
+fn far_camera_beyond_old_ray_cap_still_sees_terrain() {
     let assets = AssetPack::from_bytes(build_test_assets_zip()).unwrap();
     let tmp = std::env::temp_dir().join(format!("mc_render_far_{}.zip", std::process::id()));
     build_synthetic_world_zip(&tmp);
@@ -3041,7 +3724,7 @@ fn eye_inside_stone_sees_past_the_eye_voxel() {
     std::fs::remove_file(&tmp).unwrap();
 }
 
-/// The worker echoes the camera actually used (MCP-facing clamps) plus the
+/// The worker echoes the camera actually used (wide renderer clamps) plus the
 /// basis vectors that turn a pixel into a world-space ray.
 #[test]
 fn worker_echoes_clamped_camera_and_ray_basis() {
@@ -3063,13 +3746,13 @@ fn worker_echoes_clamped_camera_and_ray_basis() {
     let response: serde_json::Value = serde_json::from_slice(&response).unwrap();
     assert_eq!(response["ok"], true);
     let cam = &response["camera"];
-    assert_eq!(cam["width"], 1280, "width clamps to the MCP-facing max");
-    assert_eq!(cam["height"], 240, "height clamps to the MCP-facing min");
-    assert_eq!(cam["fov"], 120.0, "fov clamps to the MCP-facing max");
+    assert_eq!(cam["width"], 2560, "width clamps to the renderer max");
+    assert_eq!(cam["height"], 64, "height clamps to the renderer min");
+    assert_eq!(cam["fov"], 120.0, "fov clamps to the renderer max");
     assert_eq!(cam["pitch"], 89.9, "pitch 90 renders as 89.9 and echoes so");
     let basis = &response["cameraBasis"];
-    assert_eq!(basis["width"], 1280);
-    assert_eq!(basis["height"], 240);
+    assert_eq!(basis["width"], 2560);
+    assert_eq!(basis["height"], 64);
     assert_eq!(basis["fov"], 120.0);
     for key in ["eye", "forward", "right", "up"] {
         assert_eq!(
@@ -3091,6 +3774,6 @@ fn worker_echoes_clamped_camera_and_ray_basis() {
     let mut reader = dec.read_info().unwrap();
     let mut pixels = vec![0u8; reader.output_buffer_size()];
     let info = reader.next_frame(&mut pixels).unwrap();
-    assert_eq!((info.width, info.height), (1280, 240));
+    assert_eq!((info.width, info.height), (2560, 64));
     std::fs::remove_file(&tmp).unwrap();
 }

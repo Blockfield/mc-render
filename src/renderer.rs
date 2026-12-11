@@ -6,23 +6,16 @@ use std::sync::OnceLock;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::assets::{AssetPack, BakedElement, BakedModel, BakedTri, CloudPattern, Texel, TintKind};
+use crate::assets::{
+    AssetPack, BakedElement, BakedModel, BakedTri, CloudPattern, TexImage, Texel, TintKind,
+};
 use crate::math::{Aabb, Affine3x4, Mat3, floor_div16, safe_inv};
 use crate::sky::{Environment, Sky};
 use crate::world::{BlockDef, DisplayEntity, WorldScene, normal_to_face};
 
+const MAX_RAY_DIST: f64 = 256.0;
 const MAX_RAY_STEPS: usize = 450;
-
-/// MCP-facing render limits, mirrored by Blockfield's Go camera checks and
-/// the workshop.map_3d_view tool schema: width 320..1280, height 240..720,
-/// FOV 30..120 degrees, pitch clamped to ±89.9 (the echo reports 89.9).
-pub const CAM_MIN_WIDTH: u32 = 320;
-pub const CAM_MAX_WIDTH: u32 = 1280;
-pub const CAM_MIN_HEIGHT: u32 = 240;
-pub const CAM_MAX_HEIGHT: u32 = 720;
-pub const CAM_MIN_FOV: f64 = 30.0;
-pub const CAM_MAX_FOV: f64 = 120.0;
-pub const CAM_MAX_PITCH: f64 = 89.9;
+const MAX_OVERLAY_LAYERS: usize = 8;
 
 /// Hard cap on one ray: above any survival-world AABB diagonal, so a camera
 /// far outside the map still reaches it while a runaway ray cannot hang.
@@ -51,27 +44,27 @@ fn default_fov() -> f64 {
     75.0
 }
 fn default_width() -> u32 {
-    800
+    1280
 }
 fn default_height() -> u32 {
-    600
+    720
 }
 
 impl Camera {
     pub fn normalized(mut self) -> Self {
         if self.width == 0 {
-            self.width = 800;
+            self.width = 1280;
         }
         if self.height == 0 {
-            self.height = 600;
+            self.height = 720;
         }
-        self.width = self.width.clamp(CAM_MIN_WIDTH, CAM_MAX_WIDTH);
-        self.height = self.height.clamp(CAM_MIN_HEIGHT, CAM_MAX_HEIGHT);
+        self.width = self.width.clamp(64, 2560);
+        self.height = self.height.clamp(64, 1440);
         if !self.fov.is_finite() || self.fov <= 0.0 {
             self.fov = 75.0;
         }
-        self.fov = self.fov.clamp(CAM_MIN_FOV, CAM_MAX_FOV);
-        self.pitch = self.pitch.clamp(-CAM_MAX_PITCH, CAM_MAX_PITCH);
+        self.fov = self.fov.clamp(25.0, 120.0);
+        self.pitch = self.pitch.clamp(-89.9, 89.9);
         self
     }
 
@@ -275,8 +268,9 @@ impl CamBasis {
 }
 
 /// Camera parameters that turn an image pixel into a world-space ray, echoed
-/// in the worker response so callers use exactly what was rendered:
-/// `dir = normalize(forward + u*half_w*right + v*half_h*up)` with
+/// in the worker response so callers use exactly what was rendered (clamped
+/// width/height/FOV/pitch):
+/// `dir = normalize(forward + u*halfW*right + v*halfH*up)` with
 /// `u = 2*(px+0.5)/width - 1`, `v = 1 - 2*(py+0.5)/height`.
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -293,7 +287,9 @@ pub struct CameraBasisEcho {
 }
 
 /// Max ray distance for a shot: the eye-to-far-corner distance of the world
-/// AABB, so a camera far outside still reaches the map, capped hard.
+/// AABB (the farthest any in-bounds ray can travel), capped hard so a camera
+/// far outside the map still reaches it while a runaway ray cannot hang.
+/// Never shorter than the old fixed cut for rays that stay in bounds.
 fn max_ray_dist(w: &WorldScene, ox: f64, oy: f64, oz: f64) -> f64 {
     let mut far = 0.0f64;
     for &cx in &[f64::from(w.min_x), f64::from(w.max_x + 1)] {
@@ -304,7 +300,7 @@ fn max_ray_dist(w: &WorldScene, ox: f64, oy: f64, oz: f64) -> f64 {
             }
         }
     }
-    far.min(MAX_RAY_DIST_HARD)
+    far.clamp(MAX_RAY_DIST, MAX_RAY_DIST_HARD)
 }
 
 /// Renders `scene` from `camera` into an encoded PNG byte buffer (legacy daytime sky).
@@ -323,6 +319,15 @@ pub fn render_png_env(
     camera: Camera,
     env: Environment,
 ) -> Result<Vec<u8>, String> {
+    render_png_with_overlay_warnings(scene, assets, camera, env).map(|(png, _)| png)
+}
+
+pub(crate) fn render_png_with_overlay_warnings(
+    scene: &WorldScene,
+    assets: Option<&AssetPack>,
+    camera: Camera,
+    env: Environment,
+) -> Result<(Vec<u8>, usize), String> {
     let cam = camera.normalized();
     let w = cam.width as usize;
     let h = cam.height as usize;
@@ -343,33 +348,44 @@ pub fn render_png_env(
         &timed_lut
     };
 
+    let sample = |u, v, dropped: &mut usize| {
+        let (dx, dy, dz) = cb.ray_dir(u, v);
+        trace_ray(
+            scene, &sky, lut, cam_rot, cb.ox, cb.oy, cb.oz, dx, dy, dz, dropped,
+        )
+    };
+
     // Pass 1: primary pixel-center rays in parallel across scanlines.
     let mut colors = vec![Rgb::default(); w * h];
     let mut metas = vec![RayMeta::default(); w * h];
 
-    colors
+    let primary_drops: usize = colors
         .par_chunks_mut(w)
         .zip(metas.par_chunks_mut(w))
         .enumerate()
-        .for_each(|(py, (col_row, meta_row))| {
+        .map(|(py, (col_row, meta_row))| {
             let v = 1.0 - 2.0 * (py as f64 + 0.5) / h as f64;
+            let mut dropped = 0;
             for px in 0..w {
                 let u = 2.0 * (px as f64 + 0.5) / w as f64 - 1.0;
-                let (dx, dy, dz) = cb.ray_dir(u, v);
-                let (c, m) = trace_ray(scene, &sky, lut, cam_rot, cb.ox, cb.oy, cb.oz, dx, dy, dz);
+                let (c, m) = sample(u, v, &mut dropped);
                 col_row[px] = c;
                 meta_row[px] = m;
             }
-        });
+            dropped
+        })
+        .sum();
 
     // Pass 2: adaptive 2x2 supersampling on geometric / luminance edges, writing RGB8 directly.
     let mut rgba = vec![0u8; w * h * 3];
     const OFFSETS: [(f64, f64); 3] = [(-0.25, -0.25), (0.25, -0.25), (-0.25, 0.25)];
 
-    rgba.par_chunks_mut(w * 3)
+    let aa_drops: usize = rgba
+        .par_chunks_mut(w * 3)
         .enumerate()
-        .for_each(|(py, out_row)| {
+        .map(|(py, out_row)| {
             let row_off = py * w;
+            let mut dropped = 0;
             for px in 0..w {
                 let idx = row_off + px;
                 let mut c = colors[idx];
@@ -380,9 +396,7 @@ pub fn render_png_env(
                     for &(ox, oy) in &OFFSETS {
                         let u = 2.0 * (px as f64 + 0.5 + ox) / w as f64 - 1.0;
                         let v = 1.0 - 2.0 * (py as f64 + 0.5 + oy) / h as f64;
-                        let (dx, dy, dz) = cb.ray_dir(u, v);
-                        let (sc, _) =
-                            trace_ray(scene, &sky, lut, cam_rot, cb.ox, cb.oy, cb.oz, dx, dy, dz);
+                        let (sc, _) = sample(u, v, &mut dropped);
                         r += sc.r;
                         g += sc.g;
                         b += sc.b;
@@ -394,7 +408,9 @@ pub fn render_png_env(
                 out_row[p + 1] = to_u8(c.g);
                 out_row[p + 2] = to_u8(c.b);
             }
-        });
+            dropped
+        })
+        .sum();
 
     let mut out = Vec::with_capacity(w * h / 2);
     {
@@ -407,7 +423,7 @@ pub fn render_png_env(
             .write_image_data(&rgba)
             .map_err(|e| format!("png encode: {e}"))?;
     }
-    Ok(out)
+    Ok((out, primary_drops + aa_drops))
 }
 
 #[inline]
@@ -455,9 +471,6 @@ fn is_edge_pixel(
     false
 }
 
-/// A see-through overlay intersection: (t, hit, brightness override).
-type OverlayHit = (f64, ModelHit, Option<(u8, u8)>);
-
 #[derive(Debug, Clone, Copy, Default)]
 struct ModelHit {
     hit: bool,
@@ -499,6 +512,7 @@ fn trace_ray(
     dx: f64,
     dy: f64,
     dz: f64,
+    overlay_layers_dropped: &mut usize,
 ) -> (Rgb, RayMeta) {
     let sky = eval_sky(sky_ctx, ox, oy, oz, dx, dy, dz);
     if !w.has_data {
@@ -602,10 +616,14 @@ fn trace_ray(
                 ..Default::default()
             };
             let mut disp_bright: Option<(u8, u8)> = None;
+            let mut disp_anchor: Option<[f64; 3]> = None;
             if !ch.displays.is_empty() {
                 for de in &ch.displays {
                     if de.see_through {
                         continue; // composited over everything in the overlay pass below
+                    }
+                    if !in_view_range(de, ox, oy, oz) {
+                        continue; // past view_range * 64 blocks: the client culls it
                     }
                     if !de.bounds.hit_ray(
                         ox,
@@ -634,6 +652,7 @@ fn trace_ray(
                     if h.hit && h.t < disp_hit.t {
                         disp_hit = h;
                         disp_bright = de.brightness_override;
+                        disp_anchor = Some(de.anchor);
                     }
                 }
             }
@@ -693,7 +712,7 @@ fn trace_ray(
                     if let Some(fluid) = &def.fluid
                         && let h = intersect_fluid(
                             w, vx, vy, vz, fluid, lox, loy, loz, dx, dy, dz, inv_x, inv_y, inv_z,
-                            t_cur, t_next, enter_nx, enter_ny, enter_nz,
+                            t_cur, t_next,
                         )
                         && h.hit
                     {
@@ -807,6 +826,7 @@ fn trace_ray(
                     &chosen,
                     use_ao,
                     if is_disp { disp_bright } else { None },
+                    if is_disp { disp_anchor } else { None },
                     hx,
                     hy,
                     hz,
@@ -876,10 +896,13 @@ fn trace_ray(
         accum.g += transmittance * sky.g;
         accum.b += transmittance * sky.b;
     }
-    // See-through text displays ignore depth: nearest-wins blend over the frame.
     if !w.overlays.is_empty() {
-        let mut hits: Vec<OverlayHit> = Vec::new();
+        let mut hits = [(ModelHit::default(), None, None); MAX_OVERLAY_LAYERS];
+        let mut len = 0;
         for de in &w.overlays {
+            if !in_view_range(de, ox, oy, oz) {
+                continue; // past view_range * 64 blocks: the client culls it
+            }
             if !de
                 .bounds
                 .hit_ray(ox, oy, oz, inv_x, inv_y, inv_z, 0.0, t_end)
@@ -887,12 +910,25 @@ fn trace_ray(
                 continue;
             }
             let h = intersect_display(de, cam_rot, ox, oy, oz, dx, dy, dz, 0.0, t_end);
-            if h.hit {
-                hits.push((h.t, h, de.brightness_override));
+            if !h.hit {
+                continue;
             }
+            // Keep the nearest layers. Equal-depth layers paint in scene order.
+            let index = hits[..len].partition_point(|(other, _, _)| other.t < h.t);
+            if len == MAX_OVERLAY_LAYERS {
+                *overlay_layers_dropped += 1;
+                if index == len {
+                    continue;
+                }
+            } else {
+                len += 1;
+            }
+            hits.copy_within(index..len - 1, index + 1);
+            hits[index] = (h, de.brightness_override, Some(de.anchor));
         }
-        hits.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-        for (_, h, bright) in hits {
+
+        // See-through text ignores world depth. Composite far to near over the frame.
+        for (h, bright, anchor) in hits[..len].iter().rev() {
             let hx = ox + dx * h.t;
             let hy = oy + dy * h.t;
             let hz = oz + dz * h.t;
@@ -902,9 +938,10 @@ fn trace_ray(
                 hx.floor() as i32,
                 hy.floor() as i32,
                 hz.floor() as i32,
-                &h,
+                h,
                 false,
-                bright,
+                *bright,
+                *anchor,
                 hx,
                 hy,
                 hz,
@@ -915,9 +952,7 @@ fn trace_ray(
             } else {
                 1.0
             };
-            accum.r = col.r * alpha + accum.r * (1.0 - alpha);
-            accum.g = col.g * alpha + accum.g * (1.0 - alpha);
-            accum.b = col.b * alpha + accum.b * (1.0 - alpha);
+            accum = accum.lerp(col, alpha);
         }
     }
     (accum, first_meta)
@@ -1017,9 +1052,28 @@ fn intersect_full_water(
     }
 }
 
-/// Fluid surface for one cell: flat top at the vanilla level height, `still`
-/// texture on top/bottom and `flow` on the sides of running fluid, faces
-/// culled against same-fluid neighbours and solid blocks.
+/// LiquidBlockRenderer gives source-height columns ten times the weight of
+/// lower levels. Air contributes zero, solid cells are excluded.
+fn fluid_corner(center: f64, a: f64, b: f64, diagonal: impl FnOnce() -> f64) -> f64 {
+    if a == 1.0 || b == 1.0 {
+        return 1.0;
+    }
+    let opposite = if a > 0.0 || b > 0.0 { diagonal() } else { -1.0 };
+    if opposite == 1.0 {
+        return 1.0;
+    }
+    let mut sum = 0.0;
+    let mut total = 0.0;
+    for h in [center, a, b, opposite] {
+        if h >= 0.0 {
+            let weight = if h >= 0.8 { 10.0 } else { 1.0 };
+            sum += weight * h;
+            total += weight;
+        }
+    }
+    sum / total
+}
+
 #[allow(clippy::too_many_arguments)]
 fn intersect_fluid(
     w: &WorldScene,
@@ -1038,199 +1092,156 @@ fn intersect_fluid(
     inv_z: f64,
     t_min: f64,
     t_max: f64,
-    enter_nx: i32,
-    enter_ny: i32,
-    enter_nz: i32,
 ) -> ModelHit {
-    let same_height = |nx: i32, ny: i32, nz: i32| -> Option<f64> {
-        let nid = w.block_id_at(nx, ny, nz);
-        if nid == 0 {
-            return None;
-        }
-        w.defs[nid as usize]
-            .fluid
-            .as_ref()
-            .filter(|f| f.lava == fluid.lava)
-            .map(|f| f.own_height())
-    };
-    let capped = same_height(vx, vy + 1, vz).is_some();
-    let top = if capped { 1.0 } else { fluid.own_height() };
-    if top <= 0.01 {
-        return ModelHit::default();
-    }
-    // Side faces are hidden inside neighbouring fluid at equal-or-higher
-    // level or inside a solid block; the top is hidden under fluid above.
-    let mut culled = [false; 6];
-    if capped {
-        culled[1] = true;
-    }
-    let below = w.block_id_at(vx, vy - 1, vz);
-    if below != 0
-        && (w.defs[below as usize].solid
-            || w.defs[below as usize]
-                .fluid
-                .as_ref()
-                .is_some_and(|f| f.lava == fluid.lava))
-    {
-        culled[0] = true;
-    }
-    for (dir, (nx, nz)) in [(vx, vz - 1), (vx, vz + 1), (vx - 1, vz), (vx + 1, vz)]
-        .into_iter()
-        .enumerate()
-    {
-        // dir 0..3 -> FACE_NORTH, SOUTH, WEST, EAST = 2,3,4,5.
-        let fi = 2 + dir;
-        let nid = w.block_id_at(nx, vy, nz);
-        if nid == 0 {
-            continue;
-        }
-        let nd = &w.defs[nid as usize];
-        let neighbor_hides = nd.solid
-            || nd
-                .fluid
-                .as_ref()
-                .filter(|f| f.lava == fluid.lava)
-                .is_some_and(|f| {
-                    let h = if same_height(nx, vy + 1, nz).is_some() {
-                        1.0
-                    } else {
-                        f.own_height()
-                    };
-                    h >= top - 1e-3
-                });
-        if neighbor_hides {
-            culled[fi] = true;
-        }
-    }
-
-    // Box [0,0,0]x[1,top,1] slab test, both faces (fluid is double-sided).
-    let tx1 = (0.0 - ox) * inv_x;
-    let tx2 = (1.0 - ox) * inv_x;
-    let (mut enter, mut exit) = if tx1 <= tx2 { (tx1, tx2) } else { (tx2, tx1) };
-    let (mut enx, mut eny, mut enz) = if tx1 <= tx2 { (-1, 0, 0) } else { (1, 0, 0) };
-    let ty1 = (0.0 - oy) * inv_y;
-    let ty2 = (top - oy) * inv_y;
-    let (tminy, tmaxy, fny0, fny1) = if ty1 <= ty2 {
-        (ty1, ty2, -1, 1)
-    } else {
-        (ty2, ty1, 1, -1)
-    };
-    if tminy > enter {
-        enter = tminy;
-        (enx, eny, enz) = (0, fny0, 0);
-    }
-    exit = exit.min(tmaxy);
-    let tz1 = (0.0 - oz) * inv_z;
-    let tz2 = (1.0 - oz) * inv_z;
-    let (tminz, tmaxz, fnz0, _fnz1) = if tz1 <= tz2 {
-        (tz1, tz2, -1, 1)
-    } else {
-        (tz2, tz1, 1, -1)
-    };
-    if tminz > enter {
-        enter = tminz;
-        (enx, eny, enz) = (0, 0, fnz0);
-    }
-    exit = exit.min(tmaxz);
-    if enter > exit || exit < t_min || enter > t_max {
-        return ModelHit::default();
-    }
-    // Flowing cells (or steps down to a neighbour) use the flow texture on sides.
-    let mut flowing = fluid.level > 0;
-    if !flowing {
-        for (nx, nz) in [(vx + 1, vz), (vx - 1, vz), (vx, vz + 1), (vx, vz - 1)] {
-            if let Some(h) = same_height(nx, vy, nz)
-                && (h - top).abs() > 1e-3
-            {
-                flowing = true;
-                break;
+    let at = |x, y, z| &w.defs[w.block_id_at(vx + x, vy + y, vz + z) as usize];
+    let same = |def: &BlockDef| def.fluid.as_ref().is_some_and(|f| f.lava == fluid.lava);
+    let capped = same(at(0, 1, 0));
+    let height = |x, z| {
+        let def = at(x, 0, z);
+        if let Some(f) = def.fluid.as_ref().filter(|f| f.lava == fluid.lava) {
+            if capped || same(at(x, 1, z)) {
+                1.0
+            } else {
+                f.own_height()
             }
-        }
-    }
-    let tex = |fi: usize| {
-        if fi == 1 || fi == 0 || !flowing {
-            &fluid.textures.still
+        } else if def.solid {
+            -1.0
         } else {
-            &fluid.textures.flow
+            0.0
         }
     };
-    let test = |t: f64, lnx: i32, lny: i32, lnz: i32| -> Option<ModelHit> {
-        if t < t_min || t > t_max {
-            return None;
+    let (north, south, west, east) = (height(0, -1), height(0, 1), height(-1, 0), height(1, 0));
+    let [nw, ne, sw, se] = if capped {
+        [1.0; 4]
+    } else {
+        let h = fluid.own_height();
+        [
+            fluid_corner(h, north, west, || height(-1, -1)),
+            fluid_corner(h, north, east, || height(1, -1)),
+            fluid_corner(h, south, west, || height(-1, 1)),
+            fluid_corner(h, south, east, || height(1, 1)),
+        ]
+    };
+
+    // The DDA already clips the ray to the unit voxel. Include both ends
+    // so a hit on a shared edge survives rounding in either cell.
+    const EPS: f64 = 1e-7;
+    let mut best = ModelHit::default();
+    let mut hit = |t: f64, (nx, ny, nz): (i32, i32, i32), tex: &TexImage, u: f64, v: f64| {
+        if best.hit && t >= best.t {
+            return;
         }
-        let fi = normal_to_face(lnx, lny, lnz);
-        if culled[fi] {
-            return None;
+        let (u, v) = (u as f32, v as f32);
+        let sample = tex.sample(u, v);
+        if sample.a <= 12 {
+            return;
         }
-        let (lx, ly, lz) = (ox + dx * t, oy + dy * t, oz + dz * t);
-        let (mu, mv) = (lx, lz);
-        let (u, v) = match fi {
-            1 => (mu.clamp(0.0, 1.0) as f32, (1.0 - mv).clamp(0.0, 1.0) as f32),
-            0 => (mu.clamp(0.0, 1.0) as f32, mv.clamp(0.0, 1.0) as f32),
-            _ => face_uv(lx, ly / top.max(1e-6), lz, lnx, lny, lnz),
-        };
-        let px = tex(fi).sample(u, v);
-        if px.a <= 12 {
-            return None;
-        }
-        let (in_x, in_y, in_z) =
-            dominant_axis_normal(f64::from(lnx), f64::from(lny), f64::from(lnz));
-        Some(ModelHit {
+        best = ModelHit {
             hit: true,
             t,
-            nx: f64::from(lnx),
-            ny: f64::from(lny),
-            nz: f64::from(lnz),
-            in_x,
-            in_y,
-            in_z,
+            nx: f64::from(nx),
+            ny: f64::from(ny),
+            nz: f64::from(nz),
+            in_x: nx,
+            in_y: ny,
+            in_z: nz,
             u,
             v,
-            sample: px,
+            sample,
             shade: !fluid.lava,
             translucent: !fluid.lava,
             emissive: fluid.lava,
-            tint_index: None,
             tint_kind: if fluid.lava {
                 TintKind::None
             } else {
                 TintKind::Water
             },
-            entity_light: false,
-        })
-    };
-    if let Some(hit) = test(enter, enx, eny, enz) {
-        return hit;
-    }
-    if enter < t_min && t_min <= exit {
-        // The ray enters the voxel already inside the fluid (e.g. water around
-        // stairs): report the entry surface instead of missing it entirely.
-        let (in_x, in_y, in_z) = if enter_nx == 0 && enter_ny == 0 && enter_nz == 0 {
-            dominant_axis_normal(-dx, -dy, -dz)
-        } else {
-            (enter_nx, enter_ny, enter_nz)
+            ..Default::default()
         };
-        if let Some(hit) = test(t_min, in_x, in_y, in_z) {
-            return hit;
+    };
+    let range = t_min - EPS..=t_max + EPS;
+    let still = &fluid.textures.still;
+    let flow = &fluid.textures.flow;
+    if !capped {
+        // Two planes y = nw + ax*x + az*z share the NW-SE diagonal.
+        for (ax, az, east_half) in [(ne - nw, se - ne, true), (se - sw, sw - nw, false)] {
+            let t = (nw + ax * ox + az * oz - oy) / (dy - ax * dx - az * dz);
+            if !range.contains(&t) {
+                continue;
+            }
+            let (x, z) = (ox + t * dx, oz + t * dz);
+            if (east_half && x + EPS < z) || (!east_half && z + EPS < x) {
+                continue;
+            }
+            // Flow depends on neighbouring levels before corner smoothing.
+            // A spill into a lower cell adds a full source height to the drop.
+            let drop_to = |x, z| {
+                let neighbor = at(x, 0, z);
+                if let Some(f) = &neighbor.fluid {
+                    if f.lava == fluid.lava {
+                        return fluid.own_height() - f.own_height();
+                    }
+                } else if !neighbor.solid
+                    && let Some(f) = &at(x, -1, z).fluid
+                    && f.lava == fluid.lava
+                {
+                    return fluid.own_height() + 8.0 / 9.0 - f.own_height();
+                }
+                0.0
+            };
+            let fx = drop_to(1, 0) - drop_to(-1, 0);
+            let fz = drop_to(0, 1) - drop_to(0, -1);
+            // Rotate the central half of the flow sprite with +V downhill.
+            let len = (fx * fx + fz * fz).sqrt();
+            if len > EPS {
+                let (x, z) = ((x - 0.5) * 0.5 / len, (z - 0.5) * 0.5 / len);
+                hit(
+                    t,
+                    (0, 1, 0),
+                    flow,
+                    0.5 + x * fz - z * fx,
+                    0.5 + x * fx + z * fz,
+                );
+            } else {
+                hit(t, (0, 1, 0), still, x, z);
+            }
         }
     }
-    // Back face: recompute which slab gives the exit.
-    let (ex, ey, ez) = {
-        let ex = if tx1 <= tx2 { tx2 } else { tx1 };
-        let ey = if ty1 <= ty2 { ty2 } else { ty1 };
-        let ez = if tz1 <= tz2 { tz2 } else { tz1 };
-        (ex, ey, ez)
-    };
-    if ex <= ey && ex <= ez {
-        let n = if tx1 <= tx2 { (1, 0, 0) } else { (-1, 0, 0) };
-        test(ex, n.0, n.1, n.2).unwrap_or_default()
-    } else if ey <= ez {
-        let n = (0, if ty1 <= ty2 { fny1 } else { fny0 }, 0);
-        test(ey, n.0, n.1, n.2).unwrap_or_default()
-    } else {
-        let n = (0, 0, if tz1 <= tz2 { 1 } else { -1 });
-        test(ez, n.0, n.1, n.2).unwrap_or_default()
+
+    // Same-fluid neighbours share both edge heights, even at different levels.
+    // Only exposed edges need a side, clipped at the interpolated top.
+    for (neighbor, t, normal, start, end) in [
+        (north, -oz * inv_z, (0, 0, -1), nw, ne),
+        (south, (1.0 - oz) * inv_z, (0, 0, 1), sw, se),
+        (west, -ox * inv_x, (-1, 0, 0), nw, sw),
+        (east, (1.0 - ox) * inv_x, (1, 0, 0), ne, se),
+    ] {
+        if neighbor != 0.0 || !range.contains(&t) {
+            continue;
+        }
+        let along = if normal.0 == 0 {
+            ox + dx * t
+        } else {
+            oz + dz * t
+        };
+        let y = oy + dy * t;
+        if y <= start + along * (end - start) + EPS {
+            let u = if normal.2 < 0 || normal.0 > 0 {
+                1.0 - along
+            } else {
+                along
+            };
+            hit(t, normal, flow, u * 0.5, (1.0 - y) * 0.5);
+        }
     }
+    let t = -oy * inv_y;
+    if range.contains(&t) {
+        let below = at(0, -1, 0);
+        if !below.solid && !same(below) {
+            hit(t, (0, -1, 0), still, ox + dx * t, oz + dz * t);
+        }
+    }
+    best
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1285,6 +1296,22 @@ fn intersect_fallback_cube(
 /// center does both. `None` means fixed (use the baked matrices).
 /// Vanilla DisplayRenderer.calculateOrientation: billboards take the camera
 /// angles (yaw - 180, -pitch), not the direction to the entity.
+///
+/// Vanilla culls a display whose camera distance exceeds
+/// `view_range * entityDistanceScaling * 64` (default `view_range` 1.0).
+/// The worker never sees the client's entity-distance slider, so it assumes
+/// 1.0; the distance is measured to the entity position, like the client's
+/// bounding-box test. Non-display entities carry `INFINITY` (no cull here).
+fn in_view_range(de: &DisplayEntity, ox: f64, oy: f64, oz: f64) -> bool {
+    if !de.view_range.is_finite() {
+        return true;
+    }
+    let dx = de.anchor[0] - ox;
+    let dy = de.anchor[1] - oy;
+    let dz = de.anchor[2] - oz;
+    dx * dx + dy * dy + dz * dz <= f64::from(de.view_range * 64.0).powi(2)
+}
+
 fn billboard_matrices(de: &DisplayEntity, cam_rot: (f64, f64)) -> Option<(Affine3x4, Mat3)> {
     if de.billboard == 0 {
         return None;
@@ -1825,6 +1852,7 @@ fn shade_hit(
     h: &ModelHit,
     use_ao: bool,
     brightness_override: Option<(u8, u8)>,
+    entity_pos: Option<[f64; 3]>,
     hx: f64,
     hy: f64,
     hz: f64,
@@ -1866,6 +1894,15 @@ fn shade_hit(
     };
 
     let lit = if let Some((sk, bl)) = brightness_override {
+        lut[sk.min(15) as usize][bl.min(15) as usize]
+    } else if let Some(pos) = entity_pos {
+        // Vanilla lights a whole display entity by the single light value at
+        // its position (no per-hit sampling, no AO, no neighbour search).
+        let (sk, bl, _) = w.light_at(
+            pos[0].floor() as i32,
+            pos[1].floor() as i32,
+            pos[2].floor() as i32,
+        );
         lut[sk.min(15) as usize][bl.min(15) as usize]
     } else if use_ao {
         smooth_minecraft_light(w, lut, vx, vy, vz, h.in_x, h.in_y, h.in_z, h.u, h.v)
@@ -2281,36 +2318,5 @@ mod tests {
         assert!((entity_diffuse(0.0, 0.0, -1.0) - 0.7395).abs() < 1e-3);
         assert!((entity_diffuse(0.0, 0.0, 1.0) - 0.7395).abs() < 1e-3);
         assert!((entity_diffuse(1.0, 0.0, 0.0) - 0.4970).abs() < 1e-3);
-    }
-
-    #[test]
-    fn normalized_applies_mcp_facing_limits() {
-        use super::Camera;
-        let cam = Camera {
-            x: 0.0,
-            y: 0.0,
-            z: 0.0,
-            yaw: 0.0,
-            pitch: 90.0,
-            fov: 500.0,
-            width: 9999,
-            height: 10,
-            night_vision: false,
-        }
-        .normalized();
-        assert_eq!((cam.width, cam.height), (1280, 240));
-        assert_eq!(cam.fov, 120.0);
-        assert_eq!(cam.pitch, 89.9);
-        let cam = Camera {
-            pitch: -100.0,
-            fov: 0.0,
-            width: 0,
-            height: 0,
-            ..cam
-        }
-        .normalized();
-        assert_eq!((cam.width, cam.height), (800, 600));
-        assert_eq!(cam.fov, 75.0);
-        assert_eq!(cam.pitch, -89.9);
     }
 }

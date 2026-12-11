@@ -454,7 +454,7 @@ pub struct AssetPack {
     bs_cache: RwLock<FxHashMap<String, Option<Arc<RawBlockstate>>>>,
     baked_memo: RwLock<FxHashMap<String, Option<Arc<BakedModel>>>>,
     item_memo: RwLock<FxHashMap<String, Option<Arc<BakedItem>>>>,
-    font_memo: RwLock<Option<Option<Arc<FontPack>>>>,
+    font_memo: RwLock<FxHashMap<String, Option<Arc<FontPack>>>>,
     pub clouds: Option<CloudPattern>,
     pub sun: Option<Arc<TexImage>>,
 }
@@ -483,7 +483,7 @@ impl AssetPack {
             bs_cache: RwLock::new(FxHashMap::default()),
             baked_memo: RwLock::new(FxHashMap::default()),
             item_memo: RwLock::new(FxHashMap::default()),
-            font_memo: RwLock::new(None),
+            font_memo: RwLock::new(FxHashMap::default()),
             clouds: None,
             sun: None,
         };
@@ -1479,17 +1479,28 @@ impl FontPack {
 
 impl AssetPack {
     pub fn font(&self) -> Option<Arc<FontPack>> {
-        if let Some(cached) = self.font_memo.read().ok()?.clone() {
-            return cached;
+        self.font_for("minecraft:default")
+    }
+
+    /// Non-default JSON font (`minecraft:alt`, `minecraft:uniform`,
+    /// `minecraft:illageralt`, ...), loaded on demand and cached per id.
+    /// `None` means the pack has no such font: the caller falls back to the
+    /// default font, as vanilla does for missing font ids.
+    pub fn font_for(&self, id: &str) -> Option<Arc<FontPack>> {
+        let (ns, name) = split_ns(id);
+        let name = name.strip_suffix(".json").unwrap_or(name);
+        let root = format!("assets/{ns}/font/{name}.json");
+        if let Some(hit) = self.font_memo.read().ok()?.get(&root).cloned() {
+            return hit;
         }
-        let built = self.load_font_pack().map(Arc::new);
+        let built = self.load_font_pack_from(&root).map(Arc::new);
         if let Ok(mut w) = self.font_memo.write() {
-            *w = Some(built.clone());
+            w.insert(root, built.clone());
         }
         built
     }
 
-    fn load_font_pack(&self) -> Option<FontPack> {
+    fn load_font_pack_from(&self, root: &str) -> Option<FontPack> {
         let mut pack = FontPack::default();
         let mut visited = rustc_hash::FxHashSet::default();
         // Queue (not a stack): vanilla resolves `reference` providers in
@@ -1497,7 +1508,7 @@ impl AssetPack {
         // pop order must match the push order (space, then bitmaps, then
         // unifont fallback). A LIFO stack would invert that and let unifont
         // shadow the bitmap glyphs whenever the hex file is present.
-        let mut queue = vec!["assets/minecraft/font/default.json".to_owned()];
+        let mut queue = vec![root.to_owned()];
         let mut head = 0;
         let mut any = false;
         while head < queue.len() {
