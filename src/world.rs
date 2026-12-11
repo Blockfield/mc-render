@@ -13,8 +13,8 @@ use zip::ZipArchive;
 
 use crate::assets::{
     AssetPack, BakedElement, BakedFace, BakedModel, FACE_DOWN, FACE_EAST, FACE_NORTH, FACE_SOUTH,
-    FACE_UP, FACE_WEST, FluidTextures, SignGeometry, Texel, block_light_level, is_air_or_invisible,
-    is_leaves_name, short_block_name,
+    FACE_UP, FACE_WEST, FluidTextures, FontPack, SignGeometry, Texel, block_light_level,
+    is_air_or_invisible, is_leaves_name, short_block_name,
 };
 use crate::biome::{BiomeColors, PLAINS, biome_colors, redstone_color, stem_color};
 use crate::math::{Aabb, Affine3x4, Mat3, floor_div16};
@@ -93,6 +93,11 @@ pub struct DisplayEntity {
     pub brightness_override: Option<(u8, u8)>, // (sky, block) when NBT specifies `brightness`
     pub billboard: u8,                         // 0 fixed, 1 vertical, 2 horizontal, 3 center
     pub anchor: [f64; 3],
+    /// Vanilla `view_range` (default 1.0): culled past `view_range * 64`
+    /// blocks from the camera (times the client's entity-distance scaling,
+    /// assumed 1.0 here). `INFINITY` for non-display entities, which vanilla
+    /// culls by their own bounding boxes instead.
+    pub view_range: f32,
     pub yaw: f64,
     pub pitch: f64,
     pub tail: Affine3x4, // entity `transformation` + display/context + centering
@@ -186,6 +191,11 @@ pub struct EntityWarnings {
     pub ignored_custom_model_data: usize,
     #[serde(skip_serializing_if = "is_zero")]
     pub unsupported_item_components: usize,
+    /// Displays with `Glowing` + `glow_color_override`: the raytracer draws
+    /// no outline (and vanilla ignores glowing on text displays entirely),
+    /// so these are counted instead of rendered.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub ignored_glow_color_override: usize,
     /// Displays with a zero or near-zero scale axis: invisible in game too.
     #[serde(skip_serializing_if = "is_zero")]
     pub degenerate_displays: usize,
@@ -203,6 +213,7 @@ impl EntityWarnings {
             && self.overlay_layers_dropped == 0
             && self.ignored_custom_model_data == 0
             && self.unsupported_item_components == 0
+            && self.ignored_glow_color_override == 0
             && self.degenerate_displays == 0
     }
 }
@@ -1608,6 +1619,7 @@ fn ingest_block_entities(
             None,
             0,
             anchor,
+            f32::INFINITY,
             0.0,
             0.0,
             false,
@@ -1642,7 +1654,10 @@ fn ingest_signs(
     let Some(entities) = root.get("block_entities").and_then(NbtValue::as_list) else {
         return;
     };
-    let Some(font) = assets.and_then(AssetPack::font) else {
+    let Some(ap) = assets else {
+        return;
+    };
+    let Some(font) = ap.font() else {
         return;
     };
     for entity in entities.iter().filter_map(NbtValue::as_compound) {
@@ -1704,7 +1719,14 @@ fn ingest_signs(
                 let Some(raw) = message.as_str() else {
                     continue;
                 };
-                let baked = text::bake_sign_line(&font, raw, width, color, glowing);
+                let mut extra = FxHashMap::default();
+                collect_extra_fonts(&mut extra, ap, raw);
+                let fonts = text::FontSet {
+                    default: &font,
+                    extra: &extra,
+                };
+                let seed = obfuscation_seed(anchor);
+                let baked = text::bake_sign_line(&fonts, raw, width, color, glowing, seed);
                 if !baked.tex.pix.iter().any(|t| t.a > 12) {
                     continue;
                 }
@@ -1765,6 +1787,7 @@ fn ingest_signs(
                 None,
                 0,
                 anchor,
+                f32::INFINITY,
                 0.0,
                 0.0,
                 false,
@@ -1826,6 +1849,7 @@ fn ingest_entity_chunk(
                         None,
                         0,
                         [x, y, z],
+                        f32::INFINITY,
                         0.0,
                         0.0,
                         false,
@@ -1891,6 +1915,33 @@ fn ingest_entity_chunk(
                     .and_then(NbtValue::as_i32)
                     .unwrap_or(0)
                     != 0;
+            // Vanilla culls a display past `view_range * entityDistanceScaling
+            // * 64` blocks from the camera (default 1.0); the worker does not
+            // know the client's entity-distance slider, so it assumes 1.0.
+            let view_range = em
+                .get("view_range")
+                .and_then(NbtValue::as_f64)
+                .filter(|v| v.is_finite())
+                .map(|v| (v as f32).max(0.0))
+                .unwrap_or(1.0);
+            // `shadow_radius`/`shadow_strength` drive a soft blob shadow under
+            // the entity in the client; the single-quad bake has no blob
+            // pass, so they are intentionally ignored (purely cosmetic).
+            let _shadow = (
+                em.get("shadow_radius").and_then(NbtValue::as_f64),
+                em.get("shadow_strength").and_then(NbtValue::as_f64),
+            );
+            // `glow_color_override` only matters with the `Glowing` flag, and
+            // vanilla ignores glowing on text displays entirely; the
+            // raytracer draws no outline for any display, so count it.
+            if em
+                .get("glow_color_override")
+                .and_then(NbtValue::as_i32)
+                .is_some_and(|v| v != -1)
+                && em.get("Glowing").and_then(NbtValue::as_i32).unwrap_or(0) != 0
+            {
+                scene.entity_warnings.ignored_glow_color_override += 1;
+            }
             let base = entity_base(px, py, pz, yaw, pitch);
             let tail_nbt = parse_transformation_tail(em.get("transformation"));
             // A zero or nearly zero axis has no stable inverse for ray tracing.
@@ -1940,6 +1991,7 @@ fn ingest_entity_chunk(
                         brightness_override,
                         billboard,
                         anchor,
+                        view_range,
                         yaw,
                         pitch,
                         false,
@@ -2025,6 +2077,7 @@ fn ingest_entity_chunk(
                         brightness_override,
                         billboard,
                         anchor,
+                        view_range,
                         yaw,
                         pitch,
                         false,
@@ -2035,7 +2088,8 @@ fn ingest_entity_chunk(
                         scene.entity_warnings.display_limit_exceeded += 1;
                         continue;
                     }
-                    let Some((model, bytes, limited)) = bake_text_display(assets, em) else {
+                    let Some((model, bytes, limited)) = bake_text_display(assets, em, anchor)
+                    else {
                         continue;
                     };
                     if scene.display_text_bytes + bytes > MAX_DISPLAY_TEXT_BYTES {
@@ -2057,6 +2111,7 @@ fn ingest_entity_chunk(
                         brightness_override,
                         billboard,
                         anchor,
+                        view_range,
                         yaw,
                         pitch,
                         see_through,
@@ -2236,6 +2291,7 @@ fn push_display(
     brightness_override: Option<(u8, u8)>,
     billboard: u8,
     anchor: [f64; 3],
+    view_range: f32,
     yaw: f64,
     pitch: f64,
     see_through: bool,
@@ -2345,6 +2401,7 @@ fn push_display(
         brightness_override,
         billboard,
         anchor,
+        view_range,
         yaw,
         pitch,
         tail,
@@ -2377,11 +2434,65 @@ fn push_display(
     Some(bounds)
 }
 
+/// Deterministic `obfuscated` seed from the entity position: the client
+/// re-rolls the swap every tick (flicker), the bake keeps one stable frame.
+fn obfuscation_seed(anchor: [f64; 3]) -> u64 {
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    for v in anchor {
+        seed ^= v.to_bits().wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        seed = seed.wrapping_mul(0x94D0_49BB_1331_11EB);
+    }
+    seed
+}
+
+/// Per-component `"font"` ids used by one text JSON blob, so only the packs
+/// the text actually names get loaded (`None` = pack lacks the font, fall
+/// back to default at shape time).
+fn collect_extra_fonts(into: &mut FxHashMap<String, Arc<FontPack>>, assets: &AssetPack, raw: &str) {
+    fn walk(
+        into: &mut FxHashMap<String, Arc<FontPack>>,
+        assets: &AssetPack,
+        val: &serde_json::Value,
+    ) {
+        match val {
+            serde_json::Value::Object(obj) => {
+                if let Some(id) = obj.get("font").and_then(|f| f.as_str())
+                    && id != "minecraft:default"
+                    && id != "default"
+                    && !into.contains_key(id)
+                {
+                    let key = if id.contains(':') {
+                        id.to_owned()
+                    } else {
+                        format!("minecraft:{id}")
+                    };
+                    if let Some(pack) = assets.font_for(&key) {
+                        into.insert(key, pack);
+                    }
+                }
+                for sub in obj.values() {
+                    walk(into, assets, sub);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for sub in items {
+                    walk(into, assets, sub);
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) {
+        walk(into, assets, &val);
+    }
+}
+
 /// Rasterizes one front-facing quad so the background blends behind the ink
 /// even when both surfaces would lie inside a single ray-traced voxel.
 fn bake_text_display(
     assets: Option<&AssetPack>,
     em: &FxHashMap<String, NbtValue>,
+    anchor: [f64; 3],
 ) -> Option<(BakedModel, usize, bool)> {
     let raw = em.get("text").and_then(NbtValue::as_str).unwrap_or("");
     let line_width = em
@@ -2410,8 +2521,23 @@ fn bake_text_display(
         .and_then(NbtValue::as_i32)
         .unwrap_or(-1) as u8;
     let shadow = em.get("shadow").and_then(NbtValue::as_i32).unwrap_or(0) != 0;
-    let font = assets?.font()?;
-    let baked = text::bake_text(&font, raw, line_width, alignment, opacity, shadow);
+    let assets = assets?;
+    let font = assets.font()?;
+    let mut extra = FxHashMap::default();
+    collect_extra_fonts(&mut extra, assets, raw);
+    let fonts = text::FontSet {
+        default: &font,
+        extra: &extra,
+    };
+    let baked = text::bake_text(
+        &fonts,
+        raw,
+        line_width,
+        alignment,
+        opacity,
+        shadow,
+        obfuscation_seed(anchor),
+    );
     let limited = baked.limited;
     let w = baked.width_px;
     let h = baked.height_px;

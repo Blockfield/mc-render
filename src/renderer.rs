@@ -526,10 +526,14 @@ fn trace_ray(
                 ..Default::default()
             };
             let mut disp_bright: Option<(u8, u8)> = None;
+            let mut disp_anchor: Option<[f64; 3]> = None;
             if !ch.displays.is_empty() {
                 for de in &ch.displays {
                     if de.see_through {
                         continue; // composited over everything in the overlay pass below
+                    }
+                    if !in_view_range(de, ox, oy, oz) {
+                        continue; // past view_range * 64 blocks: the client culls it
                     }
                     if !de.bounds.hit_ray(
                         ox,
@@ -558,6 +562,7 @@ fn trace_ray(
                     if h.hit && h.t < disp_hit.t {
                         disp_hit = h;
                         disp_bright = de.brightness_override;
+                        disp_anchor = Some(de.anchor);
                     }
                 }
             }
@@ -731,6 +736,7 @@ fn trace_ray(
                     &chosen,
                     use_ao,
                     if is_disp { disp_bright } else { None },
+                    if is_disp { disp_anchor } else { None },
                     hx,
                     hy,
                     hz,
@@ -801,9 +807,12 @@ fn trace_ray(
         accum.b += transmittance * sky.b;
     }
     if !w.overlays.is_empty() {
-        let mut hits = [(ModelHit::default(), None); MAX_OVERLAY_LAYERS];
+        let mut hits = [(ModelHit::default(), None, None); MAX_OVERLAY_LAYERS];
         let mut len = 0;
         for de in &w.overlays {
+            if !in_view_range(de, ox, oy, oz) {
+                continue; // past view_range * 64 blocks: the client culls it
+            }
             if !de
                 .bounds
                 .hit_ray(ox, oy, oz, inv_x, inv_y, inv_z, 0.0, t_end)
@@ -815,7 +824,7 @@ fn trace_ray(
                 continue;
             }
             // Keep the nearest layers. Equal-depth layers paint in scene order.
-            let index = hits[..len].partition_point(|(other, _)| other.t < h.t);
+            let index = hits[..len].partition_point(|(other, _, _)| other.t < h.t);
             if len == MAX_OVERLAY_LAYERS {
                 *overlay_layers_dropped += 1;
                 if index == len {
@@ -825,11 +834,11 @@ fn trace_ray(
                 len += 1;
             }
             hits.copy_within(index..len - 1, index + 1);
-            hits[index] = (h, de.brightness_override);
+            hits[index] = (h, de.brightness_override, Some(de.anchor));
         }
 
         // See-through text ignores world depth. Composite far to near over the frame.
-        for (h, bright) in hits[..len].iter().rev() {
+        for (h, bright, anchor) in hits[..len].iter().rev() {
             let hx = ox + dx * h.t;
             let hy = oy + dy * h.t;
             let hz = oz + dz * h.t;
@@ -842,6 +851,7 @@ fn trace_ray(
                 h,
                 false,
                 *bright,
+                *anchor,
                 hx,
                 hy,
                 hz,
@@ -1196,6 +1206,22 @@ fn intersect_fallback_cube(
 /// center does both. `None` means fixed (use the baked matrices).
 /// Vanilla DisplayRenderer.calculateOrientation: billboards take the camera
 /// angles (yaw - 180, -pitch), not the direction to the entity.
+///
+/// Vanilla culls a display whose camera distance exceeds
+/// `view_range * entityDistanceScaling * 64` (default `view_range` 1.0).
+/// The worker never sees the client's entity-distance slider, so it assumes
+/// 1.0; the distance is measured to the entity position, like the client's
+/// bounding-box test. Non-display entities carry `INFINITY` (no cull here).
+fn in_view_range(de: &DisplayEntity, ox: f64, oy: f64, oz: f64) -> bool {
+    if !de.view_range.is_finite() {
+        return true;
+    }
+    let dx = de.anchor[0] - ox;
+    let dy = de.anchor[1] - oy;
+    let dz = de.anchor[2] - oz;
+    dx * dx + dy * dy + dz * dz <= f64::from(de.view_range * 64.0).powi(2)
+}
+
 fn billboard_matrices(de: &DisplayEntity, cam_rot: (f64, f64)) -> Option<(Affine3x4, Mat3)> {
     if de.billboard == 0 {
         return None;
@@ -1736,6 +1762,7 @@ fn shade_hit(
     h: &ModelHit,
     use_ao: bool,
     brightness_override: Option<(u8, u8)>,
+    entity_pos: Option<[f64; 3]>,
     hx: f64,
     hy: f64,
     hz: f64,
@@ -1777,6 +1804,15 @@ fn shade_hit(
     };
 
     let lit = if let Some((sk, bl)) = brightness_override {
+        lut[sk.min(15) as usize][bl.min(15) as usize]
+    } else if let Some(pos) = entity_pos {
+        // Vanilla lights a whole display entity by the single light value at
+        // its position (no per-hit sampling, no AO, no neighbour search).
+        let (sk, bl, _) = w.light_at(
+            pos[0].floor() as i32,
+            pos[1].floor() as i32,
+            pos[2].floor() as i32,
+        );
         lut[sk.min(15) as usize][bl.min(15) as usize]
     } else if use_ao {
         smooth_minecraft_light(w, lut, vx, vy, vz, h.in_x, h.in_y, h.in_z, h.u, h.v)
