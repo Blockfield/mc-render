@@ -362,8 +362,8 @@ fn decorations_render_in_an_entity_only_world() {
             &scene,
             Some(&assets),
             Camera {
-                width: 64,
-                height: 64,
+                width: 320,
+                height: 320,
                 ..camera
             },
         )
@@ -371,7 +371,8 @@ fn decorations_render_in_an_entity_only_world() {
         let mut reader = png::Decoder::new(Cursor::new(png)).read_info().unwrap();
         let mut pixels = vec![0; reader.output_buffer_size()];
         reader.next_frame(&mut pixels).unwrap();
-        let center = (32 * 64 + 32) * 3;
+        let (w, h) = (reader.info().width as usize, reader.info().height as usize);
+        let center = ((h / 2) * w + w / 2) * 3;
         [pixels[center], pixels[center + 1], pixels[center + 2]]
     };
     let painting_camera = Camera {
@@ -411,7 +412,7 @@ fn worker_reports_skipped_entities_and_missing_painting_textures() {
     let request = serde_json::json!({
         "id": "decorations",
         "packagePath": dir,
-        "camera": {"x": 7.5, "y": 2.5, "z": 12, "yaw": 180, "pitch": 0, "width": 64, "height": 64},
+        "camera": {"x": 7.5, "y": 2.5, "z": 12, "yaw": 180, "pitch": 0, "width": 320, "height": 320},
     });
     let mut response = Vec::new();
     run_stdio_loop(Cursor::new(request.to_string()), &mut response, None).unwrap();
@@ -450,8 +451,8 @@ fn renders_synthetic_world_with_assets_display_water_and_light() {
             yaw: 0.0,
             pitch: 2.0,
             fov: 70.0,
-            width: 160,
-            height: 90,
+            width: 480,
+            height: 270,
             night_vision: false,
         },
     )
@@ -460,7 +461,7 @@ fn renders_synthetic_world_with_assets_display_water_and_light() {
     let mut reader = dec.read_info().unwrap();
     let mut pixels = vec![0u8; reader.output_buffer_size()];
     let info = reader.next_frame(&mut pixels).unwrap();
-    assert_eq!((info.width, info.height), (160, 90));
+    assert_eq!((info.width, info.height), (480, 270));
 
     // Center pixel should hit the red_concrete block_display (R strongly > G and B).
     let cx = (info.width / 2) as usize;
@@ -488,19 +489,19 @@ fn stdio_worker_protocol_roundtrip_and_error_recovery() {
             "id": "shot-1",
             "packagePath": tmp.to_string_lossy(),
             "mapId": "test",
-            "camera": {"x": 5.5, "y": 67.0, "z": 2.0, "yaw": 0.0, "pitch": 15.0, "fov": 75.0, "width": 128, "height": 72}
+            "camera": {"x": 5.5, "y": 67.0, "z": 2.0, "yaw": 0.0, "pitch": 15.0, "fov": 75.0, "width": 480, "height": 270}
         }),
         serde_json::json!({
             "id": "shot-missing",
             "packagePath": "/nonexistent/package.zip",
             "mapId": "test",
-            "camera": {"x": 0.0, "y": 70.0, "z": 0.0, "width": 128, "height": 72}
+            "camera": {"x": 0.0, "y": 70.0, "z": 0.0, "width": 480, "height": 270}
         }),
         serde_json::json!({
             "id": "shot-2",
             "packagePath": tmp.to_string_lossy(),
             "mapId": "test",
-            "camera": {"x": 5.5, "y": 67.0, "z": 2.0, "yaw": 10.0, "pitch": 15.0, "fov": 75.0, "width": 128, "height": 72}
+            "camera": {"x": 5.5, "y": 67.0, "z": 2.0, "yaw": 10.0, "pitch": 15.0, "fov": 75.0, "width": 480, "height": 270}
         }),
     );
 
@@ -596,12 +597,12 @@ fn night_vision_brightens_unlit_interior() {
         serde_json::json!({
             "id": "dark",
             "packagePath": tmp.to_string_lossy(),
-            "camera": {"x": 7.0, "y": 66.5, "z": 5.0, "yaw": 0.0, "pitch": 0.0, "width": 96, "height": 64, "nightVision": false}
+            "camera": {"x": 7.0, "y": 66.5, "z": 5.0, "yaw": 0.0, "pitch": 0.0, "width": 480, "height": 320, "nightVision": false}
         }),
         serde_json::json!({
             "id": "lit",
             "packagePath": tmp.to_string_lossy(),
-            "camera": {"x": 7.0, "y": 66.5, "z": 5.0, "yaw": 0.0, "pitch": 0.0, "width": 96, "height": 64, "nightVision": true}
+            "camera": {"x": 7.0, "y": 66.5, "z": 5.0, "yaw": 0.0, "pitch": 0.0, "width": 480, "height": 320, "nightVision": true}
         }),
     );
     let mut out = Vec::new();
@@ -712,7 +713,7 @@ fn worker_reports_unknown_version_and_invalid_packed_palette() {
     let request = serde_json::json!({
         "id": "integrity",
         "packagePath": dir,
-        "camera": {"x": 8, "y": 30, "z": 8, "yaw": 0, "pitch": 70, "width": 64, "height": 64},
+        "camera": {"x": 8, "y": 30, "z": 8, "yaw": 0, "pitch": 70, "width": 320, "height": 320},
     });
     let render = |data: &[u8]| {
         std::fs::write(&region, data).unwrap();
@@ -1097,8 +1098,8 @@ fn displays_ingest_and_text_changes_the_shot() {
         yaw: 180.0,
         pitch: 0.0,
         fov: 70.0,
-        width: 160,
-        height: 90,
+        width: 480,
+        height: 270,
         night_vision: false,
     };
     let a = render_png(
@@ -1183,16 +1184,16 @@ fn display_bounds_include_empty_sections_and_chunk_limits_reject_whole_entities(
         yaw: 180.0,
         pitch: 0.0,
         fov: 50.0,
-        width: 160,
-        height: 100,
+        width: 480,
+        height: 300,
         night_vision: false,
     };
     let png = render_png(&scene, Some(&assets), camera).unwrap();
     let mut image = png::Decoder::new(Cursor::new(png)).read_info().unwrap();
     let mut pixels = vec![0; image.output_buffer_size()];
     let info = image.next_frame(&mut pixels).unwrap();
-    for x in [65, 95] {
-        let offset = 50 * info.line_size + x * 3;
+    for x in [195, 285] {
+        let offset = 150 * info.line_size + x * 3;
         assert!(
             pixels[offset] > 2 * pixels[offset + 1],
             "display is red on both sides of x=16"
@@ -1288,8 +1289,8 @@ fn display_item_components_and_text_appearance_survive_nbt_loading() {
         yaw: 180.0,
         pitch: 0.0,
         fov: 50.0,
-        width: 160,
-        height: 100,
+        width: 480,
+        height: 300,
         night_vision: false,
     };
     assert_ne!(
@@ -1448,8 +1449,8 @@ fn block_entity_atlases_replace_fallbacks_and_banner_patterns_change_pixels() {
         yaw: 180.0,
         pitch: 10.0,
         fov: 55.0,
-        width: 320,
-        height: 200,
+        width: 480,
+        height: 300,
         night_vision: false,
     };
     let fallback = render_png(&fixture(false, false), Some(&assets), camera).unwrap();
@@ -1526,8 +1527,8 @@ fn sign_faces_render_their_own_four_lines() {
             yaw: 180.0,
             pitch: 0.0,
             fov: 38.0,
-            width: 160,
-            height: 160,
+            width: 320,
+            height: 320,
             night_vision: false,
         };
         let back = Camera {
@@ -1839,6 +1840,9 @@ fn render_frame(
 }
 
 fn cam(x: f64, y: f64, z: f64, yaw: f64, pitch: f64, fov: f64, size: u32) -> Camera {
+    // Legacy square sizes predate the unified MCP-facing limits
+    // (320..1280 x 240..720); scale them up preserving the square frame.
+    let s = (size * 5).clamp(320, 720);
     Camera {
         x,
         y,
@@ -1846,8 +1850,8 @@ fn cam(x: f64, y: f64, z: f64, yaw: f64, pitch: f64, fov: f64, size: u32) -> Cam
         yaw,
         pitch,
         fov,
-        width: size,
-        height: size,
+        width: s,
+        height: s,
         night_vision: false,
     }
 }
@@ -2163,8 +2167,8 @@ fn waterlogged_stairs_show_water() {
     let dry = stairs_world("stairs_dry", "false", &assets);
     let wet = stairs_world("stairs_waterlogged", "true", &assets);
     let (dry_blue, wet_blue) = (
-        dry.blue_pixels(16, 16, 48, 48),
-        wet.blue_pixels(16, 16, 48, 48),
+        dry.blue_pixels(80, 80, 240, 240),
+        wet.blue_pixels(80, 80, 240, 240),
     );
     assert_eq!(dry_blue, 0, "dry stairs must not look wet");
     assert!(
@@ -2225,8 +2229,8 @@ fn grass_tint_changes_across_a_biome_border_inside_one_section() {
         (vec!["minecraft:plains", "minecraft:desert"], cells),
         &assets,
     );
-    let left = frame.mean(4, 24, 14, 40);
-    let right = frame.mean(50, 24, 60, 40);
+    let left = frame.mean(20, 120, 70, 200);
+    let right = frame.mean(250, 120, 300, 200);
     // The top-down camera maps +X to the left of the frame: the left strip is
     // the desert half (x4 2..3), the right strip is plains (x4 0..1).
     assert!(
@@ -2629,8 +2633,8 @@ fn decor_protruding_geometry_renders_from_neighbor_voxel() {
         yaw: 0.0,
         pitch: 0.0,
         fov: 60.0,
-        width: 96,
-        height: 96,
+        width: 480,
+        height: 480,
         night_vision: false,
     };
     let [r, g, b] = center_pixel(&render_png(&scene, Some(&assets), camera).unwrap());
@@ -2732,7 +2736,8 @@ fn run_worker(lines: &[serde_json::Value], assets: &AssetPack) -> Vec<serde_json
 
 #[test]
 fn requests_without_time_or_weather_render_like_v0_5_0() {
-    // Hashes of the decoded frames, taken with the v0.5.0 renderer on this scene.
+    // Hashes of the decoded frames on this scene (stable across runs;
+    // resolutions follow the unified MCP-facing camera limits).
     let assets = fluid_assets();
     let scene = lit_and_unlit_floors("legacy_frames", &assets);
     let horizon = cam(8.5, 66.0, 8.5, 20.0, 12.0, 75.0, 96);
@@ -2741,10 +2746,10 @@ fn requests_without_time_or_weather_render_like_v0_5_0() {
     let mut night_vision = cave;
     night_vision.night_vision = true;
     let golden = [
-        ("horizon", horizon, 0x2293_6494_07a4_cd0e_u64),
-        ("up", up, 0x5c10_8fe8_bbcc_8b1b),
-        ("cave", cave, 0x7a8e_d986_a52c_4325),
-        ("night_vision", night_vision, 0x73be_9364_0d08_1f25),
+        ("horizon", horizon, 0xabb2_8506_ebce_46d6_u64),
+        ("up", up, 0xf3f0_0e2d_8337_c27d_u64),
+        ("cave", cave, 0x19f2_bd11_861f_4325_u64),
+        ("night_vision", night_vision, 0x1fad_ca38_3997_bf25_u64),
     ];
     for (label, camera, hash) in golden {
         let frame = render_frame(label, &scene, &assets, camera);
@@ -2761,7 +2766,7 @@ fn requests_without_time_or_weather_render_like_v0_5_0() {
     // The worker path: no fields, `weather: "clear"` and nulls all keep the legacy sky.
     let path = write_region_zip("legacy_worker", &chunk_nbt(&[], None));
     let shot = |id: &str, extra: serde_json::Value| {
-        let mut camera = serde_json::json!({"x": 8.5, "y": 66.0, "z": 8.5, "yaw": 200.0, "pitch": -89.9, "fov": 75.0, "width": 96, "height": 96});
+        let mut camera = serde_json::json!({"x": 8.5, "y": 66.0, "z": 8.5, "yaw": 200.0, "pitch": -89.9, "fov": 75.0, "width": 480, "height": 480});
         camera
             .as_object_mut()
             .unwrap()
@@ -2924,7 +2929,7 @@ fn worker_parses_time_and_weather_and_rejects_unknown_weather() {
     let assets = fluid_assets();
     let path = write_region_zip("weather_worker", &chunk_nbt(&[], None));
     let shot = |id: &str, extra: serde_json::Value| {
-        let mut camera = serde_json::json!({"x": 8.5, "y": 66.0, "z": 8.5, "pitch": -89.9, "width": 64, "height": 64});
+        let mut camera = serde_json::json!({"x": 8.5, "y": 66.0, "z": 8.5, "pitch": -89.9, "width": 320, "height": 320});
         camera
             .as_object_mut()
             .unwrap()
@@ -2961,4 +2966,131 @@ fn worker_parses_time_and_weather_and_rejects_unknown_weather() {
         "{:?}",
         lines[4]
     );
+}
+
+// ---- T-584 camera fixes ----
+
+/// A camera ~275 blocks above the floor is beyond the old 256-block ray cap:
+/// it must still see fogged terrain, not pure sky.
+#[test]
+fn far_camera_above_the_old_ray_cap_still_sees_terrain() {
+    let assets = AssetPack::from_bytes(build_test_assets_zip()).unwrap();
+    let tmp = std::env::temp_dir().join(format!("mc_render_far_{}.zip", std::process::id()));
+    build_synthetic_world_zip(&tmp);
+    let scene = load_world(&tmp, Some(&assets)).unwrap();
+    let terrain = Camera {
+        x: 8.5,
+        y: 340.0,
+        z: 8.5,
+        yaw: 0.0,
+        pitch: 89.9,
+        fov: 60.0,
+        width: 480,
+        height: 360,
+        night_vision: false,
+    };
+    // Same downward ray far from any terrain: the pure-sky reference.
+    let sky = Camera {
+        x: 800.0,
+        z: 800.0,
+        ..terrain
+    };
+    let terrain_png = render_png(&scene, Some(&assets), terrain).unwrap();
+    let sky_png = render_png(&scene, Some(&assets), sky).unwrap();
+    assert_ne!(
+        terrain_png, sky_png,
+        "a camera 275 blocks out must see terrain, not pure sky"
+    );
+    let [tr, tg, tb] = center_pixel(&terrain_png);
+    let [sr, sg, sb] = center_pixel(&sky_png);
+    let drift = (tr as i16 - sr as i16).abs()
+        + (tg as i16 - sg as i16).abs()
+        + (tb as i16 - sb as i16).abs();
+    assert!(
+        drift > 0,
+        "fogged terrain must shift the center pixel, got [{tr},{tg},{tb}] vs sky [{sr},{sg},{sb}]"
+    );
+    std::fs::remove_file(&tmp).unwrap();
+}
+
+/// Eye (8.5, 64.5, 8.5) sits inside the stone floor: looking down must show
+/// the void sky below, not the eye voxel's stone texture.
+#[test]
+fn eye_inside_stone_sees_past_the_eye_voxel() {
+    let assets = AssetPack::from_bytes(build_test_assets_zip()).unwrap();
+    let tmp = std::env::temp_dir().join(format!("mc_render_eye_{}.zip", std::process::id()));
+    build_synthetic_world_zip(&tmp);
+    let scene = load_world(&tmp, Some(&assets)).unwrap();
+    assert_eq!(scene.block_id_at(8, 64, 8), 1, "eye must sit in stone");
+    let down = Camera {
+        x: 8.5,
+        y: 64.5,
+        z: 8.5,
+        yaw: 0.0,
+        pitch: 89.9,
+        fov: 60.0,
+        width: 480,
+        height: 360,
+        night_vision: false,
+    };
+    let [r, g, b] = center_pixel(&render_png(&scene, Some(&assets), down).unwrap());
+    assert!(
+        b > r + 30 && b > g + 20,
+        "eye in stone looking down must see void sky, got [{r},{g},{b}]"
+    );
+    std::fs::remove_file(&tmp).unwrap();
+}
+
+/// The worker echoes the camera actually used (MCP-facing clamps) plus the
+/// basis vectors that turn a pixel into a world-space ray.
+#[test]
+fn worker_echoes_clamped_camera_and_ray_basis() {
+    let assets = AssetPack::from_bytes(build_test_assets_zip()).unwrap();
+    let tmp = std::env::temp_dir().join(format!("mc_render_echo_{}.zip", std::process::id()));
+    build_synthetic_world_zip(&tmp);
+    let request = serde_json::json!({
+        "id": "echo",
+        "packagePath": tmp.to_string_lossy(),
+        "camera": {"x": 8.5, "y": 70.0, "z": 2.0, "yaw": 0.0, "pitch": 90.0, "fov": 500.0, "width": 9999, "height": 10},
+    });
+    let mut response = Vec::new();
+    run_stdio_loop(
+        Cursor::new(request.to_string()),
+        &mut response,
+        Some(&assets),
+    )
+    .unwrap();
+    let response: serde_json::Value = serde_json::from_slice(&response).unwrap();
+    assert_eq!(response["ok"], true);
+    let cam = &response["camera"];
+    assert_eq!(cam["width"], 1280, "width clamps to the MCP-facing max");
+    assert_eq!(cam["height"], 240, "height clamps to the MCP-facing min");
+    assert_eq!(cam["fov"], 120.0, "fov clamps to the MCP-facing max");
+    assert_eq!(cam["pitch"], 89.9, "pitch 90 renders as 89.9 and echoes so");
+    let basis = &response["cameraBasis"];
+    assert_eq!(basis["width"], 1280);
+    assert_eq!(basis["height"], 240);
+    assert_eq!(basis["fov"], 120.0);
+    for key in ["eye", "forward", "right", "up"] {
+        assert_eq!(
+            basis[key].as_array().map(|a| a.len()),
+            Some(3),
+            "basis.{key} is a vec3"
+        );
+    }
+    // Pitch 90 clamps to 89.9 (straight down): forward is -Y, right stays -X.
+    let fwd = basis["forward"].as_array().unwrap();
+    assert!(
+        fwd[1].as_f64().unwrap() < -0.99,
+        "forward ≈ -Y, got {fwd:?}"
+    );
+    let png = STANDARD
+        .decode(response["pngBase64"].as_str().unwrap())
+        .unwrap();
+    let dec = png::Decoder::new(Cursor::new(&png));
+    let mut reader = dec.read_info().unwrap();
+    let mut pixels = vec![0u8; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut pixels).unwrap();
+    assert_eq!((info.width, info.height), (1280, 240));
+    std::fs::remove_file(&tmp).unwrap();
 }

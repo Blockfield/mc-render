@@ -14,7 +14,7 @@ use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 
 use crate::assets::AssetPack;
-use crate::renderer::{Camera, render_png_env};
+use crate::renderer::{Camera, CameraBasisEcho, render_png_env};
 use crate::sky::Environment;
 use crate::world::{EntityWarnings, SceneCache};
 
@@ -71,6 +71,10 @@ pub struct WorkerResponse {
     pub png_base64: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub camera: Option<Camera>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub camera_basis: Option<CameraBasisEcho>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }
@@ -87,12 +91,17 @@ pub fn handle_request(
             ok: false,
             png_base64: None,
             error: Some("packagePath is required".to_owned()),
+            camera: None,
+            camera_basis: None,
             warnings: Vec::new(),
         };
     }
     let path = Path::new(&req.package_path);
+    // Echo the normalized camera and basis so callers reconstruct pixel rays
+    // from exactly what was rendered (clamped width/height/FOV/pitch).
+    let (cam, basis) = req.camera.basis_echo();
     match cache.get(path, assets).and_then(|scene| {
-        render_png_env(&scene, assets, req.camera, req.env)
+        render_png_env(&scene, assets, cam, req.env)
             .map(|png| (png, scene.warnings.clone(), scene.entity_warnings))
     }) {
         Ok((png, warnings, entity_warnings)) => WorkerResponse {
@@ -101,6 +110,8 @@ pub fn handle_request(
             ok: true,
             png_base64: Some(STANDARD.encode(png)),
             error: None,
+            camera: Some(cam),
+            camera_basis: Some(basis),
             warnings,
         },
         Err(err) => WorkerResponse {
@@ -109,6 +120,8 @@ pub fn handle_request(
             ok: false,
             png_base64: None,
             error: Some(err),
+            camera: None,
+            camera_basis: None,
             warnings: Vec::new(),
         },
     }
@@ -135,6 +148,8 @@ pub fn run_stdio_loop<R: BufRead, W: Write>(
                 ok: false,
                 png_base64: None,
                 error: Some(format!("bad request json: {err}")),
+                camera: None,
+                camera_basis: None,
                 warnings: Vec::new(),
             },
         };

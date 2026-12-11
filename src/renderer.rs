@@ -11,8 +11,22 @@ use crate::math::{Aabb, Affine3x4, Mat3, floor_div16, safe_inv};
 use crate::sky::{Environment, Sky};
 use crate::world::{BlockDef, DisplayEntity, WorldScene, normal_to_face};
 
-const MAX_RAY_DIST: f64 = 256.0;
 const MAX_RAY_STEPS: usize = 450;
+
+/// MCP-facing render limits, mirrored by Blockfield's Go camera checks and
+/// the workshop.map_3d_view tool schema: width 320..1280, height 240..720,
+/// FOV 30..120 degrees, pitch clamped to ±89.9 (the echo reports 89.9).
+pub const CAM_MIN_WIDTH: u32 = 320;
+pub const CAM_MAX_WIDTH: u32 = 1280;
+pub const CAM_MIN_HEIGHT: u32 = 240;
+pub const CAM_MAX_HEIGHT: u32 = 720;
+pub const CAM_MIN_FOV: f64 = 30.0;
+pub const CAM_MAX_FOV: f64 = 120.0;
+pub const CAM_MAX_PITCH: f64 = 89.9;
+
+/// Hard cap on one ray: above any survival-world AABB diagonal, so a camera
+/// far outside the map still reaches it while a runaway ray cannot hang.
+const MAX_RAY_DIST_HARD: f64 = 4096.0;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct Camera {
@@ -37,28 +51,36 @@ fn default_fov() -> f64 {
     75.0
 }
 fn default_width() -> u32 {
-    1280
+    800
 }
 fn default_height() -> u32 {
-    720
+    600
 }
 
 impl Camera {
     pub fn normalized(mut self) -> Self {
         if self.width == 0 {
-            self.width = 1280;
+            self.width = 800;
         }
         if self.height == 0 {
-            self.height = 720;
+            self.height = 600;
         }
-        self.width = self.width.clamp(64, 2560);
-        self.height = self.height.clamp(64, 1440);
+        self.width = self.width.clamp(CAM_MIN_WIDTH, CAM_MAX_WIDTH);
+        self.height = self.height.clamp(CAM_MIN_HEIGHT, CAM_MAX_HEIGHT);
         if !self.fov.is_finite() || self.fov <= 0.0 {
             self.fov = 75.0;
         }
-        self.fov = self.fov.clamp(25.0, 120.0);
-        self.pitch = self.pitch.clamp(-89.9, 89.9);
+        self.fov = self.fov.clamp(CAM_MIN_FOV, CAM_MAX_FOV);
+        self.pitch = self.pitch.clamp(-CAM_MAX_PITCH, CAM_MAX_PITCH);
         self
+    }
+
+    /// Normalized camera plus the basis vectors the renderer uses, for the
+    /// pixel→ray echo in the worker response.
+    pub fn basis_echo(self) -> (Camera, CameraBasisEcho) {
+        let cam = self.normalized();
+        let basis = CamBasis::from_camera(cam).echo(cam);
+        (cam, basis)
     }
 }
 
@@ -236,6 +258,53 @@ impl CamBasis {
             (x * inv, y * inv, z * inv)
         }
     }
+
+    fn echo(&self, cam: Camera) -> CameraBasisEcho {
+        CameraBasisEcho {
+            eye: [self.ox, self.oy, self.oz],
+            forward: [self.fx, self.fy, self.fz],
+            right: [self.rx, self.ry, self.rz],
+            up: [self.ux, self.uy, self.uz],
+            half_w: self.half_w,
+            half_h: self.half_h,
+            fov: cam.fov,
+            width: cam.width,
+            height: cam.height,
+        }
+    }
+}
+
+/// Camera parameters that turn an image pixel into a world-space ray, echoed
+/// in the worker response so callers use exactly what was rendered:
+/// `dir = normalize(forward + u*half_w*right + v*half_h*up)` with
+/// `u = 2*(px+0.5)/width - 1`, `v = 1 - 2*(py+0.5)/height`.
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CameraBasisEcho {
+    pub eye: [f64; 3],
+    pub forward: [f64; 3],
+    pub right: [f64; 3],
+    pub up: [f64; 3],
+    pub half_w: f64,
+    pub half_h: f64,
+    pub fov: f64,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Max ray distance for a shot: the eye-to-far-corner distance of the world
+/// AABB, so a camera far outside still reaches the map, capped hard.
+fn max_ray_dist(w: &WorldScene, ox: f64, oy: f64, oz: f64) -> f64 {
+    let mut far = 0.0f64;
+    for &cx in &[f64::from(w.min_x), f64::from(w.max_x + 1)] {
+        for &cy in &[f64::from(w.min_y), f64::from(w.max_y + 1)] {
+            for &cz in &[f64::from(w.min_z), f64::from(w.max_z + 1)] {
+                let d = ((cx - ox).powi(2) + (cy - oy).powi(2) + (cz - oz).powi(2)).sqrt();
+                far = far.max(d);
+            }
+        }
+    }
+    far.min(MAX_RAY_DIST_HARD)
 }
 
 /// Renders `scene` from `camera` into an encoded PNG byte buffer (legacy daytime sky).
@@ -442,7 +511,7 @@ fn trace_ray(
     let Some((t_start, t_end_raw)) = clip_world_bounds(w, ox, oy, oz, inv_x, inv_y, inv_z) else {
         return (sky, RayMeta::default());
     };
-    let t_end = t_end_raw.min(MAX_RAY_DIST);
+    let t_end = t_end_raw.min(max_ray_dist(w, ox, oy, oz));
     if t_start > t_end {
         return (sky, RayMeta::default());
     }
@@ -474,6 +543,34 @@ fn trace_ray(
     } else {
         (0, 0, 0)
     };
+
+    // Near plane: the eye voxel is never sampled, so a camera inside a
+    // solid block sees its neighbours instead of one stretched texture.
+    // (An eye voxel of air renders the same with or without the skip.)
+    if t_start <= 0.0 {
+        if t_max_x <= t_max_y && t_max_x <= t_max_z {
+            t_cur = t_max_x;
+            t_max_x += t_delta_x;
+            vx += step_x;
+            enter_nx = -step_x;
+            enter_ny = 0;
+            enter_nz = 0;
+        } else if t_max_y <= t_max_z {
+            t_cur = t_max_y;
+            t_max_y += t_delta_y;
+            vy += step_y;
+            enter_nx = 0;
+            enter_ny = -step_y;
+            enter_nz = 0;
+        } else {
+            t_cur = t_max_z;
+            t_max_z += t_delta_z;
+            vz += step_z;
+            enter_nx = 0;
+            enter_ny = 0;
+            enter_nz = -step_z;
+        }
+    }
 
     let mut accum = Rgb::default();
     let mut transmittance = 1.0f32;
@@ -2184,5 +2281,36 @@ mod tests {
         assert!((entity_diffuse(0.0, 0.0, -1.0) - 0.7395).abs() < 1e-3);
         assert!((entity_diffuse(0.0, 0.0, 1.0) - 0.7395).abs() < 1e-3);
         assert!((entity_diffuse(1.0, 0.0, 0.0) - 0.4970).abs() < 1e-3);
+    }
+
+    #[test]
+    fn normalized_applies_mcp_facing_limits() {
+        use super::Camera;
+        let cam = Camera {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            yaw: 0.0,
+            pitch: 90.0,
+            fov: 500.0,
+            width: 9999,
+            height: 10,
+            night_vision: false,
+        }
+        .normalized();
+        assert_eq!((cam.width, cam.height), (1280, 240));
+        assert_eq!(cam.fov, 120.0);
+        assert_eq!(cam.pitch, 89.9);
+        let cam = Camera {
+            pitch: -100.0,
+            fov: 0.0,
+            width: 0,
+            height: 0,
+            ..cam
+        }
+        .normalized();
+        assert_eq!((cam.width, cam.height), (800, 600));
+        assert_eq!(cam.fov, 75.0);
+        assert_eq!(cam.pitch, -89.9);
     }
 }
