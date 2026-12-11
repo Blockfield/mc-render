@@ -1272,3 +1272,19 @@ fn sign_rotation_and_hanging_supports_change_geometry() {
     assert_ne!(straight.elements[1].inv_mat.0, angled.elements[1].inv_mat.0);
     assert_eq!(wall.elements.len(), 4);
 }
+
+#[test]
+fn empty_region_files_load_without_warnings() {
+    let dir = std::env::temp_dir().join(format!("mc_render_empty_mca_{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("world/region")).unwrap();
+    std::fs::create_dir_all(dir.join("world/entities")).unwrap();
+    let mca = integrity_chunk(3955, &[(&["minecraft:stone"], None)]);
+    std::fs::write(dir.join("world/region/r.0.0.mca"), &mca).unwrap();
+    // Minecraft keeps 0-byte region files for regions with nothing saved.
+    std::fs::write(dir.join("world/region/r.1.0.mca"), []).unwrap();
+    std::fs::write(dir.join("world/entities/r.0.0.mca"), []).unwrap();
+    let scene = load_world(&dir, None).unwrap();
+    assert_ne!(scene.block_id_at(0, 0, 0), 0, "terrain missing");
+    assert!(scene.warnings.is_empty(), "{:?}", scene.warnings);
+    std::fs::remove_dir_all(dir).unwrap();
+}

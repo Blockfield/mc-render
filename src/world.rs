@@ -19,7 +19,7 @@ use crate::assets::{
 use crate::decor::Decoration;
 use crate::math::{Aabb, Affine3x4, Mat3, floor_div16};
 use crate::nbt::{
-    MAX_EXTERNAL_BYTES, MAX_REGION_BYTES, MAX_SCENE_NBT, NbtBudget, NbtValue,
+    MAX_EXTERNAL_BYTES, MAX_REGION_BYTES, MAX_REGION_NBT, NbtBudget, NbtValue,
     decode_packed_indices, parse_region, parse_region_coords,
 };
 use crate::text::{self, FONT_SCALE};
@@ -678,7 +678,6 @@ fn read_file_limited(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
 struct AnvilLoader<'a> {
     assets: Option<&'a AssetPack>,
     scene: WorldScene,
-    budget: NbtBudget,
     chunks_read: usize,
 }
 
@@ -687,7 +686,6 @@ impl<'a> AnvilLoader<'a> {
         Self {
             assets,
             scene: WorldScene::new(),
-            budget: NbtBudget::new(MAX_SCENE_NBT),
             chunks_read: 0,
         }
     }
@@ -700,6 +698,8 @@ impl<'a> AnvilLoader<'a> {
         external: impl FnMut(i32, i32) -> Result<Vec<u8>, String>,
     ) {
         let raw = match raw {
+            // Minecraft leaves 0-byte region files where nothing was saved.
+            Ok(raw) if raw.is_empty() => return,
             Ok(raw) if raw.len() >= 8192 => raw,
             Ok(_) => {
                 self.scene.warn(format!("{name}: truncated region header"));
@@ -716,7 +716,8 @@ impl<'a> AnvilLoader<'a> {
                 .warn(format!("{name}: invalid region coordinates"));
             return;
         };
-        parse_region(&raw, coords, &mut self.budget, external, |cx, cz, root| {
+        let mut budget = NbtBudget::new(MAX_REGION_NBT);
+        parse_region(&raw, coords, &mut budget, external, |cx, cz, root| {
             let mut root = match root {
                 Ok(root) => root,
                 Err(err) => {
