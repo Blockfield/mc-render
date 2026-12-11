@@ -376,6 +376,7 @@ struct ModelHit {
     u: f32,
     v: f32,
     sample: Texel,
+    tint_index: Option<i32>,
     shade: bool,
     translucent: bool,
     emissive: bool,
@@ -598,11 +599,16 @@ fn trace_ray(
                     sky,
                 );
                 let alpha = if chosen.translucent {
-                    (f32::from(chosen.sample.a) / 255.0).clamp(0.18, 0.92)
+                    let alpha = f32::from(chosen.sample.a) / 255.0;
+                    if is_disp {
+                        alpha
+                    } else {
+                        alpha.clamp(0.18, 0.92)
+                    }
                 } else {
                     1.0
                 };
-                if alpha >= 0.98 || translucent_hits >= MAX_TRANSLUCENT_HITS {
+                if alpha >= 1.0 || (!is_disp && translucent_hits >= MAX_TRANSLUCENT_HITS) {
                     accum.r += transmittance * col.r;
                     accum.g += transmittance * col.g;
                     accum.b += transmittance * col.b;
@@ -616,6 +622,10 @@ fn trace_ray(
                 translucent_hits += 1;
                 if is_disp {
                     disp_t_min = chosen.t + 1e-6;
+                    // The block behind the text may still be in this voxel.
+                    if translucent_hits <= MAX_TRANSLUCENT_HITS {
+                        continue;
+                    }
                 }
             }
         }
@@ -685,7 +695,7 @@ fn trace_ray(
                 sky,
             );
             let alpha = if h.translucent {
-                (f32::from(h.sample.a) / 255.0).clamp(0.18, 0.92)
+                f32::from(h.sample.a) / 255.0
             } else {
                 1.0
             };
@@ -765,6 +775,7 @@ fn intersect_full_water(
         u,
         v,
         sample: px,
+        tint_index: None,
         shade: f.shade,
         translucent: true,
         emissive: f.emissive,
@@ -810,6 +821,7 @@ fn intersect_fallback_cube(
         u,
         v,
         sample: def.fallback_color,
+        tint_index: None,
         shade: def.light_level < 12,
         translucent: def.transparent,
         emissive: def.light_level >= 12,
@@ -887,6 +899,14 @@ fn intersect_display(
     };
     if !h.hit {
         return h;
+    }
+    if let Some((layer, [r, g, b])) = de.item_tint
+        && h.tint_index == Some(layer)
+    {
+        let tint = |value, dye| (u16::from(value) * u16::from(dye) / 255) as u8;
+        h.sample.r = tint(h.sample.r, r);
+        h.sample.g = tint(h.sample.g, g);
+        h.sample.b = tint(h.sample.b, b);
     }
     let (wnx, wny, wnz) = fwd_rot.apply_normal(h.nx, h.ny, h.nz);
     let (in_x, in_y, in_z) = dominant_axis_normal(wnx, wny, wnz);
@@ -978,6 +998,7 @@ fn intersect_unit_box_fallback(
         u: 0.5,
         v: 0.5,
         sample: color,
+        tint_index: None,
         shade: true,
         translucent: color.a < 250,
         emissive: false,
@@ -1057,6 +1078,7 @@ fn intersect_baked_model(
             u,
             v,
             sample: px,
+            tint_index: f.tint_index,
             shade: f.shade,
             translucent: f.translucent,
             emissive: f.emissive,
@@ -1093,7 +1115,19 @@ fn intersect_baked_model(
             (ox, oy, oz, dx, dy, dz, inv_x, inv_y, inv_z)
         };
         let h = intersect_element_faces(
-            e, rox, roy, roz, rdx, rdy, rdz, rinv_x, rinv_y, rinv_z, t_min, best.t, cull_mask,
+            e,
+            rox,
+            roy,
+            roz,
+            rdx,
+            rdy,
+            rdz,
+            rinv_x,
+            rinv_y,
+            rinv_z,
+            t_min,
+            best.t.min(t_max),
+            cull_mask,
         );
         if h.hit && h.t < best.t {
             best = h;
@@ -1183,7 +1217,7 @@ fn intersect_element_faces(
         }
         let (lx, ly, lz) = (ox + dx * t, oy + dy * t, oz + dz * t);
         let px = f.sample(fi, lx, ly, lz, b);
-        if px.a <= 12 {
+        if px.a == 0 || (!f.translucent && px.a <= 12) {
             return None;
         }
         let (mut nx, mut ny, mut nz) = (f64::from(lnx), f64::from(lny), f64::from(lnz));
@@ -1211,6 +1245,7 @@ fn intersect_element_faces(
             u,
             v,
             sample: px,
+            tint_index: f.tint_index,
             shade: f.shade,
             translucent: f.translucent,
             emissive: f.emissive,
