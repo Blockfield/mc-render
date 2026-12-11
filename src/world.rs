@@ -13,7 +13,7 @@ use zip::ZipArchive;
 
 use crate::assets::{
     AssetPack, BakedElement, BakedFace, BakedModel, FACE_DOWN, FACE_EAST, FACE_NORTH, FACE_SOUTH,
-    FACE_UP, FACE_WEST, SignGeometry, TexImage, Texel, block_light_level, is_air_or_invisible,
+    FACE_UP, FACE_WEST, SignGeometry, Texel, block_light_level, is_air_or_invisible,
     is_leaves_name, short_block_name,
 };
 use crate::math::{Aabb, Affine3x4, Mat3, floor_div16};
@@ -26,6 +26,12 @@ use crate::{block_entity, decor::Decoration};
 
 const MAX_SCENE_CHUNKS: usize = 16_384;
 const MAX_CACHE_WORLDS: usize = 4;
+const MAX_DISPLAY_REFERENCES: usize = 16_384;
+const MAX_DISPLAY_ENTITIES: usize = 4096;
+const MAX_DISPLAYS_PER_CHUNK: usize = 512;
+const MAX_DISPLAY_CHUNKS: i64 = 256;
+const MAX_DISPLAY_OVERLAYS: usize = 512;
+const MAX_DISPLAY_TEXT_BYTES: usize = 32 << 20;
 
 #[derive(Debug, Clone)]
 pub struct BlockDef {
@@ -55,6 +61,7 @@ pub struct DisplayEntity {
     pub pitch: f64,
     pub tail: Affine3x4, // entity `transformation` + display/context + centering
     pub see_through: bool,
+    pub(crate) item_tint: Option<(i32, [u8; 3])>,
 }
 
 #[derive(Debug)]
@@ -121,11 +128,25 @@ pub struct ChunkData {
 pub struct EntityWarnings {
     pub skipped_entities: usize,
     pub missing_painting_textures: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub display_limit_exceeded: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub ignored_custom_model_data: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub unsupported_item_components: usize,
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
 
 impl EntityWarnings {
     pub fn is_empty(&self) -> bool {
-        self.skipped_entities == 0 && self.missing_painting_textures == 0
+        self.skipped_entities == 0
+            && self.missing_painting_textures == 0
+            && self.display_limit_exceeded == 0
+            && self.ignored_custom_model_data == 0
+            && self.unsupported_item_components == 0
     }
 }
 
@@ -133,6 +154,9 @@ pub struct WorldScene {
     pub entity_warnings: EntityWarnings,
     pub defs: Vec<BlockDef>,
     def_index: FxHashMap<String, u16>,
+    display_references: usize,
+    display_entities: usize,
+    display_text_bytes: usize,
     pub chunks: FxHashMap<(i32, i32), ChunkData>,
     pub has_light: bool,
     pub min_x: i32,
@@ -163,6 +187,9 @@ impl WorldScene {
                 block_entity_props: None,
             }],
             def_index: FxHashMap::default(),
+            display_references: 0,
+            display_entities: 0,
+            display_text_bytes: 0,
             chunks: FxHashMap::default(),
             has_light: false,
             min_x: 0,
@@ -1297,7 +1324,7 @@ fn ingest_entity_chunk(
             if !matches!(kind, "block_display" | "item_display" | "text_display") {
                 if let Some(decor) = Decoration::bake(kind, em, assets) {
                     let (x, y, z) = decor.transform.apply_point(0.0, 0.0, 0.0);
-                    if let Some(bounds) = push_display(
+                    if push_display(
                         scene,
                         &decor.transform,
                         Affine3x4::IDENTITY,
@@ -1310,17 +1337,9 @@ fn ingest_entity_chunk(
                         0.0,
                         0.0,
                         false,
-                    ) {
-                        for (x, y, z) in [
-                            (bounds.min_x, bounds.min_y, bounds.min_z),
-                            (bounds.max_x, bounds.max_y, bounds.max_z),
-                        ] {
-                            scene.update_bounds(
-                                floor_div16(x.floor() as i32),
-                                floor_div16(y.floor() as i32),
-                                floor_div16(z.floor() as i32),
-                            );
-                        }
+                    )
+                    .is_some()
+                    {
                         scene.entity_warnings.missing_painting_textures +=
                             usize::from(decor.missing_painting_texture);
                         continue;
@@ -1329,6 +1348,13 @@ fn ingest_entity_chunk(
                 scene.entity_warnings.skipped_entities += 1;
                 continue;
             }
+            if scene.display_entities >= MAX_DISPLAY_ENTITIES
+                || scene.display_references >= MAX_DISPLAY_REFERENCES
+            {
+                scene.entity_warnings.display_limit_exceeded += 1;
+                continue;
+            }
+            scene.display_entities += 1;
             let Some(pos) = em.get("Pos").and_then(NbtValue::as_list) else {
                 continue;
             };
@@ -1341,10 +1367,13 @@ fn ingest_entity_chunk(
                 continue;
             };
 
+            if ![px, py, pz].into_iter().all(valid_display_coord) {
+                continue;
+            }
+            let angle =
+                |value: &NbtValue| value.as_f64().filter(|v| v.is_finite()).unwrap_or_default();
             let (yaw, pitch) = match em.get("Rotation").and_then(NbtValue::as_list) {
-                Some(r) if r.len() == 2 => {
-                    (r[0].as_f64().unwrap_or(0.0), r[1].as_f64().unwrap_or(0.0))
-                }
+                Some(r) if r.len() == 2 => (angle(&r[0]), angle(&r[1])),
                 _ => (0.0, 0.0),
             };
             let brightness_override =
@@ -1364,13 +1393,23 @@ fn ingest_entity_chunk(
                         (sk, bl)
                     });
             let billboard = parse_billboard(em.get("billboard"));
-            let see_through = em
-                .get("see_through")
-                .and_then(NbtValue::as_i32)
-                .unwrap_or(0)
-                != 0;
+            let see_through = kind == "text_display"
+                && em
+                    .get("see_through")
+                    .and_then(NbtValue::as_i32)
+                    .unwrap_or(0)
+                    != 0;
             let base = entity_base(px, py, pz, yaw, pitch);
             let tail_nbt = parse_transformation_tail(em.get("transformation"));
+            // A zero or nearly zero axis has no stable inverse for ray tracing.
+            if tail_nbt.invert().is_none_or(|inv| {
+                inv.0.chunks_exact(4).any(|row| {
+                    let length_sq = row[..3].iter().map(|v| v * v).sum::<f64>();
+                    !length_sq.is_finite() || length_sq >= 1e8
+                })
+            }) {
+                continue;
+            }
             let anchor = [px, py, pz];
 
             match kind {
@@ -1390,14 +1429,11 @@ fn ingest_entity_chunk(
                     if is_air_or_invisible(short) {
                         continue;
                     }
-                    let mut props = BTreeMap::new();
-                    if let Some(pr) = bs.get("Properties").and_then(NbtValue::as_compound) {
-                        for (k, v) in pr {
-                            if let Some(sv) = v.as_str() {
-                                props.insert(k.clone(), sv.to_owned());
-                            }
-                        }
-                    }
+                    let props = bs
+                        .get("Properties")
+                        .and_then(NbtValue::as_compound)
+                        .map(block_state_properties)
+                        .unwrap_or_default();
                     let cache_key = canonical_block_key(&full_name, &props);
                     let model =
                         assets.and_then(|ap| ap.resolve_model(&full_name, &props, &cache_key));
@@ -1413,70 +1449,107 @@ fn ingest_entity_chunk(
                         anchor,
                         yaw,
                         pitch,
-                        see_through,
+                        false,
                     );
                 }
                 "item_display" => {
-                    let id = em
-                        .get("item")
-                        .and_then(NbtValue::as_compound)
-                        .and_then(|m| m.get("id"))
-                        .and_then(NbtValue::as_str);
-                    let Some(id) = id else { continue };
-                    let full = if id.contains(':') {
-                        id.to_owned()
-                    } else {
-                        format!("minecraft:{id}")
+                    let Some(stack) = em.get("item").and_then(NbtValue::as_compound) else {
+                        continue;
                     };
-                    let short = short_block_name(&full);
+                    let Some(id) = stack.get("id").and_then(NbtValue::as_str) else {
+                        continue;
+                    };
+                    if id == "air"
+                        || id == "minecraft:air"
+                        || stack
+                            .get("count")
+                            .or_else(|| stack.get("Count"))
+                            .and_then(NbtValue::as_i32)
+                            .is_some_and(|n| n <= 0)
+                    {
+                        continue;
+                    }
+                    let components = stack.get("components").and_then(NbtValue::as_compound);
+                    let component = |name| components.and_then(|tags| tags.get(name));
+                    let model_id = component("minecraft:item_model").and_then(NbtValue::as_str);
+                    let requested_model = model_id.and_then(|id| assets?.resolve_item(id));
+                    let missing_model = model_id.is_some() && requested_model.is_none();
+                    let appearance = requested_model.or_else(|| assets?.resolve_item(id));
+                    let state = component("minecraft:block_state")
+                        .and_then(NbtValue::as_compound)
+                        .map(block_state_properties);
+                    let state_model = assets.and_then(|ap| {
+                        let props = state.as_ref()?;
+                        ap.resolve_model(id, props, &canonical_block_key(id, props))
+                    });
+                    let item_tint = item_component_tint(id, components);
+                    if component("minecraft:custom_model_data").is_some()
+                        || stack
+                            .get("tag")
+                            .and_then(NbtValue::as_compound)
+                            .is_some_and(|tags| tags.contains_key("CustomModelData"))
+                    {
+                        scene.entity_warnings.ignored_custom_model_data += 1;
+                    }
+                    if missing_model
+                        || components.is_some_and(|tags| {
+                            tags.keys().any(|key| {
+                                matches!(
+                                    key.as_str(),
+                                    "minecraft:trim"
+                                        | "minecraft:profile"
+                                        | "minecraft:banner_patterns"
+                                        | "minecraft:base_color"
+                                        | "minecraft:pot_decorations"
+                                        | "minecraft:charged_projectiles"
+                                        | "minecraft:map_id"
+                                        | "minecraft:enchantment_glint_override"
+                                        | "minecraft:damage"
+                                )
+                            })
+                        })
+                    {
+                        scene.entity_warnings.unsupported_item_components += 1;
+                    }
                     let mode = em
                         .get("item_display")
                         .and_then(NbtValue::as_str)
                         .unwrap_or("none");
-                    // Vanilla ItemDisplayRenderer rotates the item 180deg about Y
-                    // after the entity transform, then applies the mode
-                    // `display` transform about the model centre.
                     let center = Affine3x4::translation(-0.5, -0.5, -0.5);
-                    if let Some(baked) = assets.and_then(|ap| ap.resolve_item(&full)) {
-                        let extra = Affine3x4::from_axis_angle(0.0, 1.0, 0.0, std::f64::consts::PI)
+                    let extra = appearance.as_ref().map_or(center, |baked| {
+                        Affine3x4::from_axis_angle(0.0, 1.0, 0.0, std::f64::consts::PI)
                             .mul(&baked.display_matrix(mode))
-                            .mul(&center);
-                        push_display(
-                            scene,
-                            &base,
-                            tail_nbt,
-                            extra,
-                            Some(baked.model.clone()),
-                            fallback_color_for(short),
-                            brightness_override,
-                            billboard,
-                            anchor,
-                            yaw,
-                            pitch,
-                            see_through,
-                        );
-                    } else {
-                        push_display(
-                            scene,
-                            &base,
-                            tail_nbt,
-                            center,
-                            None,
-                            fallback_color_for(short),
-                            brightness_override,
-                            billboard,
-                            anchor,
-                            yaw,
-                            pitch,
-                            see_through,
-                        );
-                    }
+                            .mul(&center)
+                    });
+                    let model = state_model.or_else(|| appearance.map(|baked| baked.model.clone()));
+                    push_display(
+                        scene,
+                        &base,
+                        tail_nbt,
+                        extra,
+                        DisplayModel { model, item_tint },
+                        fallback_color_for(short_block_name(id)),
+                        brightness_override,
+                        billboard,
+                        anchor,
+                        yaw,
+                        pitch,
+                        false,
+                    );
                 }
                 "text_display" => {
-                    let Some((model, _)) = bake_text_display(assets, em) else {
+                    if scene.display_text_bytes >= MAX_DISPLAY_TEXT_BYTES {
+                        scene.entity_warnings.display_limit_exceeded += 1;
+                        continue;
+                    }
+                    let Some((model, bytes, limited)) = bake_text_display(assets, em) else {
                         continue;
                     };
-                    push_display(
+                    if scene.display_text_bytes + bytes > MAX_DISPLAY_TEXT_BYTES {
+                        scene.entity_warnings.display_limit_exceeded += 1;
+                        continue;
+                    }
+                    if push_display(
                         scene,
                         &base,
                         tail_nbt,
@@ -1494,12 +1567,53 @@ fn ingest_entity_chunk(
                         yaw,
                         pitch,
                         see_through,
-                    );
+                    )
+                    .is_some()
+                    {
+                        scene.display_text_bytes += bytes;
+                        scene.entity_warnings.display_limit_exceeded += usize::from(limited);
+                    }
                 }
                 _ => {}
             }
         }
     }
+}
+
+fn block_state_properties(tags: &FxHashMap<String, NbtValue>) -> BTreeMap<String, String> {
+    tags.iter()
+        .filter_map(|(key, value)| Some((key.clone(), value.as_str()?.to_owned())))
+        .collect()
+}
+
+fn item_component_tint(
+    id: &str,
+    components: Option<&FxHashMap<String, NbtValue>>,
+) -> Option<(i32, [u8; 3])> {
+    let components = components?;
+    let (layer, rgb) = match short_block_name(id) {
+        "potion" | "splash_potion" | "lingering_potion" | "tipped_arrow" => {
+            let color = components
+                .get("minecraft:potion_contents")?
+                .as_compound()?
+                .get("custom_color")?
+                .as_i32()?;
+            (0, color)
+        }
+        "filled_map" => (1, components.get("minecraft:map_color")?.as_i32()?),
+        _ => {
+            let value = components.get("minecraft:dyed_color")?;
+            let rgb = value
+                .as_i32()
+                .or_else(|| value.as_compound()?.get("rgb")?.as_i32())?;
+            (0, rgb)
+        }
+    };
+    Some((layer, [(rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8]))
+}
+
+fn valid_display_coord(value: f64) -> bool {
+    (-30_000_000.0..=30_000_000.0).contains(&value)
 }
 
 /// Entity position/orientation part of the 1.21 `DisplayRenderer` matrix:
@@ -1567,12 +1681,11 @@ fn parse_transformation_tail(raw: Option<&NbtValue>) -> Affine3x4 {
     };
     let (sx, sy, sz) = match tr.get("scale").and_then(NbtValue::as_list) {
         Some(sc) if sc.len() == 3 => {
-            let safe = |v: Option<f64>| v.filter(|x| x.abs() > 1e-4).unwrap_or(1.0);
-            (
-                safe(sc[0].as_f64()),
-                safe(sc[1].as_f64()),
-                safe(sc[2].as_f64()),
-            )
+            let scale = |v: &NbtValue| {
+                let v = v.as_f64().unwrap_or(1.0);
+                if v.abs() <= 1e-4 { 0.0 } else { v }
+            };
+            (scale(&sc[0]), scale(&sc[1]), scale(&sc[2]))
         }
         _ => (1.0, 1.0, 1.0),
     };
@@ -1602,6 +1715,20 @@ fn parse_billboard(raw: Option<&NbtValue>) -> u8 {
     }
 }
 
+struct DisplayModel {
+    model: Option<Arc<BakedModel>>,
+    item_tint: Option<(i32, [u8; 3])>,
+}
+
+impl From<Option<Arc<BakedModel>>> for DisplayModel {
+    fn from(model: Option<Arc<BakedModel>>) -> Self {
+        Self {
+            model,
+            item_tint: None,
+        }
+    }
+}
+
 /// Composes `base * tail_nbt * extra`, derives bounds (conservative sphere for
 /// billboards, whose orientation is camera-dependent), and files the entity
 /// into every overlapped chunk plus the see-through overlay list.
@@ -1611,7 +1738,7 @@ fn push_display(
     base: &Affine3x4,
     tail_nbt: Affine3x4,
     extra: Affine3x4,
-    model: Option<Arc<BakedModel>>,
+    display_model: impl Into<DisplayModel>,
     fallback_color: Texel,
     brightness_override: Option<(u8, u8)>,
     billboard: u8,
@@ -1620,8 +1747,12 @@ fn push_display(
     pitch: f64,
     see_through: bool,
 ) -> Option<Aabb> {
+    let DisplayModel { model, item_tint } = display_model.into();
     let tail = tail_nbt.mul(&extra);
     let fwd = base.mul(&tail);
+    if !fwd.0.into_iter().all(f64::is_finite) {
+        return None;
+    }
     let inv = fwd.invert()?;
     let local_bounds = match &model {
         Some(m) if !m.elements.is_empty() => m
@@ -1632,12 +1763,6 @@ fn push_display(
         _ => Aabb::UNIT,
     };
     let world_fixed = local_bounds.transform(&fwd);
-    if world_fixed.max_x - world_fixed.min_x > 32.0
-        || world_fixed.max_y - world_fixed.min_y > 32.0
-        || world_fixed.max_z - world_fixed.min_z > 32.0
-    {
-        return None;
-    }
     // Billboards rotate about the anchor per shot: bound the whole sphere.
     let bounds = if billboard == 0 {
         world_fixed
@@ -1667,11 +1792,48 @@ fn push_display(
             anchor[2] + r,
         )
     };
-    let fwd_rot = Affine3x4::normal_matrix_from_inverse(&inv);
+    if ![
+        bounds.min_x,
+        bounds.min_y,
+        bounds.min_z,
+        bounds.max_x,
+        bounds.max_y,
+        bounds.max_z,
+    ]
+    .into_iter()
+    .all(valid_display_coord)
+    {
+        scene.entity_warnings.display_limit_exceeded += 1;
+        return None;
+    }
+    let c_min_x = floor_div16(bounds.min_x.floor() as i32);
+    let c_max_x = floor_div16(bounds.max_x.floor() as i32);
+    let c_min_z = floor_div16(bounds.min_z.floor() as i32);
+    let c_max_z = floor_div16(bounds.max_z.floor() as i32);
+    let covered = i64::from(c_max_x - c_min_x + 1) * i64::from(c_max_z - c_min_z + 1);
+    let chunks = || (c_min_z..=c_max_z).flat_map(|z| (c_min_x..=c_max_x).map(move |x| (x, z)));
+    // Reserve every bucket before inserting anything so partial geometry never
+    // survives on just one side of a full chunk.
+    let references = if see_through { 1 } else { covered as usize };
+    if covered > MAX_DISPLAY_CHUNKS
+        || scene.display_references + references > MAX_DISPLAY_REFERENCES
+        || (see_through && scene.overlays.len() >= MAX_DISPLAY_OVERLAYS)
+        || (!see_through
+            && chunks().any(|key| {
+                scene
+                    .chunks
+                    .get(&key)
+                    .is_some_and(|ch| ch.displays.len() >= MAX_DISPLAYS_PER_CHUNK)
+            }))
+    {
+        scene.entity_warnings.display_limit_exceeded += 1;
+        return None;
+    }
+
     let de = DisplayEntity {
         bounds,
         inv_mat: inv,
-        fwd_rot,
+        fwd_rot: Affine3x4::normal_matrix_from_inverse(&inv),
         model,
         fallback_color,
         brightness_override,
@@ -1681,178 +1843,117 @@ fn push_display(
         pitch,
         tail,
         see_through,
+        item_tint,
     };
-
-    let c_min_x = floor_div16(bounds.min_x.floor() as i32);
-    let c_max_x = floor_div16(bounds.max_x.floor() as i32);
-    let c_min_z = floor_div16(bounds.min_z.floor() as i32);
-    let c_max_z = floor_div16(bounds.max_z.floor() as i32);
-    let mut stored = false;
-    for dcz in c_min_z..=c_max_z {
-        for dcx in c_min_x..=c_max_x {
-            let ch = scene.chunks.entry((dcx, dcz)).or_default();
-            if ch.displays.len() < 512 {
-                ch.displays.push(de.clone());
-                stored = true;
-            }
+    if see_through {
+        scene.overlays.push(de);
+    } else {
+        for key in chunks() {
+            scene
+                .chunks
+                .entry(key)
+                .or_default()
+                .displays
+                .push(de.clone());
         }
     }
-    if see_through && scene.overlays.len() < 512 {
-        scene.overlays.push(de);
-        stored = true;
+    scene.display_references += references;
+    for (x, y, z) in [
+        (bounds.min_x, bounds.min_y, bounds.min_z),
+        (bounds.max_x, bounds.max_y, bounds.max_z),
+    ] {
+        scene.update_bounds(
+            floor_div16(x.floor() as i32),
+            floor_div16(y.floor() as i32),
+            floor_div16(z.floor() as i32),
+        );
     }
-    stored.then_some(bounds)
+    Some(bounds)
 }
 
-/// Bakes a `text_display` entity: vanilla font shaping at 1/40 block per font
-/// pixel, origin at the text-block centre, background quad behind the ink.
+/// Rasterizes one front-facing quad so the background blends behind the ink
+/// even when both surfaces would lie inside a single ray-traced voxel.
 fn bake_text_display(
     assets: Option<&AssetPack>,
     em: &FxHashMap<String, NbtValue>,
-) -> Option<(BakedModel, bool)> {
+) -> Option<(BakedModel, usize, bool)> {
     let raw = em.get("text").and_then(NbtValue::as_str).unwrap_or("");
     let line_width = em
         .get("line_width")
-        .and_then(NbtValue::as_f64)
-        .unwrap_or(200.0) as f32;
+        .and_then(NbtValue::as_i32)
+        .unwrap_or(200) as f32;
     let alignment = em
         .get("alignment")
         .and_then(NbtValue::as_str)
         .unwrap_or("center");
-    let mut bg = em
-        .get("background")
-        .and_then(NbtValue::as_i32)
-        .unwrap_or(0x4000_0000) as u32;
-    if em
+    let bg = if em
         .get("default_background")
         .and_then(NbtValue::as_i32)
         .unwrap_or(0)
         != 0
     {
-        bg = 0x4000_0000;
-    }
-    // A signed NBT byte: -1 (default) is 255, -128 is 128.
+        0x4000_0000
+    } else {
+        em.get("background")
+            .and_then(NbtValue::as_i32)
+            .unwrap_or(0x4000_0000) as u32
+    };
+    // The signed NBT byte stores the full unsigned opacity range.
     let opacity = em
         .get("text_opacity")
         .and_then(NbtValue::as_i32)
-        .unwrap_or(-1)
-        & 0xFF;
+        .unwrap_or(-1) as u8;
     let shadow = em.get("shadow").and_then(NbtValue::as_i32).unwrap_or(0) != 0;
-    let see_through = em
-        .get("see_through")
-        .and_then(NbtValue::as_i32)
-        .unwrap_or(0)
-        != 0;
     let font = assets?.font()?;
-    let baked = text::bake_text(
-        font.as_ref(),
-        raw,
-        line_width,
-        alignment,
-        opacity as u8,
-        shadow,
-    );
-    let s = FONT_SCALE;
-    let mut elements = Vec::new();
-    let has_ink = baked.tex.pix.iter().any(|t| t.a > 12);
-    if has_ink && baked.width_px > 0.0 && baked.height_px > 0.0 {
-        // Vanilla TextDisplayRenderer: PoseStack RotY(PI) * Scale(-0.025) *
-        // Translate(1-w/2, -h, 0). In entity-local space (after Base*Tail)
-        // the ink spans x 0.025*(1-w/2)..0.025*(w/2+1), y 0..0.025*h,
-        // bottom-center anchored at Pos, front facing +Z (south).
-        let w = baked.width_px as f64;
-        let hgt = baked.height_px as f64;
-        let x0 = s * (1.0 - w / 2.0);
-        let x1 = s * (w / 2.0 + 1.0);
-        let y1 = s * hgt;
-        let bb = Aabb::new(x0, 0.0, -0.0002, x1, y1, 0.0002);
-        let tex = Arc::new(baked.tex);
-        let bg_a = tex.has_translucent;
+    let baked = text::bake_text(&font, raw, line_width, alignment, opacity, shadow);
+    let limited = baked.limited;
+    let w = baked.width_px;
+    let h = baked.height_px;
+    let [a, r, g, b] = bg.to_be_bytes();
+    let (tex, left, height, uv) = if a == 0 {
         let k = text::OVERSAMPLE as f32;
-        let u1 = baked.width_px * k / tex.w as f32;
-        let v1 = baked.height_px * k / tex.h as f32;
-        let mut faces: [BakedFace; 6] = Default::default();
-        faces[FACE_SOUTH] = BakedFace {
-            present: true,
-            tex: Some(tex.clone()),
-            u0: 0.0,
-            v0: 0.0,
-            u1,
-            v1,
-            uv_rot: 0,
-            tint: [1.0, 1.0, 1.0],
-            shade: false,
-            translucent: bg_a,
-            // Vanilla TextDisplayRenderer passes the entity light coords, so
-            // ink follows world lighting (verified: torch-lit room renders
-            // warm-dim, not fullbright). Fullbright only via brightness NBT.
-            emissive: false,
-        };
-        elements.push(BakedElement {
-            box_aabb: bb,
-            faces,
-            has_rot: false,
-            inv_mat: Affine3x4::IDENTITY,
-            fwd_rot: Mat3([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]),
-            bounds: bb,
-            single_sided: true,
-        });
-    }
-    let bg_a = ((bg >> 24) & 0xFF) as u8;
-    if bg_a > 12 {
-        // Vanilla background quad: rect (-1,-1)..(w,h) in text pixels, through
-        // the same RotY(PI)*Scale(-0.025)*Translate(1-w/2,-h,0) as the ink:
-        // x in [-w/2, w/2+1]*s, y in [0, h+1]*s.
-        let w = baked.width_px as f64;
-        let hgt = baked.height_px as f64;
-        let x0 = s * (-w / 2.0);
-        let x1 = s * (w / 2.0 + 1.0);
-        let y0 = 0.0;
-        let y1 = s * (hgt + 1.0);
-        let bb = Aabb::new(x0, y0, -0.0012, x1, y1, -0.0004);
-        let solid = Arc::new(TexImage {
-            w: 1,
-            h: 1,
-            pix: vec![Texel {
-                r: ((bg >> 16) & 0xFF) as u8,
-                g: ((bg >> 8) & 0xFF) as u8,
-                b: (bg & 0xFF) as u8,
-                a: bg_a,
-            }],
-            has_transparent: bg_a < 250,
-            has_translucent: bg_a < 250,
-        });
-        let mut faces: [BakedFace; 6] = Default::default();
-        faces[FACE_SOUTH] = BakedFace {
-            present: true,
-            tex: Some(solid.clone()),
-            u0: 0.0,
-            v0: 0.0,
-            u1: 1.0,
-            v1: 1.0,
-            uv_rot: 0,
-            tint: [1.0, 1.0, 1.0],
-            shade: false,
-            translucent: bg_a < 250,
-            // Same draw call as the ink: follows world lighting too.
-            emissive: false,
-        };
-        elements.push(BakedElement {
-            box_aabb: bb,
-            faces,
-            has_rot: false,
-            inv_mat: Affine3x4::IDENTITY,
-            fwd_rot: Mat3([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]),
-            bounds: bb,
-            single_sided: true,
-        });
-    }
-    if elements.is_empty() {
+        let uv = (w * k / baked.tex.w as f32, h * k / baked.tex.h as f32);
+        (baked.tex, 1.0 - w / 2.0, h, uv)
+    } else {
+        let tex = text::with_background(baked, Texel { r, g, b, a });
+        let k = text::OVERSAMPLE as f32;
+        let uv = ((w + 1.0) * k / tex.w as f32, (h + 1.0) * k / tex.h as f32);
+        (tex, -w / 2.0, h + 1.0, uv)
+    };
+    if !tex.pix.iter().any(|p| p.a > 0) {
         return None;
     }
+    let bytes = tex.pix.len() * std::mem::size_of::<Texel>();
+    let s = FONT_SCALE;
+    let box_aabb = Aabb::new(
+        s * f64::from(left),
+        0.0,
+        -0.0002,
+        s * f64::from(w / 2.0 + 1.0),
+        s * f64::from(height),
+        0.0002,
+    );
+    let mut faces: [BakedFace; 6] = Default::default();
+    faces[FACE_SOUTH] = BakedFace {
+        present: true,
+        translucent: tex.has_translucent,
+        tex: Some(Arc::new(tex)),
+        u1: uv.0,
+        v1: uv.1,
+        shade: false,
+        ..Default::default()
+    };
     Some((
         BakedModel {
-            elements,
+            elements: vec![BakedElement {
+                box_aabb,
+                faces,
+                has_rot: false,
+                inv_mat: Affine3x4::IDENTITY,
+                fwd_rot: Affine3x4::normal_matrix_from_inverse(&Affine3x4::IDENTITY),
+                bounds: box_aabb,
+                single_sided: true,
+            }],
             full_opaque: false,
             is_full_cube: false,
             transparent: true,
@@ -1860,7 +1961,8 @@ fn bake_text_display(
             cull_same_neighbor: false,
             light_level: 0,
         },
-        see_through,
+        bytes,
+        limited,
     ))
 }
 

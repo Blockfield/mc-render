@@ -69,6 +69,7 @@ pub struct BakedFace {
     pub v1: f32,
     pub uv_rot: u16, // 0, 90, 180, 270 clockwise degrees
     pub tint: [f32; 3],
+    pub tint_index: Option<i32>,
     pub shade: bool,
     pub translucent: bool,
     pub emissive: bool,
@@ -85,6 +86,7 @@ impl Default for BakedFace {
             v1: 1.0,
             uv_rot: 0,
             tint: [1.0, 1.0, 1.0],
+            tint_index: None,
             shade: true,
             translucent: false,
             emissive: false,
@@ -176,18 +178,28 @@ impl BakedItem {
         if mode == "none" {
             return Affine3x4::IDENTITY;
         }
-        let Some(e) = self.display.get(mode) else {
+        let right_hand = match mode {
+            "firstperson_lefthand" => "firstperson_righthand",
+            "thirdperson_lefthand" => "thirdperson_righthand",
+            _ => mode,
+        };
+        let Some(e) = self
+            .display
+            .get(mode)
+            .or_else(|| self.display.get(right_hand))
+        else {
             return Affine3x4::IDENTITY;
         };
+        let hand = if right_hand == mode { 1.0 } else { -1.0 };
         Affine3x4::translation(
-            e.translation[0] / 16.0,
+            hand * e.translation[0] / 16.0,
             e.translation[1] / 16.0,
             e.translation[2] / 16.0,
         )
         .mul(&euler_xyz(
             e.rotation[0].to_radians(),
-            e.rotation[1].to_radians(),
-            e.rotation[2].to_radians(),
+            hand * e.rotation[1].to_radians(),
+            hand * e.rotation[2].to_radians(),
         ))
         .mul(&Affine3x4::scale(e.scale[0], e.scale[1], e.scale[2]))
     }
@@ -625,7 +637,7 @@ impl AssetPack {
                                 uv,
                                 texture: resolved.clone(),
                                 rotation: 0,
-                                tintindex: None,
+                                tintindex: Some(layer),
                             },
                         )
                     })
@@ -829,6 +841,7 @@ impl AssetPack {
             v1: 1.0,
             uv_rot: 0,
             tint,
+            tint_index: None,
             shade: is_water,
             translucent: is_water,
             emissive: !is_water,
@@ -888,6 +901,7 @@ impl AssetPack {
                     v1,
                     uv_rot: 0,
                     tint: [1.0, 1.0, 1.0],
+                    tint_index: None,
                     shade: true,
                     translucent: tex.has_translucent,
                     emissive: false,
@@ -1082,6 +1096,7 @@ impl AssetPack {
                 v1,
                 uv_rot: rf.rotation.rem_euclid(360) as u16,
                 tint,
+                tint_index: rf.tintindex,
                 shade: elem_shade && !emissive,
                 translucent,
                 emissive,
@@ -1156,6 +1171,7 @@ pub struct FontGlyph {
 pub struct FontPack {
     pub glyphs: FxHashMap<char, FontGlyph>,
     pub spaces: FxHashMap<char, f32>,
+    pub translations: FxHashMap<String, String>,
 }
 
 impl AssetPack {
@@ -1237,6 +1253,9 @@ impl AssetPack {
                     _ => {}
                 }
             }
+        }
+        if let Some(raw) = self.read_file("assets/minecraft/lang/en_us.json") {
+            pack.translations = serde_json::from_slice(&raw).unwrap_or_default();
         }
         if any { Some(pack) } else { None }
     }
@@ -1337,15 +1356,37 @@ impl AssetPack {
             return;
         };
         let (ns, fp) = split_ns(hex_file);
-        let key = if fp.ends_with(".hex") {
-            format!("assets/{ns}/font/{fp}")
-        } else {
-            format!("assets/{ns}/font/{fp}.hex")
-        };
-        let Some(raw) = self.read_file(&key) else {
+        if fp.ends_with(".zip") {
+            const MAX_HEX_BYTES: u64 = 12 << 20;
+            let Some(raw) = self.read_file(&format!("assets/{ns}/{fp}")) else {
+                return;
+            };
+            let Ok(mut zip) = ZipArchive::new(Cursor::new(raw)) else {
+                return;
+            };
+            let mut used = 0;
+            for i in 0..zip.len() {
+                let Ok(mut entry) = zip.by_index(i) else {
+                    continue;
+                };
+                if !entry.name().ends_with(".hex") || entry.size() > MAX_HEX_BYTES - used {
+                    continue;
+                }
+                let mut text = String::new();
+                used += entry.size();
+                if entry.read_to_string(&mut text).is_ok() {
+                    Self::load_hex_glyphs(&text, pack);
+                }
+            }
             return;
-        };
-        let text = String::from_utf8_lossy(&raw);
+        }
+        let suffix = if fp.ends_with(".hex") { "" } else { ".hex" };
+        if let Some(raw) = self.read_file(&format!("assets/{ns}/font/{fp}{suffix}")) {
+            Self::load_hex_glyphs(&String::from_utf8_lossy(&raw), pack);
+        }
+    }
+
+    fn load_hex_glyphs(text: &str, pack: &mut FontPack) {
         for line in text.lines() {
             let Some((cp, bits)) = line.split_once(':') else {
                 continue;
@@ -1360,33 +1401,34 @@ impl AssetPack {
                 continue;
             }
             let bits = bits.trim();
-            if bits.is_empty() || bits.len() % 32 != 0 {
+            let w = match bits.len() {
+                32 => 8,
+                64 => 16,
+                96 => 24,
+                128 => 32,
+                _ => continue,
+            };
+            if !bits.bytes().all(|b| b.is_ascii_hexdigit()) {
                 continue;
             }
-            let wide = bits.len() > 32;
-            let w = if wide { 16 } else { 8 };
-            let h = bits.len() / (w * 2);
-            if h == 0 || h > 32 {
-                continue;
+            let mut ink = Vec::with_capacity(w * 16);
+            for byte in bits.as_bytes().chunks_exact(2) {
+                let value = u8::from_str_radix(std::str::from_utf8(byte).unwrap(), 16).unwrap();
+                ink.extend((0..8).map(|bit| value & (0x80 >> bit) != 0));
             }
-            let mut pix = Vec::with_capacity(w * 16);
-            for row in 0..16usize {
-                for col in 0..w {
-                    let on = if row < h {
-                        let o = (row * w + col) * 2;
-                        u8::from_str_radix(&bits[o..o + 2], 16)
-                            .is_ok_and(|b| b & (0x80 >> (col % 8)) != 0)
-                    } else {
-                        false
-                    };
-                    pix.push(Texel {
-                        r: 255,
-                        g: 255,
-                        b: 255,
-                        a: if on { 255 } else { 0 },
-                    });
-                }
+            let has_col = |x| (0..16).any(|row| ink[row * w + x]);
+            let left = (0..w).find(|&x| has_col(x)).unwrap_or(0);
+            let right = (0..w).rfind(|&x| has_col(x)).unwrap_or(w - 1);
+            let mut pix = Vec::with_capacity((right + 1 - left) * 16);
+            for row in ink.chunks_exact(w) {
+                pix.extend(row[left..=right].iter().map(|&on| Texel {
+                    r: 255,
+                    g: 255,
+                    b: 255,
+                    a: if on { 255 } else { 0 },
+                }));
             }
+            let w = right + 1 - left;
             let tex = Arc::new(TexImage {
                 w,
                 h: 16,
@@ -1400,7 +1442,7 @@ impl AssetPack {
                 v0: 0.0,
                 u1: 1.0,
                 v1: 1.0,
-                advance: if wide { 16.0 } else { 8.0 },
+                advance: w as f32 * 0.5 + 1.0,
                 ascent: 7.0,
                 scale: 0.5,
             });

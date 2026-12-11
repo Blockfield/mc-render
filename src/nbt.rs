@@ -13,6 +13,35 @@ pub(crate) const MAX_EXTERNAL_BYTES: usize = MAX_CHUNK_NBT + (64 << 10);
 pub const MAX_REGION_NBT: usize = 256 << 20;
 const MAX_NBT_DEPTH: usize = 64;
 
+// Java NBT strings store supplementary characters as CESU-8 surrogate pairs.
+fn decode_modified_utf8(mut bytes: &[u8]) -> String {
+    let mut utf16 = Vec::with_capacity(bytes.len());
+    while !bytes.is_empty() {
+        match bytes {
+            [0xc0, 0x80, rest @ ..] => {
+                utf16.push(0);
+                bytes = rest;
+            }
+            [0xed, high @ 0xa0..=0xbf, low @ 0x80..=0xbf, rest @ ..] => {
+                utf16.push(0xd000 | (u16::from(high & 0x3f) << 6) | u16::from(low & 0x3f));
+                bytes = rest;
+            }
+            _ => {
+                let chunk = bytes.utf8_chunks().next().expect("nonempty NBT string");
+                utf16.extend(chunk.valid().encode_utf16());
+                let consumed = if chunk.valid().is_empty() {
+                    utf16.push(0xfffd);
+                    chunk.invalid().len()
+                } else {
+                    chunk.valid().len()
+                };
+                bytes = &bytes[consumed..];
+            }
+        }
+    }
+    String::from_utf16_lossy(&utf16)
+}
+
 #[derive(Debug)]
 pub enum NbtValue {
     Byte(i8),
@@ -269,7 +298,9 @@ impl<'a, 'b> Cursor<'a, 'b> {
         let len = self.read_u16()? as usize;
         self.budget.take(len)?;
         self.need(len)?;
-        let s = String::from_utf8_lossy(&self.b[self.off..self.off + len]).into_owned();
+        let bytes = &self.b[self.off..self.off + len];
+        let s =
+            std::str::from_utf8(bytes).map_or_else(|_| decode_modified_utf8(bytes), str::to_owned);
         self.off += len;
         Ok(s)
     }

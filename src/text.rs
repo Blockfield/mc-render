@@ -69,20 +69,37 @@ fn parse_bool(v: Option<&serde_json::Value>) -> bool {
     }
 }
 
-fn collect_runs(val: &serde_json::Value, parent: Style, out: &mut Vec<Run>) {
+fn emit(text: &str, style: Style, out: &mut Vec<Run>, remaining: &mut usize) {
+    let text: String = text.chars().take(*remaining).collect();
+    *remaining -= text.chars().count();
+    if !text.is_empty() {
+        out.push(Run { text, style });
+    }
+}
+
+fn collect_runs(
+    val: &serde_json::Value,
+    parent: Style,
+    font: &FontPack,
+    out: &mut Vec<Run>,
+    remaining: &mut usize,
+) {
+    if *remaining == 0 {
+        return;
+    }
+    *remaining -= 1;
     if let Some(s) = val.as_str() {
-        if !s.is_empty() {
-            out.push(Run {
-                text: s.to_owned(),
-                style: parent,
-            });
-        }
+        emit(s, parent, out, remaining);
+        return;
+    }
+    if val.is_number() || val.is_boolean() {
+        emit(&val.to_string(), parent, out, remaining);
         return;
     }
     // Vanilla text components may be a bare list of components.
     if let Some(items) = val.as_array() {
         for sub in items {
-            collect_runs(sub, parent, out);
+            collect_runs(sub, parent, font, out, remaining);
         }
         return;
     }
@@ -108,24 +125,48 @@ fn collect_runs(val: &serde_json::Value, parent: Style, out: &mut Vec<Run>) {
         st.strikethrough = parse_bool(obj.get("strikethrough"));
     }
     if let Some(t) = obj.get("text").and_then(|t| t.as_str()) {
-        if !t.is_empty() {
-            out.push(Run {
-                text: t.to_owned(),
-                style: st,
-            });
-        }
-    } else if let Some(k) = obj.get("translate").and_then(|t| t.as_str()) {
-        let fb = obj.get("fallback").and_then(|f| f.as_str()).unwrap_or(k);
-        if !fb.is_empty() {
-            out.push(Run {
-                text: fb.to_owned(),
-                style: st,
-            });
+        emit(t, st, out, remaining);
+    } else if let Some(key) = obj.get("translate").and_then(|t| t.as_str()) {
+        let fallback = obj.get("fallback").and_then(|f| f.as_str()).unwrap_or(key);
+        let mut format = font.translations.get(key).map_or(fallback, String::as_str);
+        let args = obj.get("with").and_then(|v| v.as_array());
+        let mut next_arg = 0;
+        while *remaining > 0 {
+            let Some(percent) = format.find('%') else {
+                emit(format, st, out, remaining);
+                break;
+            };
+            emit(&format[..percent], st, out, remaining);
+            format = &format[percent + 1..];
+            if let Some(rest) = format.strip_prefix('%') {
+                emit("%", st, out, remaining);
+                format = rest;
+                continue;
+            }
+            let digits = format.bytes().take_while(u8::is_ascii_digit).count();
+            let numbered = (digits > 0)
+                .then(|| format[..digits].parse::<usize>().ok()?.checked_sub(1))
+                .flatten()
+                .zip(format[digits..].strip_prefix("$s"));
+            let (index, rest) = if let Some(rest) = format.strip_prefix('s') {
+                let index = next_arg;
+                next_arg += 1;
+                (index, rest)
+            } else if let Some(position) = numbered {
+                position
+            } else {
+                emit("%", st, out, remaining);
+                continue;
+            };
+            if let Some(arg) = args.and_then(|args| args.get(index)) {
+                collect_runs(arg, st, font, out, remaining);
+            }
+            format = rest;
         }
     }
     if let Some(extra) = obj.get("extra").and_then(|e| e.as_array()) {
         for sub in extra {
-            collect_runs(sub, st, out);
+            collect_runs(sub, st, font, out, remaining);
         }
     }
 }
@@ -162,24 +203,28 @@ fn shape_runs(runs: &[Run], font: &FontPack) -> Vec<Shaped> {
                 });
                 continue;
             }
-            if let Some(g) = font.glyphs.get(&ch) {
+            let glyph = if font.glyphs.contains_key(&ch) {
+                ch
+            } else {
+                '\u{fffd}'
+            };
+            if let Some(g) = font.glyphs.get(&glyph) {
                 let mut adv = g.advance;
                 if run.style.bold {
                     adv += 1.0;
                 }
                 out.push(Shaped {
-                    ch,
+                    ch: glyph,
                     style: run.style,
                     advance: adv,
                     space: ch == ' ',
                 });
                 continue;
             }
-            // Missing glyph (e.g. CJK with no unifont data in 1.21.1): blank advance.
             out.push(Shaped {
-                ch,
+                ch: glyph,
                 style: run.style,
-                advance: 8.0,
+                advance: 6.0,
                 space: false,
             });
         }
@@ -288,6 +333,7 @@ pub struct BakedText {
     pub tex: TexImage,
     pub width_px: f32,
     pub height_px: f32,
+    pub(crate) limited: bool,
 }
 
 /// Layout + rasterize styled text. Returns the RGBA block texture (font pixels,
@@ -300,8 +346,10 @@ pub fn bake_text(
     text_opacity: u8,
     shadow: bool,
 ) -> BakedText {
-    let shaped = shape_text(font, raw_json, [255; 3]);
-    rasterize(font, shaped, line_width, alignment, text_opacity, shadow)
+    let (shaped, limited) = shape_text(font, raw_json, [255; 3]);
+    let mut baked = rasterize(font, shaped, line_width, alignment, text_opacity, shadow);
+    baked.limited |= limited;
+    baked
 }
 
 pub(crate) fn bake_sign_line(
@@ -313,6 +361,7 @@ pub(crate) fn bake_sign_line(
 ) -> BakedText {
     let mut used = 0.0;
     let shaped = shape_text(font, raw_json, color)
+        .0
         .into_iter()
         .take_while(|glyph| {
             used += glyph.advance;
@@ -355,20 +404,18 @@ pub(crate) fn bake_sign_line(
     baked
 }
 
-fn shape_text(font: &FontPack, raw_json: &str, color: [u8; 3]) -> Vec<Shaped> {
+fn shape_text(font: &FontPack, raw_json: &str, color: [u8; 3]) -> (Vec<Shaped>, bool) {
     let mut runs = Vec::new();
     let base = Style {
         color,
         ..Default::default()
     };
+    let mut remaining = 1024;
     match serde_json::from_str::<serde_json::Value>(raw_json) {
-        Ok(v) => collect_runs(&v, base, &mut runs),
-        Err(_) => runs.push(Run {
-            text: raw_json.to_owned(),
-            style: base,
-        }),
+        Ok(v) => collect_runs(&v, base, font, &mut runs, &mut remaining),
+        Err(_) => emit(raw_json, base, &mut runs, &mut remaining),
     }
-    shape_runs(&runs, font)
+    (shape_runs(&runs, font), remaining == 0)
 }
 
 fn rasterize(
@@ -379,7 +426,7 @@ fn rasterize(
     text_opacity: u8,
     shadow: bool,
 ) -> BakedText {
-    let max_width = line_width.max(1.0);
+    let max_width = line_width.clamp(1.0, 1024.0);
     let mut lines: Vec<BakedLine> = Vec::new();
     let mut para: Vec<Shaped> = Vec::new();
     for g in shaped {
@@ -402,12 +449,19 @@ fn rasterize(
         });
     }
 
-    let block_w = lines.iter().map(|l| l.width).fold(0.0f32, f32::max);
+    let block_w = lines
+        .iter()
+        .map(|l| l.width)
+        .fold(0.0f32, f32::max)
+        .min(1024.0);
+    // +2px right/bottom margin for bold/shadow/italic overhang.
+    let tex_w = (block_w.ceil() as usize + 2) * OVERSAMPLE;
+    let line_limit = 64.min((1 << 20) / tex_w / (10 * OVERSAMPLE));
+    let limited = lines.len() > line_limit || line_width > max_width;
+    lines.truncate(line_limit);
     // Vanilla: lineHeight 9 + 1 leading per line, block height lines*10
     // (measured against the client: one line's background is 11px tall).
     let block_h = lines.len() as f32 * LINE_ADVANCE_PX;
-    // +2px right/bottom margin for bold/shadow/italic overhang.
-    let tex_w = (block_w.ceil() as usize + 2) * OVERSAMPLE;
     let tex_h = (block_h.ceil() as usize + 2) * OVERSAMPLE;
     let mut pix = vec![
         Texel {
@@ -453,11 +507,11 @@ fn rasterize(
                 a: u8| {
         let ty0 = (y * k - 0.5).ceil() as i32;
         let ty1 = ((y + h) * k - 0.5).ceil() as i32;
-        for ty in ty0..ty1 {
+        for ty in ty0.max(0)..ty1.min(tex_h as i32) {
             let shift = italic.map_or(0.0, |top| 1.0 - 0.25 * ((ty as f32 + 0.5) / k - top));
             let tx0 = ((x + shift) * k - 0.5).ceil() as i32;
             let tx1 = ((x + shift + w) * k - 0.5).ceil() as i32;
-            for tx in tx0..tx1 {
+            for tx in tx0.max(0)..tx1.min(tex_w as i32) {
                 put(pix, tx, ty, col[0], col[1], col[2], a);
             }
         }
@@ -475,6 +529,16 @@ fn rasterize(
                 continue;
             }
             let Some(gl) = font.glyphs.get(&g.ch) else {
+                // Vanilla's missing glyph is an outlined box.
+                let a = (alpha * 255.0) as u8;
+                for (x, y, w, h) in [
+                    (0.0, 0.0, 5.0, 1.0),
+                    (0.0, 6.0, 5.0, 1.0),
+                    (0.0, 1.0, 1.0, 5.0),
+                    (4.0, 1.0, 1.0, 5.0),
+                ] {
+                    fill(&mut pix, x0 + dx + x, top + y, w, h, None, g.style.color, a);
+                }
                 continue;
             };
             let baseline = top + 7.0;
@@ -560,7 +624,7 @@ fn rasterize(
         }
     }
 
-    let has_translucent = pix.iter().any(|t| t.a > 12 && t.a < 250);
+    let has_translucent = pix.iter().any(|t| t.a > 0 && t.a < 255);
     BakedText {
         tex: TexImage {
             w: tex_w,
@@ -571,6 +635,36 @@ fn rasterize(
         },
         width_px: block_w,
         height_px: block_h,
+        limited,
+    }
+}
+
+pub(crate) fn with_background(baked: BakedText, bg: Texel) -> TexImage {
+    let width = ((baked.width_px + 1.0) * OVERSAMPLE as f32).ceil() as usize;
+    let height = ((baked.height_px + 1.0) * OVERSAMPLE as f32).ceil() as usize;
+    let mut pix = vec![bg; width * height];
+    for (y, row) in pix.chunks_exact_mut(width).enumerate().skip(OVERSAMPLE) {
+        for (x, pixel) in row.iter_mut().enumerate().skip(OVERSAMPLE) {
+            let ink = baked.tex.pix[(y - OVERSAMPLE) * baked.tex.w + x - OVERSAMPLE];
+            let src = u32::from(ink.a) * 255;
+            let dst = u32::from(bg.a) * (255 - u32::from(ink.a));
+            let mix = |front, back| {
+                ((u32::from(front) * src + u32::from(back) * dst) / (src + dst)) as u8
+            };
+            *pixel = Texel {
+                r: mix(ink.r, bg.r),
+                g: mix(ink.g, bg.g),
+                b: mix(ink.b, bg.b),
+                a: ((src + dst + 127) / 255) as u8,
+            };
+        }
+    }
+    TexImage {
+        w: width,
+        h: height,
+        pix,
+        has_transparent: bg.a < 255,
+        has_translucent: bg.a < 255,
     }
 }
 

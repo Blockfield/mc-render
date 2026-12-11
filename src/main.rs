@@ -165,8 +165,12 @@ fn run_oneshot(args: &[String]) -> ExitCode {
     let warnings = scene.entity_warnings;
     if !warnings.is_empty() {
         eprintln!(
-            "mc-render: {} skipped entities, {} missing painting textures",
-            warnings.skipped_entities, warnings.missing_painting_textures
+            "mc-render: {} skipped entities, {} missing painting textures, {} displays beyond limits, {} ignored custom model data components, {} items with unsupported visual components",
+            warnings.skipped_entities,
+            warnings.missing_painting_textures,
+            warnings.display_limit_exceeded,
+            warnings.ignored_custom_model_data,
+            warnings.unsupported_item_components
         );
     }
     let t_load = t0.elapsed();

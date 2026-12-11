@@ -33,7 +33,9 @@ When `--assets` is omitted, `mc-render` probes `MC_RENDER_ASSETS`, `CP_RENDER_AS
 
 Item frames, paintings and posed armor stands are rendered from entity chunks. For painting artwork, include the `assets/<namespace>/textures/painting/` textures in the asset pack, with `data/<namespace>/painting_variant/` definitions for custom variant sizes. Frames with a filled map use the item sprite.
 
-A worker response may include `entityWarnings` with counts of skipped entities and missing painting textures.
+A worker response may include `entityWarnings` with counts of skipped entities and missing painting textures. `displayLimitExceeded` counts displays skipped or truncated by geometry, count or text memory limits. `ignoredCustomModelData` and `unsupportedItemComponents` count item displays rendered with an approximation for their stack components.
+
+Text displays resolve translation keys through `assets/minecraft/lang/en_us.json` and use the component's fallback text when a key is absent. For Unicode glyphs outside the bitmap sheets, include the `unihex` provider and its ZIP or HEX data in the font stack.
 
 ### One-shot CLI render
 

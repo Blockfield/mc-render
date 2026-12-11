@@ -799,7 +799,19 @@ fn build_display_assets_zip() -> Vec<u8> {
     let mut buf = Cursor::new(Vec::new());
     let mut zw = ZipWriter::new(&mut buf);
     let opts = SimpleFileOptions::default();
+    let mut unifont = ZipWriter::new(Cursor::new(Vec::new()));
+    unifont.start_file("test.hex", opts).unwrap();
+    unifont
+        .write_all(b"1F680:18183C3C7E5A5A7E7E3C3C2424420000")
+        .unwrap();
+    let unifont = unifont.finish().unwrap().into_inner();
+
     let files: &[(&str, Vec<u8>)] = &[
+        ("assets/minecraft/font/fallback.zip", unifont),
+        (
+            "assets/minecraft/lang/en_us.json",
+            br#"{"test.status":"%2$s %1$s %%"}"#.to_vec(),
+        ),
         (
             "assets/minecraft/blockstates/stone.json",
             br#"{"variants":{"":{"model":"minecraft:block/stone"}}}"#.to_vec(),
@@ -865,7 +877,7 @@ fn build_display_assets_zip() -> Vec<u8> {
         // get unihex advance 8.0 instead of bitmap 9.0 if load order inverted).
         (
             "assets/minecraft/font/include/late.json",
-            br#"{"providers":[{"type":"unihex","hex_file":"minecraft:late.hex"}]}"#.to_vec(),
+            br#"{"providers":[{"type":"unihex","hex_file":"minecraft:late.hex"},{"type":"unihex","hex_file":"minecraft:font/fallback.zip"}]}"#.to_vec(),
         ),
         (
             "assets/minecraft/font/late.hex",
@@ -1124,6 +1136,186 @@ fn displays_ingest_and_text_changes_the_shot() {
 
     let _ = std::fs::remove_file(&with);
     let _ = std::fs::remove_file(&without);
+}
+
+fn write_display_entities(path: &std::path::Path, count: i32, write: impl FnOnce(&mut Vec<u8>)) {
+    let entities = path.join("entities");
+    std::fs::create_dir_all(&entities).unwrap();
+    let mut nbt = Vec::new();
+    nbt_tag_header(&mut nbt, 10, "");
+    nbt_tag_header(&mut nbt, 9, "Entities");
+    nbt.push(10);
+    nbt.extend_from_slice(&count.to_be_bytes());
+    write(&mut nbt);
+    nbt.push(0);
+    std::fs::write(entities.join("r.0.0.mca"), make_single_chunk_mca(&nbt)).unwrap();
+}
+
+#[test]
+fn display_bounds_include_empty_sections_and_chunk_limits_reject_whole_entities() {
+    let assets = AssetPack::from_bytes(build_test_assets_zip()).unwrap();
+    let path =
+        std::env::temp_dir().join(format!("mc_render_display_bounds_{}", std::process::id()));
+    let block = |nbt: &mut Vec<u8>, pos: [f64; 3], scale: [f64; 3]| {
+        nbt_tag_string(nbt, "id", "minecraft:block_display");
+        nbt_doubles(nbt, "Pos", &pos);
+        nbt_tag_header(nbt, 10, "block_state");
+        nbt_tag_string(nbt, "Name", "minecraft:red_concrete");
+        nbt.push(0);
+        nbt_tag_header(nbt, 10, "transformation");
+        nbt_doubles(nbt, "scale", &scale);
+        nbt.extend_from_slice(&[0, 0]);
+    };
+    write_display_entities(&path, 2, |nbt| {
+        block(nbt, [15.0, 31.5, 8.0], [2.0, 1.5, 1.0]);
+        block(nbt, [18.0, 32.0, 8.0], [0.00001, 1.0, 1.0]);
+    });
+    let scene = load_world(&path, Some(&assets)).unwrap();
+    assert!(scene.has_data && scene.max_y >= 32 && scene.max_x >= 16);
+    assert_eq!(scene.chunks[&(0, 0)].displays.len(), 1);
+    assert_eq!(scene.chunks[&(1, 0)].displays.len(), 1);
+    assert!(scene.entity_warnings.is_empty());
+    let camera = Camera {
+        x: 16.0,
+        y: 32.25,
+        z: 13.0,
+        yaw: 180.0,
+        pitch: 0.0,
+        fov: 50.0,
+        width: 160,
+        height: 100,
+        night_vision: false,
+    };
+    let png = render_png(&scene, Some(&assets), camera).unwrap();
+    let mut image = png::Decoder::new(Cursor::new(png)).read_info().unwrap();
+    let mut pixels = vec![0; image.output_buffer_size()];
+    let info = image.next_frame(&mut pixels).unwrap();
+    for x in [65, 95] {
+        let offset = 50 * info.line_size + x * 3;
+        assert!(
+            pixels[offset] > 2 * pixels[offset + 1],
+            "display is red on both sides of x=16"
+        );
+    }
+
+    write_display_entities(&path, 513, |nbt| {
+        for _ in 0..512 {
+            block(nbt, [1.0, 31.0, 8.0], [1.0; 3]);
+        }
+        block(nbt, [15.0, 31.5, 8.0], [2.0, 1.5, 1.0]);
+    });
+    let scene = load_world(&path, Some(&assets)).unwrap();
+    assert!(
+        !scene.chunks.contains_key(&(1, 0)),
+        "full neighbor rejects the entire display"
+    );
+    let request = serde_json::json!({"id":"cap", "packagePath": path, "camera": camera});
+    let mut output = Vec::new();
+    run_stdio_loop(
+        Cursor::new(format!("{request}\n")),
+        &mut output,
+        Some(&assets),
+    )
+    .unwrap();
+    let resp: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(resp["ok"], true);
+    assert_eq!(resp["entityWarnings"]["displayLimitExceeded"], 1);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn display_item_components_and_text_appearance_survive_nbt_loading() {
+    let assets = AssetPack::from_bytes(build_display_assets_zip()).unwrap();
+    let path = std::env::temp_dir().join(format!(
+        "mc_render_display_appearance_{}",
+        std::process::id()
+    ));
+    let fixture = |dye| {
+        write_display_entities(&path, 2, |nbt| {
+            nbt_tag_string(nbt, "id", "minecraft:item_display");
+            nbt_doubles(nbt, "Pos", &[6.0, 6.0, 8.0]);
+            nbt_tag_header(nbt, 10, "item");
+            nbt_tag_string(nbt, "id", "minecraft:stone");
+            nbt_tag_header(nbt, 10, "components");
+            nbt_tag_string(nbt, "minecraft:item_model", "minecraft:apple");
+            nbt_tag_int(nbt, "minecraft:custom_model_data", 8);
+            if dye {
+                nbt_tag_int(nbt, "minecraft:dyed_color", 0x0000ff);
+            }
+            nbt.extend_from_slice(&[0, 0, 0]);
+
+            nbt_tag_string(nbt, "id", "minecraft:text_display");
+            nbt_doubles(nbt, "Pos", &[8.0, 6.0, 8.0]);
+            nbt_tag_string(nbt, "billboard", "center");
+            nbt_tag_byte(nbt, "see_through", 1);
+            nbt_tag_byte(nbt, "text_opacity", 84);
+            nbt_tag_int(nbt, "line_width", 15);
+            nbt_tag_int(nbt, "background", 0x080000ff);
+            let prefix = br#"{"translate":"test.status","with":["A",""#;
+            let suffix = br#""]}"#;
+            nbt_tag_header(nbt, 8, "text");
+            nbt.extend_from_slice(&((prefix.len() + 6 + suffix.len()) as u16).to_be_bytes());
+            nbt.extend_from_slice(prefix);
+            nbt.extend_from_slice(&[0xed, 0xa0, 0xbd, 0xed, 0xba, 0x80]); // U+1F680 in Java NBT
+            nbt.extend_from_slice(suffix);
+            nbt.push(0);
+        });
+        load_world(&path, Some(&assets)).unwrap()
+    };
+    let scene = fixture(true);
+    let text = &scene.overlays[0];
+    assert_eq!(text.billboard, 3);
+    let model = text.model.as_ref().unwrap();
+    let tex = model.elements[0].faces[mc_render::assets::FACE_SOUTH]
+        .tex
+        .as_ref()
+        .unwrap();
+    assert_eq!(tex.pix[0].a, 8);
+    assert!(tex.pix.iter().any(|p| p.a > 84 && p.a < 96));
+    assert!(
+        model.elements[0].bounds.max_y > 0.5,
+        "the translated arguments wrap at line_width"
+    );
+    assert_eq!(
+        serde_json::to_value(scene.entity_warnings).unwrap()["ignoredCustomModelData"],
+        1
+    );
+    let camera = Camera {
+        x: 7.0,
+        y: 6.2,
+        z: 13.0,
+        yaw: 180.0,
+        pitch: 0.0,
+        fov: 50.0,
+        width: 160,
+        height: 100,
+        night_vision: false,
+    };
+    assert_ne!(
+        render_png(&scene, Some(&assets), camera).unwrap(),
+        render_png(&fixture(false), Some(&assets), camera).unwrap(),
+    );
+    let font = assets.font().unwrap();
+    assert!(
+        font.glyphs.contains_key(&'🚀'),
+        "nested unihex ZIP supplies the glyph"
+    );
+    let direct = mc_render::text::bake_text(&font, r#"["🚀"," A %"]"#, 15.0, "center", 84, false);
+    let translated = mc_render::text::bake_text(
+        &font,
+        r#"{"translate":"test.status","with":["A","🚀"]}"#,
+        15.0,
+        "center",
+        84,
+        false,
+    );
+    assert_eq!(direct.width_px, translated.width_px);
+    assert_eq!(direct.height_px, translated.height_px);
+    assert_eq!(
+        direct.tex.pix.iter().map(|p| p.a).collect::<Vec<_>>(),
+        translated.tex.pix.iter().map(|p| p.a).collect::<Vec<_>>()
+    );
+    std::fs::remove_dir_all(path).unwrap();
 }
 
 #[test]
