@@ -18,11 +18,12 @@ pub(crate) struct Decoration {
     pub model: BakedModel,
     pub transform: Affine3x4,
     pub missing_painting_texture: bool,
+    pub unresolved_armor_stand_items: usize,
 }
 
 impl Decoration {
     pub(crate) fn bake(kind: &str, tags: &Tags, assets: Option<&AssetPack>) -> Option<Self> {
-        let (elements, transform, missing_painting_texture) =
+        let (elements, transform, missing_painting_texture, unresolved_armor_stand_items) =
             match kind {
                 "item_frame" | "glow_item_frame" => {
                     let facing = tags.get("Facing")?.as_i32()?;
@@ -31,6 +32,7 @@ impl Decoration {
                         frame(tags, assets, kind == "glow_item_frame"),
                         transform,
                         false,
+                        0,
                     )
                 }
                 "painting" => {
@@ -45,7 +47,7 @@ impl Decoration {
                     } else {
                         transform
                     };
-                    (vec![canvas], transform, missing)
+                    (vec![canvas], transform, missing, 0)
                 }
                 "armor_stand" => {
                     if flag(tags, "Invisible") {
@@ -62,7 +64,8 @@ impl Decoration {
                     let transform = Affine3x4::translation(x, y, z).mul(
                         &Affine3x4::from_axis_angle(0.0, 1.0, 0.0, -yaw.to_radians()),
                     );
-                    (stand(tags, assets), transform, false)
+                    let (body, unresolved) = stand(tags, assets);
+                    (body, transform, false, unresolved)
                 }
                 _ => return None,
             };
@@ -92,6 +95,7 @@ impl Decoration {
             },
             transform,
             missing_painting_texture,
+            unresolved_armor_stand_items,
         })
     }
 }
@@ -343,7 +347,7 @@ fn vanilla_painting_size(name: &str) -> Option<[i32; 2]> {
     })
 }
 
-fn stand(tags: &Tags, assets: Option<&AssetPack>) -> Vec<BakedElement> {
+fn stand(tags: &Tags, assets: Option<&AssetPack>) -> (Vec<BakedElement>, usize) {
     let wood = material(
         assets
             .and_then(|pack| pack.texture("minecraft:block/oak_planks"))
@@ -352,35 +356,22 @@ fn stand(tags: &Tags, assets: Option<&AssetPack>) -> Vec<BakedElement> {
     let pose = tags.get("Pose").and_then(NbtValue::as_compound);
     let scale = if flag(tags, "Small") { 0.5 } else { 1.0 };
     let mut parts = Vec::new();
-    let mut add = |name, pivot: [f64; 3], from: [f64; 3], to: [f64; 3], face: BakedFace| {
-        let [x, y, z] = pose
-            .and_then(|p| numbers(p.get(name)))
-            .filter(|angles| angles.iter().all(|a| a.is_finite()))
-            .unwrap_or(match name {
-                "LeftArm" => [-10.0, 0.0, -10.0],
-                "RightArm" => [-15.0, 0.0, 10.0],
-                "LeftLeg" => [-1.0, 0.0, -1.0],
-                "RightLeg" => [1.0, 0.0, 1.0],
-                _ => [0.0; 3],
-            });
-        let transform =
-            Affine3x4::translation(pivot[0] * scale, pivot[1] * scale, pivot[2] * scale)
-                .mul(&Affine3x4::from_axis_angle(0.0, 0.0, 1.0, -z.to_radians()))
-                .mul(&Affine3x4::from_axis_angle(0.0, 1.0, 0.0, -y.to_radians()))
-                .mul(&Affine3x4::from_axis_angle(1.0, 0.0, 0.0, x.to_radians()));
-        parts.push(cuboid(
-            Aabb::new(
-                from[0] * scale,
-                from[1] * scale,
-                from[2] * scale,
-                to[0] * scale,
-                to[1] * scale,
-                to[2] * scale,
-            ),
-            face,
-            transform,
-        ));
-    };
+    // (part, transform, from, to) for the armor overlays below.
+    let mut placed: Vec<(&'static str, Affine3x4, [f64; 3], [f64; 3])> = Vec::new();
+    let mut add =
+        |name: &'static str, pivot: [f64; 3], from: [f64; 3], to: [f64; 3], face: BakedFace| {
+            let transform = limb_transform(pose, name, pivot, scale);
+            let (from, to) = (
+                [from[0] * scale, from[1] * scale, from[2] * scale],
+                [to[0] * scale, to[1] * scale, to[2] * scale],
+            );
+            placed.push((name, transform, from, to));
+            parts.push(cuboid(
+                Aabb::new(from[0], from[1], from[2], to[0], to[1], to[2]),
+                face,
+                transform,
+            ));
+        };
     add(
         "Head",
         [0.0, 1.43, 0.0],
@@ -438,5 +429,202 @@ fn stand(tags: &Tags, assets: Option<&AssetPack>) -> Vec<BakedElement> {
             stone,
         );
     }
-    parts
+    let unresolved = dress_stand(tags, assets, scale, &placed, &mut parts);
+    (parts, unresolved)
+}
+
+/// Rotation of one stand limb about its pivot, from the `Pose` entry or the
+/// vanilla rest pose. Used for the wood boxes and, separately, for held items
+/// (which render even when `ShowArms` hides the arms).
+fn limb_transform(
+    pose: Option<&FxHashMap<String, NbtValue>>,
+    name: &str,
+    pivot: [f64; 3],
+    scale: f64,
+) -> Affine3x4 {
+    let [x, y, z] = pose
+        .and_then(|p| numbers(p.get(name)))
+        .filter(|angles| angles.iter().all(|a| a.is_finite()))
+        .unwrap_or(match name {
+            "LeftArm" => [-10.0, 0.0, -10.0],
+            "RightArm" => [-15.0, 0.0, 10.0],
+            "LeftLeg" => [-1.0, 0.0, -1.0],
+            "RightLeg" => [1.0, 0.0, 1.0],
+            _ => [0.0; 3],
+        });
+    Affine3x4::translation(pivot[0] * scale, pivot[1] * scale, pivot[2] * scale)
+        .mul(&Affine3x4::from_axis_angle(0.0, 0.0, 1.0, -z.to_radians()))
+        .mul(&Affine3x4::from_axis_angle(0.0, 1.0, 0.0, -y.to_radians()))
+        .mul(&Affine3x4::from_axis_angle(1.0, 0.0, 0.0, x.to_radians()))
+}
+
+/// One armor-stand equipment stack: the 1.21 `equipment` compound first, then
+/// the legacy `ArmorItems` / `HandItems` lists.
+fn stand_stack<'a>(tags: &'a Tags, slot: &str) -> Option<&'a FxHashMap<String, NbtValue>> {
+    if let Some(stack) = tags
+        .get("equipment")
+        .and_then(NbtValue::as_compound)
+        .and_then(|equipment| equipment.get(slot))
+        .and_then(NbtValue::as_compound)
+    {
+        return Some(stack);
+    }
+    let (list, index) = match slot {
+        "feet" => ("ArmorItems", 0),
+        "legs" => ("ArmorItems", 1),
+        "chest" => ("ArmorItems", 2),
+        "head" => ("ArmorItems", 3),
+        "mainhand" => ("HandItems", 0),
+        "offhand" => ("HandItems", 1),
+        _ => return None,
+    };
+    tags.get(list)
+        .and_then(NbtValue::as_list)?
+        .get(index)?
+        .as_compound()
+}
+
+fn stack_id(stack: &FxHashMap<String, NbtValue>) -> Option<&str> {
+    let id = stack.get("id")?.as_str()?;
+    if id == "minecraft:air" || id == "air" || id.is_empty() {
+        return None;
+    }
+    Some(id)
+}
+
+/// `(namespace, material)`: leggings sample `*_layer_2`, everything else
+/// `*_layer_1` (chosen by slot). Non-armor items (pumpkin helmets, ...) return
+/// `None`.
+fn armor_material(item_id: &str) -> Option<(&str, &str)> {
+    let (ns, path) = split_ns(item_id);
+    if let Some(material) = path.strip_suffix("_leggings") {
+        Some((ns, material))
+    } else if let Some(material) = path
+        .strip_suffix("_helmet")
+        .or_else(|| path.strip_suffix("_chestplate"))
+        .or_else(|| path.strip_suffix("_boots"))
+    {
+        Some((ns, material))
+    } else {
+        None
+    }
+}
+
+/// Draws equipped armor and held items onto the wooden body. Armor samples the
+/// `models/armor` layer textures with the same approximate box UVs as the
+/// other entity boxes; non-armor gear and hand items use their item models.
+/// Returns the number of equipped stacks that could be drawn neither way.
+fn dress_stand(
+    tags: &Tags,
+    assets: Option<&AssetPack>,
+    scale: f64,
+    placed: &[(&'static str, Affine3x4, [f64; 3], [f64; 3])],
+    parts: &mut Vec<BakedElement>,
+) -> usize {
+    let mut unresolved = 0;
+    let overlay = |parts: &mut Vec<BakedElement>, wanted: &str, tex: &std::sync::Arc<TexImage>| {
+        let face = material(tex.clone());
+        for (name, transform, from, to) in placed {
+            if *name == wanted {
+                let pad = 0.015;
+                parts.push(cuboid(
+                    Aabb::new(
+                        from[0] - pad,
+                        from[1] - pad,
+                        from[2] - pad,
+                        to[0] + pad,
+                        to[1] + pad,
+                        to[2] + pad,
+                    ),
+                    face.clone(),
+                    *transform,
+                ));
+            }
+        }
+    };
+    // Stand-local anchors for non-armor gear minis (head follows its pose).
+    let head_top = placed
+        .iter()
+        .find(|(name, _, _, _)| *name == "Head")
+        .map(|(_, transform, _, _)| transform.mul(&Affine3x4::translation(0.0, 0.52, 0.0)))
+        .unwrap_or_else(|| Affine3x4::translation(0.0, 1.9 * scale, 0.0));
+    let torso = [
+        ("chest", Affine3x4::translation(0.0, 1.1 * scale, 0.0), 0.5),
+        ("legs", Affine3x4::translation(0.0, 0.45 * scale, 0.0), 0.5),
+        ("feet", Affine3x4::translation(0.0, 0.12 * scale, 0.0), 0.4),
+    ];
+    for (slot, layer) in [("head", 1), ("chest", 1), ("legs", 2), ("feet", 1)] {
+        let Some(stack) = stand_stack(tags, slot) else {
+            continue;
+        };
+        let Some(id) = stack_id(stack) else { continue };
+        let armor_tex = armor_material(id).and_then(|(ns, material)| {
+            assets?.texture(&format!("{ns}:models/armor/{material}_layer_{layer}"))
+        });
+        if let Some(tex) = armor_tex {
+            let targets: &[&str] = match slot {
+                "head" => &["Head"],
+                "chest" => &["Body"],
+                "legs" | "feet" => &["LeftLeg", "RightLeg"],
+                _ => &[],
+            };
+            for target in targets {
+                overlay(parts, target, &tex);
+            }
+            continue;
+        }
+        let (anchor, size) = if slot == "head" {
+            (head_top, 0.6)
+        } else {
+            let (_, at, size) = torso
+                .iter()
+                .find(|(name, _, _)| *name == slot)
+                .expect("armor torso anchor");
+            (*at, *size)
+        };
+        match assets.and_then(|pack| pack.resolve_item_stack(id, None, stack).baked) {
+            Some(item) => place_item(parts, &item, anchor, size),
+            None => unresolved += 1,
+        }
+    }
+    for (slot, arm, pivot) in [
+        ("mainhand", "RightArm", [-0.37, 1.375, 0.0]),
+        ("offhand", "LeftArm", [0.37, 1.375, 0.0]),
+    ] {
+        let Some(stack) = stand_stack(tags, slot) else {
+            continue;
+        };
+        let Some(id) = stack_id(stack) else { continue };
+        match assets.and_then(|pack| pack.resolve_item_stack(id, None, stack).baked) {
+            Some(item) => {
+                let pose = tags.get("Pose").and_then(NbtValue::as_compound);
+                let at = limb_transform(pose, arm, pivot, scale)
+                    .mul(&Affine3x4::translation(0.0, -0.7, 0.0));
+                place_item(parts, &item, at, 0.5);
+            }
+            None => unresolved += 1,
+        }
+    }
+    unresolved
+}
+
+/// One item miniature centered on `at`: the baked item model scaled down like
+/// the campfire toppings.
+fn place_item(
+    parts: &mut Vec<BakedElement>,
+    item: &crate::assets::BakedItem,
+    at: Affine3x4,
+    size: f64,
+) {
+    let pose = at
+        .mul(&Affine3x4::scale(size, size, size))
+        .mul(&Affine3x4::translation(-0.5, -0.5, -0.5));
+    let inverse = pose.invert().expect("armor stand item transform");
+    parts.extend(item.model.elements.iter().cloned().map(|mut part| {
+        part.has_rot = true;
+        part.inv_mat = part.inv_mat.mul(&inverse);
+        part.fwd_rot = Affine3x4::normal_matrix_from_inverse(&part.inv_mat);
+        part.bounds = part.bounds.transform(&pose);
+        part
+    }));
 }

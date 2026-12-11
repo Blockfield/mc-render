@@ -230,6 +230,21 @@ pub struct EntityWarnings {
     /// Displays with a zero or near-zero scale axis: invisible in game too.
     #[serde(skip_serializing_if = "is_zero")]
     pub degenerate_displays: usize,
+    /// Player skulls drawn with the default Steve skin: the `profile` /
+    /// `SkullOwner` textures property is base64 JSON holding a texture *URL*,
+    /// and the offline worker never fetches URLs, so no offline skin exists.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub default_player_head_skins: usize,
+    /// Beacon beams, conduit shells and moving-piston heads that should be
+    /// visible but could not be baked (pack texture/model missing).
+    /// Spawner cages still draw through the block model, so unknown spawner
+    /// contents alone are not counted.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub unresolved_special_blocks: usize,
+    /// Armor-stand `ArmorItems` / `HandItems` (or 1.21 `equipment`) entries
+    /// with no usable armor texture or item model.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub unresolved_armor_stand_items: usize,
 }
 
 fn is_zero(value: &usize) -> bool {
@@ -247,6 +262,9 @@ impl EntityWarnings {
             && self.unresolved_builtin_items == 0
             && self.ignored_glow_color_override == 0
             && self.degenerate_displays == 0
+            && self.default_player_head_skins == 0
+            && self.unresolved_special_blocks == 0
+            && self.unresolved_armor_stand_items == 0
     }
 }
 
@@ -1791,16 +1809,43 @@ fn ingest_block_entities(
         if namespace != "minecraft" || floor_div16(x) != cx || floor_div16(z) != cz {
             continue;
         }
+        // Beacon, conduit and moving-piston blocks bake to air/invisible, so
+        // their chunk def carries no props: fall back to the entity id.
         let block = &scene.defs[usize::from(scene.block_id_at(x, y, z))];
-        let Some(props) = &block.block_entity_props else {
-            continue;
+        let (name, props): (String, BTreeMap<String, String>) = match &block.block_entity_props {
+            Some(props) if block_entity::kind(&block.name) == Some(id) => {
+                (block.name.clone(), props.clone())
+            }
+            _ => match block_entity::block_for_entity(id) {
+                Some(name) => (name.to_owned(), BTreeMap::new()),
+                None => continue,
+            },
         };
-        if block_entity::kind(&block.name) != Some(id) || !seen.insert((x, y, z)) {
+        if !seen.insert((x, y, z)) {
             continue;
         }
-        let Some((model, replace)) = block_entity::bake(assets, &block.name, props, tags) else {
+        // An unpowered beacon (no saved levels or no mineral pyramid in the
+        // current world) draws no beam: skipping it is correct, not silent.
+        if name == "beacon" && !beacon_beam_active(scene, x, y, z, tags) {
+            continue;
+        }
+        let mut props = props;
+        if name == "moving_piston" {
+            piston_head_props(scene, x, y, z, tags, &mut props);
+        }
+        let Some((model, replace)) = block_entity::bake(assets, &name, &props, tags) else {
+            // Beacon casings and spawner cages still draw through the block
+            // model; conduit shells and piston heads leave nothing behind.
+            if block_entity::counts_when_missing(&name) {
+                scene.entity_warnings.unresolved_special_blocks += 1;
+            }
             continue;
         };
+        if block_entity::is_player_head(&name) {
+            // Steve is always the fallback: the embedded textures property
+            // holds a URL, and the offline worker never fetches URLs.
+            scene.entity_warnings.default_player_head_skins += 1;
+        }
         let anchor = [f64::from(x), f64::from(y), f64::from(z)];
         if let Some(bounds) = push_display(
             scene,
@@ -1837,6 +1882,75 @@ fn ingest_block_entities(
             }
         }
     }
+}
+
+/// A beacon draws its beam only when the saved levels are positive and the
+/// mineral pyramid underneath is still present in the world.
+fn beacon_beam_active(
+    scene: &WorldScene,
+    x: i32,
+    y: i32,
+    z: i32,
+    tags: &FxHashMap<String, NbtValue>,
+) -> bool {
+    let levels = tags
+        .get("levels")
+        .or_else(|| tags.get("Levels"))
+        .and_then(NbtValue::as_i32)
+        .unwrap_or(0)
+        .clamp(0, 4);
+    if levels <= 0 {
+        return false;
+    }
+    for layer in 1..=levels {
+        for dz in -layer..=layer {
+            for dx in -layer..=layer {
+                let id = scene.block_id_at(x + dx, y - layer, z + dz);
+                if !matches!(
+                    scene.defs[usize::from(id)].name.as_str(),
+                    "iron_block"
+                        | "gold_block"
+                        | "diamond_block"
+                        | "emerald_block"
+                        | "netherite_block"
+                ) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Fill the `piston_head` variant props for a moving piston: facing comes from
+/// the block entity, stickiness from the piston base behind it.
+fn piston_head_props(
+    scene: &WorldScene,
+    x: i32,
+    y: i32,
+    z: i32,
+    tags: &FxHashMap<String, NbtValue>,
+    props: &mut BTreeMap<String, String>,
+) {
+    let Some(facing) = block_entity::piston_facing(tags) else {
+        return;
+    };
+    props.insert("facing".to_owned(), facing.to_owned());
+    props.insert("short".to_owned(), "false".to_owned());
+    let (dx, dy, dz) = match facing {
+        "down" => (0, 1, 0),
+        "up" => (0, -1, 0),
+        "north" => (0, 0, 1),
+        "south" => (0, 0, -1),
+        "west" => (1, 0, 0),
+        _ => (-1, 0, 0),
+    };
+    let base = scene.block_id_at(x + dx, y + dy, z + dz);
+    let sticky = scene.defs[usize::from(base)].name == "sticky_piston";
+    props.insert(
+        "type".to_owned(),
+        if sticky { "sticky" } else { "normal" }.to_owned(),
+    );
 }
 
 fn ingest_signs(
@@ -2053,6 +2167,8 @@ fn ingest_entity_chunk(
                     {
                         scene.entity_warnings.missing_painting_textures +=
                             usize::from(decor.missing_painting_texture);
+                        scene.entity_warnings.unresolved_armor_stand_items +=
+                            decor.unresolved_armor_stand_items;
                         continue;
                     }
                 }
@@ -2235,6 +2351,14 @@ fn ingest_entity_chunk(
                     {
                         scene.entity_warnings.unresolved_builtin_items += 1;
                         continue;
+                    }
+                    // Like block skulls, item player heads always fall back to
+                    // Steve: the `profile` textures property holds a URL the
+                    // offline worker never fetches.
+                    if short_block_name(id) == "player_head"
+                        && resolved.as_ref().is_some_and(|r| r.baked.is_some())
+                    {
+                        scene.entity_warnings.default_player_head_skins += 1;
                     }
                     let missing_model =
                         model_id.is_some() && appearance.is_none() && state_model.is_none();

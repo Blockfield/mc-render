@@ -4883,3 +4883,546 @@ fn animated_strip_honours_mcmeta_frame_size_and_first_frame() {
         "first listed mcmeta frame wins"
     );
 }
+
+// ---- Special blocks, player heads, armor-stand gear, mod paintings (T-581) ----
+
+fn nbt_entities_open(out: &mut Vec<u8>, name: &str, count: i32) {
+    nbt_tag_header(out, 9, name);
+    out.push(10);
+    out.extend_from_slice(&count.to_be_bytes());
+}
+
+fn write_special_world(
+    name: &str,
+    palette: &[(&str, &[(&str, &str)])],
+    set: &[(usize, usize, usize, usize)],
+    entity_count: i32,
+    entities: impl FnOnce(&mut Vec<u8>),
+) -> PathBuf {
+    let path = std::env::temp_dir().join(format!("mc_render_{name}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&path);
+    std::fs::create_dir_all(path.join("region")).unwrap();
+    let mut nbt = Vec::new();
+    nbt_tag_header(&mut nbt, 10, "");
+    nbt_tag_header(&mut nbt, 9, "sections");
+    nbt.push(10);
+    nbt.extend_from_slice(&1i32.to_be_bytes());
+    nbt_tag_byte(&mut nbt, "Y", 0);
+    nbt_tag_header(&mut nbt, 10, "block_states");
+    nbt_tag_header(&mut nbt, 9, "palette");
+    nbt.push(10);
+    nbt.extend_from_slice(&(palette.len() as i32).to_be_bytes());
+    for (block, props) in palette {
+        nbt_tag_string(&mut nbt, "Name", block);
+        if !props.is_empty() {
+            nbt_tag_header(&mut nbt, 10, "Properties");
+            for (key, value) in *props {
+                nbt_tag_string(&mut nbt, key, value);
+            }
+            nbt.push(0);
+        }
+        nbt.push(0);
+    }
+    let mut words = [0u64; 256];
+    for (index, x, y, z) in set {
+        words[y * 16 + z] |= (*index as u64) << (x * 4);
+    }
+    nbt_tag_header(&mut nbt, 12, "data");
+    nbt.extend_from_slice(&256i32.to_be_bytes());
+    for word in words {
+        nbt.extend_from_slice(&word.to_be_bytes());
+    }
+    nbt.extend_from_slice(&[0, 0]);
+    nbt_entities_open(&mut nbt, "block_entities", entity_count);
+    entities(&mut nbt);
+    nbt.push(0);
+    std::fs::write(
+        path.join("region").join("r.0.0.mca"),
+        make_single_chunk_mca(&nbt),
+    )
+    .unwrap();
+    path
+}
+
+fn cube_blockstate(model: &str) -> Vec<u8> {
+    format!(r#"{{"variants":{{"":{{"model":"{model}"}}}}}}"#).into_bytes()
+}
+
+/// Synthetic pack for the special-block tests. `missing` lists asset paths to
+/// leave out (each negative case drops exactly one texture or model).
+fn build_special_assets_zip(missing: &[&str]) -> Vec<u8> {
+    let mut buf = Cursor::new(Vec::new());
+    let mut zw = ZipWriter::new(&mut buf);
+    let opts = SimpleFileOptions::default();
+    let files: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "assets/minecraft/models/block/cube_all.json",
+            CUBE_ALL.as_bytes().to_vec(),
+        ),
+        (
+            "assets/minecraft/blockstates/stone.json",
+            cube_blockstate("minecraft:block/stone"),
+        ),
+        (
+            "assets/minecraft/models/block/stone.json",
+            cube_model("minecraft:block/stone"),
+        ),
+        (
+            "assets/minecraft/textures/block/stone.png",
+            make_solid_png(128, 128, 128, 255),
+        ),
+        (
+            "assets/minecraft/blockstates/beacon.json",
+            cube_blockstate("minecraft:block/beacon"),
+        ),
+        (
+            "assets/minecraft/models/block/beacon.json",
+            cube_model("minecraft:block/beacon"),
+        ),
+        (
+            "assets/minecraft/textures/block/beacon.png",
+            make_solid_png(120, 200, 220, 255),
+        ),
+        (
+            "assets/minecraft/blockstates/iron_block.json",
+            cube_blockstate("minecraft:block/iron_block"),
+        ),
+        (
+            "assets/minecraft/models/block/iron_block.json",
+            cube_model("minecraft:block/iron_block"),
+        ),
+        (
+            "assets/minecraft/textures/block/iron_block.png",
+            make_solid_png(220, 220, 220, 255),
+        ),
+        (
+            "assets/minecraft/blockstates/spawner.json",
+            cube_blockstate("minecraft:block/spawner"),
+        ),
+        (
+            "assets/minecraft/models/block/spawner.json",
+            cube_model("minecraft:block/spawner"),
+        ),
+        (
+            "assets/minecraft/textures/block/spawner.png",
+            make_solid_png(60, 60, 70, 255),
+        ),
+        (
+            "assets/minecraft/blockstates/conduit.json",
+            cube_blockstate("minecraft:block/conduit"),
+        ),
+        (
+            "assets/minecraft/models/block/conduit.json",
+            br#"{"textures":{"particle":"minecraft:block/conduit"}}"#.to_vec(),
+        ),
+        (
+            "assets/minecraft/textures/block/conduit.png",
+            make_solid_png(180, 140, 120, 255),
+        ),
+        (
+            "assets/minecraft/blockstates/piston_head.json",
+            br#"{"variants":{
+                "facing=north,short=false,type=normal":{"model":"minecraft:block/piston_head_cube"},
+                "facing=up,short=false,type=normal":{"model":"minecraft:block/piston_head_cube"},
+                "facing=north,short=false,type=sticky":{"model":"minecraft:block/piston_head_cube"}
+            }}"#
+            .to_vec(),
+        ),
+        (
+            "assets/minecraft/models/block/piston_head_cube.json",
+            cube_model("minecraft:block/piston_side"),
+        ),
+        (
+            "assets/minecraft/textures/block/piston_side.png",
+            make_solid_png(150, 120, 100, 255),
+        ),
+        (
+            "assets/minecraft/blockstates/player_head.json",
+            cube_blockstate("minecraft:block/player_head_cube"),
+        ),
+        (
+            "assets/minecraft/models/block/player_head_cube.json",
+            cube_model("minecraft:block/stone"),
+        ),
+        (
+            "assets/minecraft/models/item/player_head.json",
+            br#"{"parent":"builtin/entity","textures":{"particle":"block/soul_sand"}}"#.to_vec(),
+        ),
+        (
+            "assets/minecraft/models/item/diamond_sword.json",
+            br#"{"parent":"minecraft:item/generated",
+                "textures":{"layer0":"minecraft:item/diamond_sword"}}"#
+                .to_vec(),
+        ),
+        (
+            "assets/minecraft/models/item/generated.json",
+            br#"{"parent":"builtin/generated"}"#.to_vec(),
+        ),
+        (
+            "assets/minecraft/textures/item/diamond_sword.png",
+            make_solid_png(150, 220, 230, 255),
+        ),
+        (
+            "assets/minecraft/textures/entity/beacon_beam.png",
+            make_solid_png(240, 240, 240, 200),
+        ),
+        (
+            "assets/minecraft/textures/entity/conduit/cage.png",
+            make_solid_png(200, 170, 120, 255),
+        ),
+        (
+            "assets/minecraft/textures/entity/conduit/base.png",
+            make_solid_png(190, 160, 110, 255),
+        ),
+        (
+            "assets/minecraft/textures/entity/player/wide/steve.png",
+            make_solid_png(200, 150, 100, 255),
+        ),
+        (
+            "assets/minecraft/textures/models/armor/diamond_layer_1.png",
+            make_solid_png(40, 200, 220, 255),
+        ),
+        (
+            "assets/minecraft/textures/models/armor/diamond_layer_2.png",
+            make_solid_png(30, 170, 190, 255),
+        ),
+        (
+            "data/testmod/painting_variant/big.json",
+            br#"{"asset_id":"testmod:big","width":4,"height":3}"#.to_vec(),
+        ),
+        (
+            "assets/testmod/textures/painting/big.png",
+            make_solid_png(90, 140, 200, 255),
+        ),
+    ];
+    for (name, data) in files {
+        if missing.contains(&name) {
+            continue;
+        }
+        zw.start_file(name, opts).unwrap();
+        zw.write_all(&data).unwrap();
+    }
+    zw.finish().unwrap();
+    buf.into_inner()
+}
+
+fn beacon_world(levels: i32, with_base: bool) -> PathBuf {
+    let mut set = vec![(1, 8, 2, 8)];
+    if with_base {
+        for dz in 7..=9 {
+            for dx in 7..=9 {
+                set.push((2, dx, 1, dz));
+            }
+        }
+    }
+    write_special_world(
+        "t581_beacon",
+        &[
+            ("minecraft:air", &[]),
+            ("minecraft:beacon", &[]),
+            ("minecraft:iron_block", &[]),
+        ],
+        &set,
+        1,
+        |nbt| {
+            nbt_tag_string(nbt, "id", "minecraft:beacon");
+            for (key, value) in [("x", 8), ("y", 2), ("z", 8)] {
+                nbt_tag_int(nbt, key, value);
+            }
+            nbt_tag_int(nbt, "levels", levels);
+            nbt.push(0);
+        },
+    )
+}
+
+#[test]
+fn beacon_beam_needs_an_active_base_and_counts_a_missing_texture() {
+    let dir = beacon_world(1, true);
+    let assets = AssetPack::from_bytes(build_special_assets_zip(&[])).unwrap();
+    let scene = load_world(&dir, Some(&assets)).unwrap();
+    assert_eq!(scene.chunks[&(0, 0)].displays.len(), 1);
+    let beam = &scene.chunks[&(0, 0)].displays[0];
+    assert!(
+        beam.bounds.max_y - beam.bounds.min_y > 60.0,
+        "the beam must tower above the pyramid"
+    );
+    assert_eq!(scene.entity_warnings.unresolved_special_blocks, 0);
+
+    let bare = AssetPack::from_bytes(build_special_assets_zip(&[
+        "assets/minecraft/textures/entity/beacon_beam.png",
+    ]))
+    .unwrap();
+    let scene = load_world(&dir, Some(&bare)).unwrap();
+    assert_eq!(scene.chunks.get(&(0, 0)).map_or(0, |c| c.displays.len()), 0);
+    assert_eq!(scene.entity_warnings.unresolved_special_blocks, 1);
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    // No saved levels, or no pyramid left in the world: no beam, no warning.
+    for (levels, with_base) in [(0, true), (1, false)] {
+        let dir = beacon_world(levels, with_base);
+        let scene = load_world(&dir, Some(&assets)).unwrap();
+        assert!(scene.chunks[&(0, 0)].displays.is_empty());
+        assert_eq!(scene.entity_warnings.unresolved_special_blocks, 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn conduit_shell_draws_or_counts_a_missing_texture() {
+    let dir = write_special_world("t581_conduit", &[("minecraft:air", &[])], &[], 1, |nbt| {
+        nbt_tag_string(nbt, "id", "minecraft:conduit");
+        for (key, value) in [("x", 8), ("y", 1), ("z", 8)] {
+            nbt_tag_int(nbt, key, value);
+        }
+        nbt.push(0);
+    });
+    let assets = AssetPack::from_bytes(build_special_assets_zip(&[])).unwrap();
+    let scene = load_world(&dir, Some(&assets)).unwrap();
+    assert_eq!(scene.chunks[&(0, 0)].displays.len(), 1);
+
+    let bare = AssetPack::from_bytes(build_special_assets_zip(&[
+        "assets/minecraft/textures/entity/conduit/cage.png",
+        "assets/minecraft/textures/entity/conduit/base.png",
+    ]))
+    .unwrap();
+    let scene = load_world(&dir, Some(&bare)).unwrap();
+    // An all-air chunk with nothing baked is dropped entirely.
+    assert_eq!(scene.chunks.get(&(0, 0)).map_or(0, |c| c.displays.len()), 0);
+    assert_eq!(scene.entity_warnings.unresolved_special_blocks, 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn spawner_world(entity_id: &str) -> PathBuf {
+    write_special_world(
+        "t581_spawner",
+        &[("minecraft:air", &[]), ("minecraft:spawner", &[])],
+        &[(1, 8, 1, 8)],
+        1,
+        |nbt| {
+            nbt_tag_string(nbt, "id", "minecraft:mob_spawner");
+            for (key, value) in [("x", 8), ("y", 1), ("z", 8)] {
+                nbt_tag_int(nbt, key, value);
+            }
+            nbt_tag_header(nbt, 10, "SpawnData");
+            nbt_tag_header(nbt, 10, "entity");
+            nbt_tag_string(nbt, "id", entity_id);
+            nbt.push(0);
+            nbt.push(0);
+            nbt.push(0);
+        },
+    )
+}
+
+#[test]
+fn spawner_contents_draw_when_a_model_exists_cage_only_otherwise() {
+    let assets = AssetPack::from_bytes(build_special_assets_zip(&[])).unwrap();
+    let dir = spawner_world("minecraft:stone");
+    let scene = load_world(&dir, Some(&assets)).unwrap();
+    assert_eq!(
+        scene.chunks[&(0, 0)].displays.len(),
+        1,
+        "the stone miniature"
+    );
+    assert_eq!(scene.entity_warnings.unresolved_special_blocks, 0);
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    let dir = spawner_world("minecraft:zombie");
+    let scene = load_world(&dir, Some(&assets)).unwrap();
+    assert!(scene.chunks[&(0, 0)].displays.is_empty());
+    assert!(
+        scene.entity_warnings.is_empty(),
+        "the cage alone is visible, nothing to count"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn moving_piston_head_draws_or_counts_a_missing_model() {
+    let world = || {
+        write_special_world("t581_piston", &[("minecraft:air", &[])], &[], 1, |nbt| {
+            nbt_tag_string(nbt, "id", "minecraft:piston");
+            for (key, value) in [("x", 8), ("y", 1), ("z", 8)] {
+                nbt_tag_int(nbt, key, value);
+            }
+            nbt_tag_int(nbt, "facing", 2);
+            nbt_tag_header(nbt, 10, "blockState");
+            nbt_tag_string(nbt, "Name", "minecraft:stone");
+            nbt.push(0);
+            nbt.push(0);
+        })
+    };
+    let assets = AssetPack::from_bytes(build_special_assets_zip(&[])).unwrap();
+    let dir = world();
+    let scene = load_world(&dir, Some(&assets)).unwrap();
+    let displays = &scene.chunks[&(0, 0)].displays;
+    assert_eq!(displays.len(), 1, "head plus the pushed block");
+    assert!(
+        displays[0].model.as_ref().unwrap().elements.len() >= 2,
+        "head and moved block must both be baked"
+    );
+    assert_eq!(scene.entity_warnings.unresolved_special_blocks, 0);
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    let bare = AssetPack::from_bytes(build_special_assets_zip(&[
+        "assets/minecraft/blockstates/piston_head.json",
+    ]))
+    .unwrap();
+    let dir = world();
+    let scene = load_world(&dir, Some(&bare)).unwrap();
+    assert_eq!(scene.chunks.get(&(0, 0)).map_or(0, |c| c.displays.len()), 0);
+    assert_eq!(scene.entity_warnings.unresolved_special_blocks, 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn player_heads_fall_back_to_steve_with_a_warning() {
+    let profile_value = STANDARD
+        .encode(r#"{"textures":{"SKIN":{"url":"http://textures.minecraft.net/texture/abc"}}}"#);
+    let dir = write_special_world(
+        "t581_head",
+        &[("minecraft:air", &[]), ("minecraft:player_head", &[])],
+        &[(1, 8, 1, 8)],
+        1,
+        |nbt| {
+            nbt_tag_string(nbt, "id", "minecraft:skull");
+            for (key, value) in [("x", 8), ("y", 1), ("z", 8)] {
+                nbt_tag_int(nbt, key, value);
+            }
+            nbt_tag_header(nbt, 10, "profile");
+            nbt_tag_string(nbt, "name", "Notch");
+            nbt_tag_header(nbt, 9, "properties");
+            nbt.push(10);
+            nbt.extend_from_slice(&1i32.to_be_bytes());
+            nbt_tag_string(nbt, "name", "textures");
+            nbt_tag_string(nbt, "value", &profile_value);
+            nbt.push(0);
+            nbt.push(0);
+            nbt.push(0);
+        },
+    );
+    let assets = AssetPack::from_bytes(build_special_assets_zip(&[])).unwrap();
+    let scene = load_world(&dir, Some(&assets)).unwrap();
+    assert_eq!(scene.chunks[&(0, 0)].displays.len(), 1);
+    assert_eq!(scene.entity_warnings.default_player_head_skins, 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn item_player_heads_fall_back_to_steve_with_a_warning() {
+    let path =
+        std::env::temp_dir().join(format!("mc_render_t581_item_head_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&path);
+    write_display_entities(&path, 1, |nbt| {
+        nbt_tag_string(nbt, "id", "minecraft:item_display");
+        nbt_doubles(nbt, "Pos", &[6.0, 6.0, 8.0]);
+        nbt_tag_header(nbt, 10, "item");
+        nbt_tag_string(nbt, "id", "minecraft:player_head");
+        nbt.push(0);
+        nbt_tag_string(nbt, "item_display", "none");
+        nbt.push(0);
+    });
+    let assets = AssetPack::from_bytes(build_special_assets_zip(&[])).unwrap();
+    let scene = load_world(&path, Some(&assets)).unwrap();
+    let displays: Vec<_> = scene
+        .chunks
+        .values()
+        .flat_map(|c| c.displays.iter())
+        .collect();
+    assert_eq!(displays.len(), 1);
+    assert_eq!(scene.entity_warnings.default_player_head_skins, 1);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+fn armor_stand_entities(nbt: &mut Vec<u8>) {
+    // Stand 1: diamond chest + leggings, sword in the main hand.
+    nbt_tag_string(nbt, "id", "minecraft:armor_stand");
+    nbt_doubles(nbt, "Pos", &[10.5, 1.0, 8.0]);
+    nbt_tag_byte(nbt, "ShowArms", 1);
+    nbt_tag_header(nbt, 9, "ArmorItems");
+    nbt.push(10);
+    nbt.extend_from_slice(&4i32.to_be_bytes());
+    nbt.push(0);
+    for id in ["minecraft:diamond_leggings", "minecraft:diamond_chestplate"] {
+        nbt_tag_string(nbt, "id", id);
+        nbt_tag_byte(nbt, "Count", 1);
+        nbt.push(0);
+    }
+    nbt.push(0);
+    nbt_tag_header(nbt, 9, "HandItems");
+    nbt.push(10);
+    nbt.extend_from_slice(&2i32.to_be_bytes());
+    nbt_tag_string(nbt, "id", "minecraft:diamond_sword");
+    nbt_tag_byte(nbt, "Count", 1);
+    nbt.push(0);
+    nbt.push(0);
+    nbt_tag_header(nbt, 10, "Pose");
+    nbt_doubles(nbt, "LeftArm", &[-45.0, 0.0, 0.0]);
+    nbt.push(0);
+    nbt.push(0);
+    // Stand 2: unresolvable helmet via the 1.21 `equipment` compound.
+    nbt_tag_string(nbt, "id", "minecraft:armor_stand");
+    nbt_doubles(nbt, "Pos", &[13.5, 1.0, 8.0]);
+    nbt_tag_header(nbt, 10, "equipment");
+    nbt_tag_header(nbt, 10, "head");
+    nbt_tag_string(nbt, "id", "minecraft:unobtainium_helmet");
+    nbt.push(0);
+    nbt.push(0);
+    nbt.push(0);
+}
+
+#[test]
+fn armor_stand_gear_draws_or_counts_what_it_cannot() {
+    let path = std::env::temp_dir().join(format!("mc_render_t581_stand_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&path);
+    let assets = AssetPack::from_bytes(build_special_assets_zip(&[])).unwrap();
+    write_display_entities(&path, 2, armor_stand_entities);
+    let scene = load_world(&path, Some(&assets)).unwrap();
+    let stands: Vec<_> = scene
+        .chunks
+        .values()
+        .flat_map(|c| c.displays.iter())
+        .collect();
+    assert_eq!(stands.len(), 2);
+    let geared = &stands[0];
+    assert!(
+        geared.model.as_ref().unwrap().elements.len() > 10,
+        "armor overlays and the hand item join the 10 wooden parts"
+    );
+    let armor_tex = stands
+        .iter()
+        .flat_map(|d| d.model.as_ref().unwrap().elements.iter())
+        .flat_map(|part| part.faces.iter())
+        .filter_map(|face| face.tex.as_ref())
+        .any(|tex| tex.pix[0].r == 40 && tex.pix[0].g == 200);
+    assert!(armor_tex, "the diamond layer texture must dress the body");
+    assert_eq!(scene.entity_warnings.unresolved_armor_stand_items, 1);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn mod_painting_size_prefers_the_variant_json_over_the_texture() {
+    let path = std::env::temp_dir().join(format!("mc_render_t581_painting_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&path);
+    write_display_entities(&path, 1, |nbt| {
+        nbt_tag_string(nbt, "id", "minecraft:painting");
+        nbt_tag_byte(nbt, "facing", 0);
+        nbt_tag_string(nbt, "variant", "testmod:big");
+        for (name, value) in [("TileX", 8), ("TileY", 2), ("TileZ", 8)] {
+            nbt_tag_int(nbt, name, value);
+        }
+        nbt.push(0);
+    });
+    // The 16x16 texture alone would guess 1x1; the variant JSON says 4x3.
+    let assets = AssetPack::from_bytes(build_special_assets_zip(&[])).unwrap();
+    let scene = load_world(&path, Some(&assets)).unwrap();
+    let displays: Vec<_> = scene
+        .chunks
+        .values()
+        .flat_map(|c| c.displays.iter())
+        .collect();
+    assert_eq!(displays.len(), 1);
+    let bounds = displays[0].bounds;
+    assert_eq!(bounds.max_x - bounds.min_x, 4.0);
+    assert_eq!(bounds.max_y - bounds.min_y, 3.0);
+    std::fs::remove_dir_all(path).unwrap();
+}

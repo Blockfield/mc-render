@@ -20,11 +20,51 @@ pub(crate) fn kind(name: &str) -> Option<&str> {
     Some(match name {
         "chest" | "trapped_chest" | "ender_chest" | "decorated_pot" | "lectern" | "bell" => name,
         "campfire" | "soul_campfire" => "campfire",
+        "beacon" => "beacon",
+        "conduit" => "conduit",
+        "spawner" => "mob_spawner",
+        "moving_piston" => "piston",
         "shulker_box" => "shulker_box",
         _ if name.ends_with("_shulker_box") => "shulker_box",
         _ if name.ends_with("_banner") => "banner",
         _ if skull_texture(name).is_some() => "skull",
         _ if name.ends_with("_bed") => "bed",
+        _ => return None,
+    })
+}
+
+/// Block name for a block-entity id whose block bakes to air/invisible (its
+/// chunk def carries no name or props, so the loader matches by entity id).
+pub(crate) fn block_for_entity(id: &str) -> Option<&'static str> {
+    Some(match id {
+        "beacon" => "beacon",
+        "conduit" => "conduit",
+        "mob_spawner" => "spawner",
+        "piston" => "moving_piston",
+        _ => return None,
+    })
+}
+
+/// Whether a missing bake must be counted: the block model alone leaves
+/// nothing visible (a beacon casing or spawner cage still draws, so a missing
+/// beam or unknown spawner entity is not silent on its own).
+pub(crate) fn counts_when_missing(name: &str) -> bool {
+    matches!(name, "beacon" | "conduit" | "moving_piston")
+}
+
+pub(crate) fn is_player_head(name: &str) -> bool {
+    matches!(skull_texture(name), Some(("player/wide/steve", _)))
+}
+
+/// Piston facing from the block entity (`facing` direction id 0..=5).
+pub(crate) fn piston_facing(tags: &Tags) -> Option<&'static str> {
+    Some(match tags.get("facing").and_then(NbtValue::as_i32)? {
+        0 => "down",
+        1 => "up",
+        2 => "north",
+        3 => "south",
+        4 => "west",
+        5 => "east",
         _ => return None,
     })
 }
@@ -343,6 +383,27 @@ pub(crate) fn bake(
                     part
                 }));
             }
+            false
+        }
+        "beacon" => {
+            // The glass casing is the block model; the beam is extra geometry.
+            // The caller only bakes active beacons (saved levels plus pyramid).
+            elements = beam(assets)?;
+            false
+        }
+        "conduit" => {
+            elements = conduit_shell(assets)?;
+            false
+        }
+        "mob_spawner" => {
+            // The cage is the block model. Draw the SpawnData entity as a
+            // miniature when this renderer has a model for it, else rely on
+            // the cage alone (visible, so no warning).
+            elements = spawner_contents(assets, tags)?;
+            false
+        }
+        "piston" => {
+            elements = piston_head(assets, props, tags)?;
             false
         }
         _ => return None,
@@ -724,4 +785,150 @@ fn book(assets: &AssetPack, yaw: f64) -> Option<Vec<BakedElement>> {
             pages.mul(&rot_y(-spread * 0.8)),
         ),
     ])
+}
+
+/// Static beacon beam: a translucent emissive column above the block. The
+/// caller only bakes active beacons (saved levels plus pyramid), so no beam
+/// here always means a missing texture.
+fn beam(assets: &AssetPack) -> Option<Vec<BakedElement>> {
+    let atlas = Atlas::load(assets, "beacon_beam", [16.0, 16.0])?;
+    // Vanilla beams reach the sky; the snapshot caps the column at 64 blocks.
+    let mut part = atlas.part(
+        [6.5, 16.0, 6.5],
+        [3.0, 1024.0, 3.0],
+        [0.0, 0.0],
+        Affine3x4::IDENTITY,
+    );
+    for face in &mut part.faces {
+        face.translucent = true;
+        face.emissive = true;
+        face.shade = false;
+    }
+    Some(vec![part])
+}
+
+/// Static conduit shell: the outer cage plus the core. Box UVs are approximate
+/// (the client builds the shell from `ConduitModel` parts), but every face
+/// samples the real texture instead of a fallback cube.
+fn conduit_shell(assets: &AssetPack) -> Option<Vec<BakedElement>> {
+    let cage = Atlas::load(assets, "conduit/cage", [32.0, 16.0]);
+    let core = Atlas::load(assets, "conduit/base", [32.0, 16.0]);
+    let shell = cage.as_ref().or(core.as_ref())?;
+    let mut elements = vec![shell.part(
+        [4.5, 4.5, 4.5],
+        [7.0, 7.0, 7.0],
+        [0.0, 0.0],
+        Affine3x4::IDENTITY,
+    )];
+    if let Some(core) = &core {
+        elements.push(core.part(
+            [6.5, 6.5, 6.5],
+            [3.0, 3.0, 3.0],
+            [0.0, 0.0],
+            Affine3x4::IDENTITY,
+        ));
+    }
+    Some(elements)
+}
+
+/// Spawner contents: the `SpawnData` entity as a miniature when this renderer
+/// has a block model for its id (blocks, not mobs), else `None` so the caller
+/// falls back to the cage block model alone.
+fn spawner_contents(assets: &AssetPack, tags: &Tags) -> Option<Vec<BakedElement>> {
+    let data = tags.get("SpawnData")?.as_compound()?;
+    let id = data
+        .get("entity")
+        .and_then(NbtValue::as_compound)
+        .and_then(|entity| entity.get("id"))
+        .and_then(NbtValue::as_str)
+        .or_else(|| data.get("id").and_then(NbtValue::as_str))?;
+    let model = assets.resolve_model(id, &Props::new(), &format!("spawner_inner:{id}"))?;
+    if model.elements.is_empty() {
+        return None;
+    }
+    // Miniature on the cage floor, like the spinning client entity frozen.
+    let pose = Affine3x4::translation(0.5, 0.2, 0.5)
+        .mul(&Affine3x4::scale(0.4375, 0.4375, 0.4375))
+        .mul(&Affine3x4::translation(-0.5, -0.5, -0.5));
+    let inverse = pose.invert().expect("spawner inner transform");
+    Some(
+        model
+            .elements
+            .iter()
+            .cloned()
+            .map(|mut part| {
+                part.has_rot = true;
+                part.inv_mat = part.inv_mat.mul(&inverse);
+                part.fwd_rot = Affine3x4::normal_matrix_from_inverse(&part.inv_mat);
+                part.bounds = part.bounds.transform(&pose);
+                part
+            })
+            .collect(),
+    )
+}
+
+/// Moving-piston head plus the pushed block, frozen fully extended: the
+/// `piston_head` variant by facing/type plus the `blockState` model one cell
+/// further along the facing. `None` only when the head itself is missing.
+fn piston_head(assets: &AssetPack, props: &Props, tags: &Tags) -> Option<Vec<BakedElement>> {
+    let facing = props
+        .get("facing")
+        .map(String::as_str)
+        .or_else(|| piston_facing(tags))?;
+    let sticky = props.get("type").is_some_and(|v| v == "sticky");
+    let head_props: Props = [
+        ("facing".to_owned(), facing.to_owned()),
+        ("short".to_owned(), "false".to_owned()),
+        (
+            "type".to_owned(),
+            if sticky { "sticky" } else { "normal" }.to_owned(),
+        ),
+    ]
+    .into_iter()
+    .collect();
+    let head = assets.resolve_model(
+        "minecraft:piston_head",
+        &head_props,
+        &format!("moving_piston:{facing}:{}", head_props["type"]),
+    )?;
+    let mut elements = head.elements.clone();
+    let (dx, dy, dz) = match facing {
+        "down" => (0.0, -1.0, 0.0),
+        "up" => (0.0, 1.0, 0.0),
+        "north" => (0.0, 0.0, -1.0),
+        "south" => (0.0, 0.0, 1.0),
+        "west" => (-1.0, 0.0, 0.0),
+        _ => (1.0, 0.0, 0.0),
+    };
+    if let Some(state) = tags.get("blockState").and_then(NbtValue::as_compound)
+        && let Some(name) = state.get("Name").and_then(NbtValue::as_str)
+        && !crate::assets::is_air_or_invisible(crate::assets::short_block_name(name))
+    {
+        let moved_props: Props = state
+            .get("Properties")
+            .and_then(NbtValue::as_compound)
+            .map(|properties| {
+                properties
+                    .iter()
+                    .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(moved) = assets.resolve_model(
+            name,
+            &moved_props,
+            &format!("moving_piston_moved:{name}{moved_props:?}"),
+        ) {
+            let pose = Affine3x4::translation(dx, dy, dz);
+            let inverse = pose.invert().expect("piston moved-block transform");
+            elements.extend(moved.elements.iter().cloned().map(|mut part| {
+                part.has_rot = true;
+                part.inv_mat = part.inv_mat.mul(&inverse);
+                part.fwd_rot = Affine3x4::normal_matrix_from_inverse(&part.inv_mat);
+                part.bounds = part.bounds.transform(&pose);
+                part
+            }));
+        }
+    }
+    Some(elements)
 }
