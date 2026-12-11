@@ -7,6 +7,7 @@ use rustc_hash::FxHashMap;
 
 pub const MAX_REGION_BYTES: usize = 32 << 20;
 pub const MAX_CHUNK_NBT: usize = 8 << 20;
+pub(crate) const MAX_EXTERNAL_BYTES: usize = MAX_CHUNK_NBT + (64 << 10);
 pub const MAX_SCENE_NBT: usize = 256 << 20;
 const MAX_NBT_DEPTH: usize = 64;
 
@@ -116,57 +117,62 @@ impl NbtBudget {
     }
 }
 
-pub fn parse_region<F>(data: &[u8], rx: i32, rz: i32, budget: &mut NbtBudget, mut ingest: F)
-where
-    F: FnMut(i32, i32, FxHashMap<String, NbtValue>) -> bool,
-{
-    if data.len() < 8192 {
-        return;
-    }
+pub(crate) fn parse_region(
+    data: &[u8],
+    (rx, rz): (i32, i32),
+    budget: &mut NbtBudget,
+    mut external: impl FnMut(i32, i32) -> Result<Vec<u8>, String>,
+    mut ingest: impl FnMut(i32, i32, Result<FxHashMap<String, NbtValue>, String>) -> bool,
+) {
     let mut decomp_buf = Vec::with_capacity(65536);
-    for i in 0..1024usize {
-        let off = ((data[i * 4] as usize) << 16)
-            | ((data[i * 4 + 1] as usize) << 8)
-            | (data[i * 4 + 2] as usize);
-        let sectors = data[i * 4 + 3];
-        if off == 0 || sectors == 0 {
+    for (i, entry) in data[..4096].as_chunks::<4>().0.iter().enumerate() {
+        let offset = u32::from_be_bytes([0, entry[0], entry[1], entry[2]]) as usize;
+        let sectors = usize::from(entry[3]);
+        if offset == 0 && sectors == 0 {
             continue;
         }
-        let start = off * 4096;
-        if start + 5 > data.len() {
-            continue;
-        }
-        let length = u32::from_be_bytes([
-            data[start],
-            data[start + 1],
-            data[start + 2],
-            data[start + 3],
-        ]) as usize;
-        if length < 5 || start + 4 + length > data.len() || length > MAX_CHUNK_NBT + 8 {
-            continue;
-        }
-        let comp = data[start + 4];
-        if (comp & 128) != 0 {
-            continue;
-        }
-        let payload = &data[start + 5..start + 4 + length];
-        decomp_buf.clear();
-        if decompress_chunk(comp, payload, budget, &mut decomp_buf).is_err() {
-            continue;
-        }
-        let Ok(root) = parse_nbt(&decomp_buf, budget) else {
-            continue;
-        };
-        let mut cx = rx * 32 + (i % 32) as i32;
-        let mut cz = rz * 32 + (i / 32) as i32;
-        if let Some(v) = root.get("xPos").and_then(NbtValue::as_i32) {
-            cx = v;
-        }
-        if let Some(v) = root.get("zPos").and_then(NbtValue::as_i32) {
-            cz = v;
-        }
-        if !ingest(cx, cz, root) {
-            return;
+        let cx = rx * 32 + (i % 32) as i32;
+        let cz = rz * 32 + (i / 32) as i32;
+        let root = (|| {
+            let start = offset * 4096;
+            if offset < 2 || sectors == 0 {
+                return Err("invalid region sector location".to_owned());
+            }
+            let len_bytes = data.get(start..start + 4).ok_or("missing chunk length")?;
+            let length = u32::from_be_bytes(len_bytes.try_into().unwrap()) as usize;
+            if length == 0 || length > sectors * 4096 - 4 {
+                return Err("invalid chunk length".to_owned());
+            }
+            let chunk = data
+                .get(start + 4..start + 4 + length)
+                .ok_or("truncated chunk payload")?;
+            let (compression, inline) = (chunk[0], &chunk[1..]);
+            let sidecar;
+            let payload = if compression & 0x80 != 0 {
+                if !inline.is_empty() {
+                    return Err("external chunk has an inline payload".to_owned());
+                }
+                sidecar = external(cx, cz)?;
+                sidecar.as_slice()
+            } else {
+                inline
+            };
+            decomp_buf.clear();
+            decompress_chunk(compression & 0x7f, payload, budget, &mut decomp_buf)
+                .map_err(|reason| format!("{reason} (compression {})", compression & 0x7f))?;
+            let root = parse_nbt(&decomp_buf, budget)
+                .map_err(|reason| format!("invalid NBT: {reason}"))?;
+            for (key, expected) in [("xPos", cx), ("zPos", cz)] {
+                if let Some(value) = root.get(key)
+                    && value.as_i32() != Some(expected)
+                {
+                    return Err(format!("{key} does not match the region slot"));
+                }
+            }
+            Ok(root)
+        })();
+        if !ingest(cx, cz, root) || budget.left == 0 {
+            break;
         }
     }
 }
@@ -378,36 +384,37 @@ pub fn parse_nbt(
     }
 }
 
-/// Decodes Minecraft 1.16+ non-spanning packed long arrays into `count` palette indices.
-pub fn decode_packed_indices(data: &[i64], palette_len: usize, count: usize, out: &mut [u16]) {
-    let mut bits = 4usize;
-    while (1usize << bits) < palette_len {
-        bits += 1;
-    }
+/// Decodes Minecraft 1.16+ non-spanning packed long arrays.
+pub(crate) fn decode_packed_indices(
+    data: &[i64],
+    palette_len: usize,
+    out: &mut [u16],
+) -> Result<(), &'static str> {
+    let bits = (usize::BITS - (palette_len - 1).leading_zeros()).max(4) as usize;
     let per = 64 / bits;
+    if data.len() != out.len().div_ceil(per) {
+        return Err("wrong packed data length");
+    }
     let mask = (1u64 << bits) - 1;
-    let mut idx = 0usize;
-    for &w in data {
-        let u = w as u64;
-        for k in 0..per {
-            if idx >= count {
-                return;
-            }
-            out[idx] = ((u >> (k * bits)) & mask) as u16;
-            idx += 1;
+    for (i, index) in out.iter_mut().enumerate() {
+        let value = ((data[i / per] as u64 >> ((i % per) * bits)) & mask) as u16;
+        if usize::from(value) >= palette_len {
+            return Err("packed index is outside the palette");
         }
+        *index = value;
     }
-    while idx < count {
-        out[idx] = 0;
-        idx += 1;
-    }
+    Ok(())
 }
 
-pub fn parse_region_coords(name: &str) -> (i32, i32) {
-    let base = name.rsplit('/').next().unwrap_or(name);
+pub(crate) fn parse_region_coords(name: &str) -> Option<(i32, i32)> {
+    let base = name.rsplit('/').next()?;
     let mut parts = base.split('.');
-    let _r = parts.next();
-    let x = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-    let z = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-    (x, z)
+    if parts.next()? != "r" {
+        return None;
+    }
+    let x = parts.next()?.parse().ok()?;
+    let z = parts.next()?.parse().ok()?;
+    // Leave space for chunk-to-block conversion, neighbors and the world bound.
+    let limit = (-60_000..=60_000).contains(&x) && (-60_000..=60_000).contains(&z);
+    (limit && parts.next() == Some("mca") && parts.next().is_none()).then_some((x, z))
 }

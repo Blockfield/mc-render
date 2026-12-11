@@ -17,7 +17,7 @@ Fast, standalone, headless Rust 3D renderer for Minecraft 1.21+ Anvil worlds (`.
 mc-render --assets /assets/render-assets.zip
 ```
 
-Reads one JSON request per line on `stdin` and writes one JSON response per line on `stdout` (diagnostics on `stderr` only):
+Reads one JSON request per line on `stdin` and writes one JSON response per line on `stdout`:
 
 ```json
 {"id":"shot-1","packagePath":"/data/map.zip","mapId":"cache","camera":{"x":60.5,"y":72.62,"z":1.5,"yaw":82,"pitch":2,"fov":75,"width":1280,"height":720}}
@@ -26,6 +26,8 @@ Reads one JSON request per line on `stdin` and writes one JSON response per line
 ```json
 {"id":"shot-1","ok":true,"pngBase64":"..."}
 ```
+
+Successful responses may include a `warnings` array describing chunks or sections that could not be loaded, or an unknown chunk DataVersion. When loading fails and leaves no renderable terrain, the response has `ok: false` and an `error` string. Genuine empty worlds still render. The loader supports gzip, zlib and uncompressed Anvil chunks, including external `c.<x>.<z>.mcc` files stored alongside their region.
 
 When `--assets` is omitted, `mc-render` probes `MC_RENDER_ASSETS`, `CP_RENDER_ASSETS`, and `/assets/render-assets.zip`.
 

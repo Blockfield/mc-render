@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use zip::ZipArchive;
 
 use crate::assets::{
@@ -18,8 +18,8 @@ use crate::assets::{
 };
 use crate::math::{Aabb, Affine3x4, Mat3, floor_div16};
 use crate::nbt::{
-    MAX_REGION_BYTES, MAX_SCENE_NBT, NbtBudget, NbtValue, decode_packed_indices, parse_region,
-    parse_region_coords,
+    MAX_EXTERNAL_BYTES, MAX_REGION_BYTES, MAX_SCENE_NBT, NbtBudget, NbtValue,
+    decode_packed_indices, parse_region, parse_region_coords,
 };
 use crate::text::{self, FONT_SCALE};
 
@@ -125,6 +125,7 @@ pub struct WorldScene {
     pub min_z: i32,
     pub max_z: i32,
     pub has_data: bool,
+    pub warnings: Vec<String>,
     pub overlays: Vec<DisplayEntity>, // see-through text displays, composited over everything
 }
 
@@ -152,7 +153,18 @@ impl WorldScene {
             min_z: 0,
             max_z: 0,
             has_data: false,
+            warnings: Vec::new(),
             overlays: Vec::new(),
+        }
+    }
+
+    fn warn(&mut self, message: String) {
+        const MAX_WARNINGS: usize = 64;
+        if self.warnings.len() < MAX_WARNINGS {
+            self.warnings.push(message);
+        } else if self.warnings.len() == MAX_WARNINGS {
+            self.warnings
+                .push("additional world warnings omitted".to_owned());
         }
     }
 
@@ -171,6 +183,7 @@ impl WorldScene {
             return id;
         }
         if self.defs.len() >= 65_535 {
+            self.warn("scene block definition limit exceeded".to_owned());
             return 0;
         }
         let model = assets.and_then(|ap| ap.resolve_model(full_name, props, &key));
@@ -560,113 +573,195 @@ fn load_world_zip(zip_path: &Path, assets: Option<&AssetPack>) -> Result<WorldSc
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let mut scene = WorldScene::new();
-    let mut budget = NbtBudget::new(MAX_SCENE_NBT);
-    let mut chunks_read = 0usize;
-    let mut raw = Vec::new();
-
+    let mut loader = AnvilLoader::new(assets);
     for (name, idx) in entries {
-        let is_region = is_region_path(&name);
-        let Ok(zf) = archive.by_index(idx) else {
-            continue;
+        let raw = archive
+            .by_index(idx)
+            .map_err(|err| err.to_string())
+            .and_then(|file| read_limited(file, MAX_REGION_BYTES));
+        let (prefix, _) = name.rsplit_once('/').expect("region path has a directory");
+        let external = |cx, cz| {
+            let path = format!("{prefix}/c.{cx}.{cz}.mcc");
+            archive
+                .by_name(&path)
+                .map_err(|err| format!("{path}: {err}"))
+                .and_then(|file| {
+                    read_limited(file, MAX_EXTERNAL_BYTES).map_err(|err| format!("{path}: {err}"))
+                })
         };
-        if zf.size() > MAX_REGION_BYTES as u64 {
-            continue;
+        loader.region(&name, is_region_path(&name), raw, external);
+    }
+
+    loader.finish()
+}
+
+fn load_world_dir(dir: &Path, assets: Option<&AssetPack>) -> Result<WorldScene, String> {
+    let mut loader = AnvilLoader::new(assets);
+    for (name, is_region) in [
+        ("world/region", true),
+        ("region", true),
+        ("world/entities", false),
+        ("entities", false),
+    ] {
+        let sub = dir.join(name);
+        let entries = match std::fs::read_dir(&sub) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                loader
+                    .scene
+                    .warn(format!("{name}: cannot read directory: {err}"));
+                continue;
+            }
+        };
+        let mut files = Vec::new();
+        for entry in entries {
+            match entry {
+                Ok(entry) if entry.path().extension().is_some_and(|e| e == "mca") => {
+                    files.push(entry.path())
+                }
+                Ok(_) => {}
+                Err(err) => loader
+                    .scene
+                    .warn(format!("{name}: cannot list region: {err}")),
+            }
         }
-        raw.clear();
-        if zf
-            .take((MAX_REGION_BYTES + 1) as u64)
-            .read_to_end(&mut raw)
-            .is_err()
-            || raw.len() > MAX_REGION_BYTES
-            || raw.len() < 8192
-        {
-            continue;
+        files.sort();
+        for path in files {
+            let raw = read_file_limited(&path, MAX_REGION_BYTES);
+            let external = |cx, cz| {
+                read_file_limited(&sub.join(format!("c.{cx}.{cz}.mcc")), MAX_EXTERNAL_BYTES)
+            };
+            let name = path.strip_prefix(dir).unwrap_or(&path).to_string_lossy();
+            loader.region(&name, is_region, raw, external);
         }
-        let (rx, rz) = parse_region_coords(&name);
-        parse_region(&raw, rx, rz, &mut budget, |cx, cz, mut root| {
+    }
+
+    loader.finish()
+}
+
+fn read_limited(reader: impl Read, limit: usize) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    reader
+        .take((limit + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|err| err.to_string())?;
+    if bytes.len() > limit {
+        return Err(format!("file exceeds {limit} bytes"));
+    }
+    Ok(bytes)
+}
+
+fn read_file_limited(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
+    File::open(path)
+        .map_err(|err| err.to_string())
+        .and_then(|file| read_limited(file, limit))
+        .map_err(|err| format!("{}: {err}", path.display()))
+}
+
+struct AnvilLoader<'a> {
+    assets: Option<&'a AssetPack>,
+    scene: WorldScene,
+    budget: NbtBudget,
+    chunks_read: usize,
+}
+
+impl<'a> AnvilLoader<'a> {
+    fn new(assets: Option<&'a AssetPack>) -> Self {
+        Self {
+            assets,
+            scene: WorldScene::new(),
+            budget: NbtBudget::new(MAX_SCENE_NBT),
+            chunks_read: 0,
+        }
+    }
+
+    fn region(
+        &mut self,
+        name: &str,
+        is_region: bool,
+        raw: Result<Vec<u8>, String>,
+        external: impl FnMut(i32, i32) -> Result<Vec<u8>, String>,
+    ) {
+        let raw = match raw {
+            Ok(raw) if raw.len() >= 8192 => raw,
+            Ok(_) => {
+                self.scene.warn(format!("{name}: truncated region header"));
+                return;
+            }
+            Err(err) => {
+                self.scene
+                    .warn(format!("{name}: cannot read region: {err}"));
+                return;
+            }
+        };
+        let Some(coords) = parse_region_coords(name) else {
+            self.scene
+                .warn(format!("{name}: invalid region coordinates"));
+            return;
+        };
+        parse_region(&raw, coords, &mut self.budget, external, |cx, cz, root| {
+            let mut root = match root {
+                Ok(root) => root,
+                Err(err) => {
+                    self.scene
+                        .warn(format!("{name}, chunk ({cx}, {cz}): {err}"));
+                    return true;
+                }
+            };
+            // Modern root-level sections start in 1.18. The renderer is tested through 1.21.1.
+            if let Some(version) = root.get("DataVersion")
+                && !version
+                    .as_i32()
+                    .is_some_and(|id| (2860..=3955).contains(&id))
+            {
+                let version = version
+                    .as_i32()
+                    .map_or_else(|| "invalid".to_owned(), |v| v.to_string());
+                self.scene.warn(format!(
+                    "{name}, chunk ({cx}, {cz}): unknown DataVersion {version}"
+                ));
+            }
             if is_region {
-                if chunks_read >= MAX_SCENE_CHUNKS {
+                if self.chunks_read >= MAX_SCENE_CHUNKS {
+                    self.scene.warn(format!(
+                        "{name}, chunk ({cx}, {cz}): scene chunk limit exceeded"
+                    ));
                     return false;
                 }
-                if ingest_region_chunk(&mut scene, cx, cz, &mut root, assets) {
-                    chunks_read += 1;
+                if ingest_region_chunk(&mut self.scene, cx, cz, &mut root, self.assets) {
+                    self.chunks_read += 1;
                 }
+            } else if root
+                .get("Entities")
+                .or_else(|| root.get("entities"))
+                .and_then(NbtValue::as_list)
+                .is_none()
+            {
+                self.scene.warn(format!(
+                    "{name}, chunk ({cx}, {cz}): missing or invalid entity list"
+                ));
             } else {
-                ingest_entity_chunk(&mut scene, &root, assets);
+                ingest_entity_chunk(&mut self.scene, &root, self.assets);
             }
             true
         });
     }
 
-    finalize_scene(&mut scene);
-    Ok(scene)
-}
-
-fn load_world_dir(dir: &Path, assets: Option<&AssetPack>) -> Result<WorldScene, String> {
-    let mut scene = WorldScene::new();
-    let mut budget = NbtBudget::new(MAX_SCENE_NBT);
-    let mut chunks_read = 0usize;
-
-    let candidates = [
-        (dir.join("world/region"), true),
-        (dir.join("region"), true),
-        (dir.join("world/entities"), false),
-        (dir.join("entities"), false),
-    ];
-    for (sub, is_region) in candidates {
-        if !sub.is_dir() {
-            continue;
+    fn finish(mut self) -> Result<WorldScene, String> {
+        if !self.scene.has_data && !self.scene.warnings.is_empty() {
+            return Err(format!(
+                "no renderable terrain after world load: {}",
+                self.scene.warnings.join("; ")
+            ));
         }
-        let Ok(rd) = std::fs::read_dir(&sub) else {
-            continue;
-        };
-        let mut files: Vec<PathBuf> = rd
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.extension().is_some_and(|e| e == "mca"))
-            .collect();
-        files.sort();
-        for fpath in files {
-            let Ok(meta) = std::fs::metadata(&fpath) else {
-                continue;
-            };
-            if meta.len() > MAX_REGION_BYTES as u64 || meta.len() < 8192 {
-                continue;
-            }
-            let Ok(raw) = std::fs::read(&fpath) else {
-                continue;
-            };
-            let fname = fpath
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or_default();
-            let (rx, rz) = parse_region_coords(fname);
-            parse_region(&raw, rx, rz, &mut budget, |cx, cz, mut root| {
-                if is_region {
-                    if chunks_read >= MAX_SCENE_CHUNKS {
-                        return false;
-                    }
-                    if ingest_region_chunk(&mut scene, cx, cz, &mut root, assets) {
-                        chunks_read += 1;
-                    }
-                } else {
-                    ingest_entity_chunk(&mut scene, &root, assets);
-                }
-                true
-            });
+        for ch in self.scene.chunks.values_mut() {
+            ch.max_section_y = ch.sections.keys().copied().max().unwrap_or(i32::MIN);
         }
-    }
-
-    finalize_scene(&mut scene);
-    Ok(scene)
-}
-
-fn finalize_scene(scene: &mut WorldScene) {
-    for ch in scene.chunks.values_mut() {
-        ch.max_section_y = ch.sections.keys().copied().max().unwrap_or(i32::MIN);
-    }
-    if scene.has_data && !scene.has_light {
-        scene.compute_lighting();
+        if self.scene.has_data && !self.scene.has_light {
+            self.scene.compute_lighting();
+        }
+        Ok(self.scene)
     }
 }
 
@@ -678,6 +773,37 @@ fn is_entity_path(name: &str) -> bool {
     name.starts_with("world/entities/") || name.starts_with("entities/")
 }
 
+fn section_palette<'a>(
+    section: &'a FxHashMap<String, NbtValue>,
+    indices: &mut [u16],
+) -> Result<Option<&'a [NbtValue]>, &'static str> {
+    let Some(states) = section.get("block_states") else {
+        if section.contains_key("Palette") || section.contains_key("BlockStates") {
+            return Err("legacy block states");
+        }
+        return Ok(None); // Anvil also stores light-only sections.
+    };
+    let states = states
+        .as_compound()
+        .ok_or("block_states is not a compound")?;
+    let palette = states
+        .get("palette")
+        .and_then(NbtValue::as_list)
+        .filter(|palette| (1..=4096).contains(&palette.len()))
+        .ok_or("missing or invalid palette list")?;
+    match states.get("data") {
+        Some(data) => decode_packed_indices(
+            data.as_long_array()
+                .ok_or("packed data is not a long array")?,
+            palette.len(),
+            indices,
+        )?,
+        None if palette.len() > 1 => return Err("missing packed data for a multi-entry palette"),
+        None => {}
+    }
+    Ok(Some(palette))
+}
+
 fn ingest_region_chunk(
     scene: &mut WorldScene,
     cx: i32,
@@ -687,6 +813,7 @@ fn ingest_region_chunk(
 ) -> bool {
     let mut added_any = false;
     let Some(NbtValue::List(secs)) = root.get_mut("sections") else {
+        scene.warn(format!("chunk ({cx}, {cz}): missing or invalid sections"));
         return false;
     };
 
@@ -694,13 +821,24 @@ fn ingest_region_chunk(
     let mut pending_lights: Vec<(i32, i32, i32, u8)> = Vec::new();
     let mut unpacked = [0u16; 4096];
 
-    for sec_val in secs.iter_mut() {
+    let mut seen_sections = FxHashSet::default();
+    'sections: for sec_val in secs.iter_mut() {
         let NbtValue::Compound(sm) = sec_val else {
+            scene.warn(format!("chunk ({cx}, {cz}): section is not a compound"));
             continue;
         };
-        let Some(sy) = sm.get("Y").and_then(NbtValue::as_i32) else {
+        let Some(sy) = sm
+            .get("Y")
+            .and_then(NbtValue::as_i32)
+            .filter(|&y| i8::try_from(y).is_ok())
+        else {
+            scene.warn(format!("chunk ({cx}, {cz}): missing or invalid section Y"));
             continue;
         };
+        if !seen_sections.insert(sy) {
+            scene.warn(format!("chunk ({cx}, {cz}): duplicate section Y={sy}"));
+            continue;
+        }
         let sky_l = sm.get_mut("SkyLight").and_then(NbtValue::take_light_array);
         let blk_l = sm
             .get_mut("BlockLight")
@@ -714,18 +852,30 @@ fn ingest_region_chunk(
         let mut has_non_air = false;
         let mut has_light_block = false;
 
-        if let Some(bs) = sm.get("block_states").and_then(NbtValue::as_compound)
-            && let Some(pal_raw) = bs.get("palette").and_then(NbtValue::as_list)
-            && !pal_raw.is_empty()
-        {
+        let palette = match section_palette(sm, &mut unpacked) {
+            Ok(palette) => palette,
+            Err(err) => {
+                scene.warn(format!(
+                    "chunk ({cx}, {cz}), section Y={sy}: corrupt palette: {err}"
+                ));
+                continue;
+            }
+        };
+        if let Some(pal_raw) = palette {
             pal_ids.resize(pal_raw.len(), 0);
             invisible_lights.resize(pal_raw.len(), 0);
             for (i, p) in pal_raw.iter().enumerate() {
                 let Some(pm) = p.as_compound() else {
-                    continue;
+                    scene.warn(format!("chunk ({cx}, {cz}), section Y={sy}: corrupt palette: entry {i} is not a compound"));
+                    continue 'sections;
                 };
-                let Some(raw_name) = pm.get("Name").and_then(NbtValue::as_str) else {
-                    continue;
+                let Some(raw_name) = pm
+                    .get("Name")
+                    .and_then(NbtValue::as_str)
+                    .filter(|s| !s.is_empty())
+                else {
+                    scene.warn(format!("chunk ({cx}, {cz}), section Y={sy}: corrupt palette: invalid Name in entry {i}"));
+                    continue 'sections;
                 };
                 let full_name = if raw_name.contains(':') {
                     raw_name.to_owned()
@@ -733,11 +883,17 @@ fn ingest_region_chunk(
                     format!("minecraft:{raw_name}")
                 };
                 let mut props = BTreeMap::new();
-                if let Some(pr) = pm.get("Properties").and_then(NbtValue::as_compound) {
-                    for (k, v) in pr {
-                        if let Some(sv) = v.as_str() {
-                            props.insert(k.clone(), sv.to_owned());
-                        }
+                if let Some(properties) = pm.get("Properties") {
+                    let Some(properties) = properties.as_compound() else {
+                        scene.warn(format!("chunk ({cx}, {cz}), section Y={sy}: corrupt palette: invalid Properties in entry {i}"));
+                        continue 'sections;
+                    };
+                    for (key, value) in properties {
+                        let Some(value) = value.as_str() else {
+                            scene.warn(format!("chunk ({cx}, {cz}), section Y={sy}: corrupt palette: non-string property in entry {i}"));
+                            continue 'sections;
+                        };
+                        props.insert(key.clone(), value.to_owned());
                     }
                 }
                 if short_block_name(&full_name) == "light" {
@@ -790,17 +946,10 @@ fn ingest_region_chunk(
                 continue;
             }
 
-            let Some(data) = bs.get("data").and_then(NbtValue::as_long_array) else {
-                continue;
-            };
-            decode_packed_indices(data, pal_ids.len(), 4096, &mut unpacked);
             let mut blocks = Box::new([0u16; 4096]);
             let mut non_empty = false;
             for (i, &pi_u16) in unpacked.iter().enumerate() {
                 let pi = pi_u16 as usize;
-                if pi >= pal_ids.len() {
-                    continue;
-                }
                 if invisible_lights[pi] > 0 && pending_lights.len() < 512 {
                     let (ly, lz, lx) = ((i >> 8) & 15, (i >> 4) & 15, i & 15);
                     pending_lights.push((

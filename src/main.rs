@@ -163,6 +163,9 @@ fn run_oneshot(args: &[String]) -> ExitCode {
         }
     };
     let t_load = t0.elapsed();
+    for warning in &scene.warnings {
+        eprintln!("mc-render: {warning}");
+    }
     let png = match render_png(&scene, assets.as_ref(), cam) {
         Ok(b) => b,
         Err(err) => {

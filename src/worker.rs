@@ -36,6 +36,8 @@ pub struct WorkerResponse {
     pub png_base64: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 pub fn handle_request(
@@ -49,24 +51,26 @@ pub fn handle_request(
             ok: false,
             png_base64: None,
             error: Some("packagePath is required".to_owned()),
+            warnings: Vec::new(),
         };
     }
     let path = Path::new(&req.package_path);
-    match cache
-        .get(path, assets)
-        .and_then(|scene| render_png(&scene, assets, req.camera))
-    {
-        Ok(png) => WorkerResponse {
+    match cache.get(path, assets).and_then(|scene| {
+        render_png(&scene, assets, req.camera).map(|png| (png, scene.warnings.clone()))
+    }) {
+        Ok((png, warnings)) => WorkerResponse {
             id: req.id.clone(),
             ok: true,
             png_base64: Some(STANDARD.encode(png)),
             error: None,
+            warnings,
         },
         Err(err) => WorkerResponse {
             id: req.id.clone(),
             ok: false,
             png_base64: None,
             error: Some(err),
+            warnings: Vec::new(),
         },
     }
 }
@@ -91,6 +95,7 @@ pub fn run_stdio_loop<R: BufRead, W: Write>(
                 ok: false,
                 png_base64: None,
                 error: Some(format!("bad request json: {err}")),
+                warnings: Vec::new(),
             },
         };
         serde_json::to_writer(&mut writer, &resp)?;
