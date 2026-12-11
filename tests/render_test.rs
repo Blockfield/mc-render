@@ -1174,7 +1174,7 @@ fn display_bounds_include_empty_sections_and_chunk_limits_reject_whole_entities(
     assert!(scene.has_data && scene.max_y >= 32 && scene.max_x >= 16);
     assert_eq!(scene.chunks[&(0, 0)].displays.len(), 1);
     assert_eq!(scene.chunks[&(1, 0)].displays.len(), 1);
-    assert!(scene.entity_warnings.is_empty());
+    assert_eq!(scene.entity_warnings.degenerate_displays, 1);
     let camera = Camera {
         x: 16.0,
         y: 32.25,
@@ -1585,6 +1585,38 @@ fn empty_region_files_load_without_warnings() {
     assert_ne!(scene.block_id_at(0, 0, 0), 0, "terrain missing");
     assert!(scene.warnings.is_empty(), "{:?}", scene.warnings);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn air_only_world_and_light_cap_are_reported() {
+    let assets = AssetPack::from_bytes(build_test_assets_zip()).unwrap();
+    let air = TestSection::new(0, vec![("minecraft:air", &[])]);
+    let scene = load_test_world("air_only", &[air], Some(1), &assets);
+    assert!(
+        scene
+            .warnings
+            .iter()
+            .any(|w| w.contains("world has no blocks")),
+        "{:?}",
+        scene.warnings
+    );
+
+    let mut lit = TestSection::new(
+        0,
+        vec![("minecraft:air", &[]), ("minecraft:glowstone", &[])],
+    );
+    for i in 0..600 {
+        lit.set(i % 16, i / 256, (i / 16) % 16, 1);
+    }
+    let scene = load_test_world("light_cap", &[lit], None, &assets);
+    assert!(
+        scene
+            .warnings
+            .iter()
+            .any(|w| w.contains("88 light sources over the 512-per-chunk limit")),
+        "{:?}",
+        scene.warnings
+    );
 }
 
 // ---- Light, translucency, fluids and biome tint (T-567) ----

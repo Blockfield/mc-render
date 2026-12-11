@@ -1457,7 +1457,7 @@ fn intersect_baked_model(
         }
     }
     for t in &m.tris {
-        if let Some(h) = intersect_tri(t, ox, oy, oz, dx, dy, dz, t_min, best.t) {
+        if let Some(h) = intersect_tri(t, ox, oy, oz, dx, dy, dz, t_min, best.t.min(t_max)) {
             best = h;
         }
     }
@@ -2094,7 +2094,58 @@ fn dominant_axis_normal(dx: f64, dy: f64, dz: f64) -> (i32, i32, i32) {
 
 #[cfg(test)]
 mod tests {
-    use super::entity_diffuse;
+    use super::{entity_diffuse, intersect_baked_model};
+    use crate::assets::{BakedModel, BakedTri, TexImage, Texel};
+    use std::sync::Arc;
+
+    #[test]
+    fn obj_triangle_beyond_the_interval_is_not_hit() {
+        let opaque = Texel {
+            r: 200,
+            g: 10,
+            b: 10,
+            a: 255,
+        };
+        let tri = BakedTri {
+            v0: [-1.0, -1.0, 2.0],
+            v1: [3.0, -1.0, 2.0],
+            v2: [-1.0, 3.0, 2.0],
+            uv0: [0.0, 0.0],
+            uv1: [1.0, 0.0],
+            uv2: [0.0, 1.0],
+            n: [0.0, 0.0, -1.0],
+            tex: Some(Arc::new(TexImage {
+                w: 1,
+                h: 1,
+                pix: vec![opaque],
+                has_transparent: false,
+                has_translucent: false,
+            })),
+            tint: [1.0; 3],
+            shade: true,
+            translucent: false,
+            emissive: false,
+        };
+        let m = BakedModel {
+            elements: Vec::new(),
+            tris: vec![tri],
+            invisible: false,
+            full_opaque: false,
+            is_full_cube: false,
+            transparent: false,
+            is_water: false,
+            cull_same_neighbor: false,
+            light_level: 0,
+        };
+        let hit = |t_max| {
+            intersect_baked_model(
+                &m, 0.5, 0.5, 0.0, 0.0, 0.0, 1.0, 1e30, 1e30, 1.0, 0.0, t_max, false, 0, 0, 0, 0,
+            )
+        };
+        // The triangle sits at t=2: inside a 3-long interval, outside a 1.5-long one.
+        assert!(hit(3.0).hit);
+        assert!(!hit(1.5).hit);
+    }
 
     #[test]
     fn display_faces_use_entity_lighting() {
