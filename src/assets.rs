@@ -1412,8 +1412,9 @@ impl AssetPack {
                 continue;
             }
             let mut ink = Vec::with_capacity(w * 16);
-            for byte in bits.as_bytes().chunks_exact(2) {
-                let value = u8::from_str_radix(std::str::from_utf8(byte).unwrap(), 16).unwrap();
+            for byte in bits.as_bytes().as_chunks::<2>().0 {
+                let value =
+                    u8::from_str_radix(std::str::from_utf8(byte.as_slice()).unwrap(), 16).unwrap();
                 ink.extend((0..8).map(|bit| value & (0x80 >> bit) != 0));
             }
             let has_col = |x| (0..16).any(|row| ink[row * w + x]);

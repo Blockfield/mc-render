@@ -1403,7 +1403,7 @@ fn ingest_entity_chunk(
             let tail_nbt = parse_transformation_tail(em.get("transformation"));
             // A zero or nearly zero axis has no stable inverse for ray tracing.
             if tail_nbt.invert().is_none_or(|inv| {
-                inv.0.chunks_exact(4).any(|row| {
+                inv.0.as_chunks::<4>().0.iter().any(|row| {
                     let length_sq = row[..3].iter().map(|v| v * v).sum::<f64>();
                     !length_sq.is_finite() || length_sq >= 1e8
                 })
