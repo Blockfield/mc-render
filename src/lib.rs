@@ -1,4 +1,5 @@
 pub mod assets;
+mod decor;
 pub mod math;
 pub mod nbt;
 pub mod renderer;

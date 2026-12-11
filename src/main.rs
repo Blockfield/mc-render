@@ -162,6 +162,13 @@ fn run_oneshot(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let warnings = scene.entity_warnings;
+    if !warnings.is_empty() {
+        eprintln!(
+            "mc-render: {} skipped entities, {} missing painting textures",
+            warnings.skipped_entities, warnings.missing_painting_textures
+        );
+    }
     let t_load = t0.elapsed();
     for warning in &scene.warnings {
         eprintln!("mc-render: {warning}");

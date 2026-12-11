@@ -31,6 +31,10 @@ Successful responses may include a `warnings` array describing chunks or section
 
 When `--assets` is omitted, `mc-render` probes `MC_RENDER_ASSETS`, `CP_RENDER_ASSETS`, and `/assets/render-assets.zip`.
 
+Item frames, paintings and posed armor stands are rendered from entity chunks. For painting artwork, include the `assets/<namespace>/textures/painting/` textures in the asset pack, with `data/<namespace>/painting_variant/` definitions for custom variant sizes. Frames with a filled map use the item sprite.
+
+A worker response may include `entityWarnings` with counts of skipped entities and missing painting textures.
+
 ### One-shot CLI render
 
 ```bash

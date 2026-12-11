@@ -16,6 +16,7 @@ use crate::assets::{
     FACE_UP, FACE_WEST, SignGeometry, TexImage, Texel, block_light_level, is_air_or_invisible,
     is_leaves_name, short_block_name,
 };
+use crate::decor::Decoration;
 use crate::math::{Aabb, Affine3x4, Mat3, floor_div16};
 use crate::nbt::{
     MAX_EXTERNAL_BYTES, MAX_REGION_BYTES, MAX_SCENE_NBT, NbtBudget, NbtValue,
@@ -113,7 +114,21 @@ pub struct ChunkData {
     pub max_section_y: i32,
 }
 
+#[derive(Debug, Default, Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EntityWarnings {
+    pub skipped_entities: usize,
+    pub missing_painting_textures: usize,
+}
+
+impl EntityWarnings {
+    pub fn is_empty(&self) -> bool {
+        self.skipped_entities == 0 && self.missing_painting_textures == 0
+    }
+}
+
 pub struct WorldScene {
+    pub entity_warnings: EntityWarnings,
     pub defs: Vec<BlockDef>,
     def_index: FxHashMap<String, u16>,
     pub chunks: FxHashMap<(i32, i32), ChunkData>,
@@ -132,6 +147,7 @@ pub struct WorldScene {
 impl WorldScene {
     fn new() -> Self {
         Self {
+            entity_warnings: EntityWarnings::default(),
             defs: vec![BlockDef {
                 name: "air".to_owned(),
                 model: None,
@@ -1184,13 +1200,47 @@ fn ingest_entity_chunk(
         };
         for item in list {
             let Some(em) = item.as_compound() else {
+                scene.entity_warnings.skipped_entities += 1;
                 continue;
             };
             let Some(eid) = em.get("id").and_then(NbtValue::as_str) else {
+                scene.entity_warnings.skipped_entities += 1;
                 continue;
             };
             let kind = short_block_name(eid);
             if !matches!(kind, "block_display" | "item_display" | "text_display") {
+                if let Some(decor) = Decoration::bake(kind, em, assets) {
+                    let (x, y, z) = decor.transform.apply_point(0.0, 0.0, 0.0);
+                    if let Some(bounds) = push_display(
+                        scene,
+                        &decor.transform,
+                        Affine3x4::IDENTITY,
+                        Affine3x4::IDENTITY,
+                        Some(Arc::new(decor.model)),
+                        Texel::default(),
+                        None,
+                        0,
+                        [x, y, z],
+                        0.0,
+                        0.0,
+                        false,
+                    ) {
+                        for (x, y, z) in [
+                            (bounds.min_x, bounds.min_y, bounds.min_z),
+                            (bounds.max_x, bounds.max_y, bounds.max_z),
+                        ] {
+                            scene.update_bounds(
+                                floor_div16(x.floor() as i32),
+                                floor_div16(y.floor() as i32),
+                                floor_div16(z.floor() as i32),
+                            );
+                        }
+                        scene.entity_warnings.missing_painting_textures +=
+                            usize::from(decor.missing_painting_texture);
+                        continue;
+                    }
+                }
+                scene.entity_warnings.skipped_entities += 1;
                 continue;
             }
             let Some(pos) = em.get("Pos").and_then(NbtValue::as_list) else {
@@ -1483,12 +1533,10 @@ fn push_display(
     yaw: f64,
     pitch: f64,
     see_through: bool,
-) {
+) -> Option<Aabb> {
     let tail = tail_nbt.mul(&extra);
     let fwd = base.mul(&tail);
-    let Some(inv) = fwd.invert() else {
-        return;
-    };
+    let inv = fwd.invert()?;
     let local_bounds = match &model {
         Some(m) if !m.elements.is_empty() => m
             .elements
@@ -1502,7 +1550,7 @@ fn push_display(
         || world_fixed.max_y - world_fixed.min_y > 32.0
         || world_fixed.max_z - world_fixed.min_z > 32.0
     {
-        return;
+        return None;
     }
     // Billboards rotate about the anchor per shot: bound the whole sphere.
     let bounds = if billboard == 0 {
@@ -1553,17 +1601,21 @@ fn push_display(
     let c_max_x = floor_div16(bounds.max_x.floor() as i32);
     let c_min_z = floor_div16(bounds.min_z.floor() as i32);
     let c_max_z = floor_div16(bounds.max_z.floor() as i32);
+    let mut stored = false;
     for dcz in c_min_z..=c_max_z {
         for dcx in c_min_x..=c_max_x {
             let ch = scene.chunks.entry((dcx, dcz)).or_default();
             if ch.displays.len() < 512 {
                 ch.displays.push(de.clone());
+                stored = true;
             }
         }
     }
     if see_through && scene.overlays.len() < 512 {
         scene.overlays.push(de);
+        stored = true;
     }
+    stored.then_some(bounds)
 }
 
 /// Bakes a `text_display` entity: vanilla font shaping at 1/40 block per font

@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::assets::AssetPack;
 use crate::renderer::{Camera, render_png};
-use crate::world::SceneCache;
+use crate::world::{EntityWarnings, SceneCache};
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -30,6 +30,8 @@ pub struct WorkerRequest {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkerResponse {
+    #[serde(skip_serializing_if = "EntityWarnings::is_empty")]
+    pub entity_warnings: EntityWarnings,
     pub id: String,
     pub ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -47,6 +49,7 @@ pub fn handle_request(
 ) -> WorkerResponse {
     if req.package_path.trim().is_empty() {
         return WorkerResponse {
+            entity_warnings: EntityWarnings::default(),
             id: req.id.clone(),
             ok: false,
             png_base64: None,
@@ -56,9 +59,11 @@ pub fn handle_request(
     }
     let path = Path::new(&req.package_path);
     match cache.get(path, assets).and_then(|scene| {
-        render_png(&scene, assets, req.camera).map(|png| (png, scene.warnings.clone()))
+        render_png(&scene, assets, req.camera)
+            .map(|png| (png, scene.warnings.clone(), scene.entity_warnings))
     }) {
-        Ok((png, warnings)) => WorkerResponse {
+        Ok((png, warnings, entity_warnings)) => WorkerResponse {
+            entity_warnings,
             id: req.id.clone(),
             ok: true,
             png_base64: Some(STANDARD.encode(png)),
@@ -66,6 +71,7 @@ pub fn handle_request(
             warnings,
         },
         Err(err) => WorkerResponse {
+            entity_warnings: EntityWarnings::default(),
             id: req.id.clone(),
             ok: false,
             png_base64: None,
@@ -91,6 +97,7 @@ pub fn run_stdio_loop<R: BufRead, W: Write>(
         let resp = match serde_json::from_str::<WorkerRequest>(trimmed) {
             Ok(req) => handle_request(&req, &cache, assets),
             Err(err) => WorkerResponse {
+                entity_warnings: EntityWarnings::default(),
                 id: String::new(),
                 ok: false,
                 png_base64: None,
