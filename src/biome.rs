@@ -83,6 +83,57 @@ pub fn biome_colors(id: &str) -> BiomeColors {
     }
 }
 
+/// Temperature and downfall of a biome id (`minecraft:desert` or a bare name),
+/// mirroring the vanilla biome JSONs. Feeds the `colormap/*.png` lookup; unknown
+/// biomes (datapack, mod) read as plains. Values are clamped to 0..=1 at lookup.
+pub fn biome_climate(id: &str) -> (f32, f32) {
+    let name = id.rsplit_once(':').map_or(id, |(_, n)| n);
+    match name {
+        "plains" | "sunflower_plains" | "beach" => (0.8, 0.4),
+        "mushroom_fields" => (0.9, 1.0),
+        "forest" | "flower_forest" | "dark_forest" => (0.7, 0.8),
+        "birch_forest" | "old_growth_birch_forest" => (0.6, 0.6),
+        "taiga" | "old_growth_spruce_taiga" => (0.25, 0.8),
+        "old_growth_pine_taiga" => (0.3, 0.8),
+        "snowy_taiga" => (-0.5, 0.4),
+        "snowy_plains" | "ice_spikes" => (0.0, 0.5),
+        "snowy_beach" => (0.05, 0.3),
+        "snowy_slopes" => (-0.3, 0.9),
+        "grove" => (-0.2, 0.8),
+        "frozen_peaks" | "jagged_peaks" => (-0.7, 0.9),
+        "desert" | "badlands" | "eroded_badlands" | "wooded_badlands" => (2.0, 0.0),
+        "savanna" | "savanna_plateau" | "windswept_savanna" => (2.0, 0.0),
+        "jungle" | "bamboo_jungle" => (0.95, 0.9),
+        "sparse_jungle" => (0.95, 0.8),
+        "swamp" => (0.8, 0.9),
+        "mangrove_swamp" => (0.8, 0.9),
+        "windswept_hills" | "windswept_gravelly_hills" | "windswept_forest" => (0.2, 0.3),
+        "stony_peaks" => (1.0, 0.3),
+        "meadow" => (0.5, 0.8),
+        "cherry_grove" => (0.5, 0.8),
+        "pale_garden" => (0.9, 0.4),
+        "stony_shore" => (0.2, 0.3),
+        "nether_wastes" | "soul_sand_valley" | "crimson_forest" | "warped_forest"
+        | "basalt_deltas" => (2.0, 0.0),
+        _ => (0.8, 0.4),
+    }
+}
+
+/// Biomes whose vanilla grass/foliage colour is a fixed override or a modifier
+/// (badlands, swamps, dark forest): keep the hardcoded colours, not the colormap.
+pub fn has_fixed_tint(id: &str) -> bool {
+    let name = id.rsplit_once(':').map_or(id, |(_, n)| n);
+    matches!(
+        name,
+        "badlands"
+            | "eroded_badlands"
+            | "wooded_badlands"
+            | "swamp"
+            | "mangrove_swamp"
+            | "dark_forest"
+    )
+}
+
 /// Redstone wire colour for a `power` of 0..=15 (vanilla `RedStoneWireBlock.getColorForPower`).
 pub fn redstone_color(power: u8) -> [f32; 3] {
     let f = f32::from(power.min(15)) / 15.0;
@@ -111,6 +162,21 @@ mod tests {
         assert_ne!(biome_colors("minecraft:desert").grass, PLAINS.grass);
         assert_ne!(biome_colors("swamp").water, PLAINS.water);
         assert_eq!(biome_colors("modpack:strange").grass, PLAINS.grass);
+    }
+
+    #[test]
+    fn fixed_tint_biomes_skip_the_colormap() {
+        assert!(has_fixed_tint("minecraft:swamp") && has_fixed_tint("badlands"));
+        assert!(!has_fixed_tint("minecraft:plains"));
+        assert_eq!(biome_climate("minecraft:savanna"), (2.0, 0.0));
+        assert_eq!(biome_climate("meadow"), (0.5, 0.8));
+    }
+
+    #[test]
+    fn biome_climate_covers_the_tinted_biomes() {
+        assert_eq!(biome_climate("minecraft:plains"), (0.8, 0.4));
+        assert_eq!(biome_climate("desert"), (2.0, 0.0));
+        assert_eq!(biome_climate("modpack:strange"), (0.8, 0.4));
     }
 
     #[test]
