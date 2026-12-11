@@ -13,6 +13,7 @@ use crate::world::{BlockDef, DisplayEntity, WorldScene, normal_to_face};
 
 const MAX_RAY_DIST: f64 = 256.0;
 const MAX_RAY_STEPS: usize = 450;
+const MAX_OVERLAY_LAYERS: usize = 8;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct Camera {
@@ -254,6 +255,15 @@ pub fn render_png_env(
     camera: Camera,
     env: Environment,
 ) -> Result<Vec<u8>, String> {
+    render_png_with_overlay_warnings(scene, assets, camera, env).map(|(png, _)| png)
+}
+
+pub(crate) fn render_png_with_overlay_warnings(
+    scene: &WorldScene,
+    assets: Option<&AssetPack>,
+    camera: Camera,
+    env: Environment,
+) -> Result<(Vec<u8>, usize), String> {
     let cam = camera.normalized();
     let w = cam.width as usize;
     let h = cam.height as usize;
@@ -274,33 +284,44 @@ pub fn render_png_env(
         &timed_lut
     };
 
+    let sample = |u, v, dropped: &mut usize| {
+        let (dx, dy, dz) = cb.ray_dir(u, v);
+        trace_ray(
+            scene, &sky, lut, cam_rot, cb.ox, cb.oy, cb.oz, dx, dy, dz, dropped,
+        )
+    };
+
     // Pass 1: primary pixel-center rays in parallel across scanlines.
     let mut colors = vec![Rgb::default(); w * h];
     let mut metas = vec![RayMeta::default(); w * h];
 
-    colors
+    let primary_drops: usize = colors
         .par_chunks_mut(w)
         .zip(metas.par_chunks_mut(w))
         .enumerate()
-        .for_each(|(py, (col_row, meta_row))| {
+        .map(|(py, (col_row, meta_row))| {
             let v = 1.0 - 2.0 * (py as f64 + 0.5) / h as f64;
+            let mut dropped = 0;
             for px in 0..w {
                 let u = 2.0 * (px as f64 + 0.5) / w as f64 - 1.0;
-                let (dx, dy, dz) = cb.ray_dir(u, v);
-                let (c, m) = trace_ray(scene, &sky, lut, cam_rot, cb.ox, cb.oy, cb.oz, dx, dy, dz);
+                let (c, m) = sample(u, v, &mut dropped);
                 col_row[px] = c;
                 meta_row[px] = m;
             }
-        });
+            dropped
+        })
+        .sum();
 
     // Pass 2: adaptive 2x2 supersampling on geometric / luminance edges, writing RGB8 directly.
     let mut rgba = vec![0u8; w * h * 3];
     const OFFSETS: [(f64, f64); 3] = [(-0.25, -0.25), (0.25, -0.25), (-0.25, 0.25)];
 
-    rgba.par_chunks_mut(w * 3)
+    let aa_drops: usize = rgba
+        .par_chunks_mut(w * 3)
         .enumerate()
-        .for_each(|(py, out_row)| {
+        .map(|(py, out_row)| {
             let row_off = py * w;
+            let mut dropped = 0;
             for px in 0..w {
                 let idx = row_off + px;
                 let mut c = colors[idx];
@@ -311,9 +332,7 @@ pub fn render_png_env(
                     for &(ox, oy) in &OFFSETS {
                         let u = 2.0 * (px as f64 + 0.5 + ox) / w as f64 - 1.0;
                         let v = 1.0 - 2.0 * (py as f64 + 0.5 + oy) / h as f64;
-                        let (dx, dy, dz) = cb.ray_dir(u, v);
-                        let (sc, _) =
-                            trace_ray(scene, &sky, lut, cam_rot, cb.ox, cb.oy, cb.oz, dx, dy, dz);
+                        let (sc, _) = sample(u, v, &mut dropped);
                         r += sc.r;
                         g += sc.g;
                         b += sc.b;
@@ -325,7 +344,9 @@ pub fn render_png_env(
                 out_row[p + 1] = to_u8(c.g);
                 out_row[p + 2] = to_u8(c.b);
             }
-        });
+            dropped
+        })
+        .sum();
 
     let mut out = Vec::with_capacity(w * h / 2);
     {
@@ -338,7 +359,7 @@ pub fn render_png_env(
             .write_image_data(&rgba)
             .map_err(|e| format!("png encode: {e}"))?;
     }
-    Ok(out)
+    Ok((out, primary_drops + aa_drops))
 }
 
 #[inline]
@@ -386,9 +407,6 @@ fn is_edge_pixel(
     false
 }
 
-/// A see-through overlay intersection: (t, hit, brightness override).
-type OverlayHit = (f64, ModelHit, Option<(u8, u8)>);
-
 #[derive(Debug, Clone, Copy, Default)]
 struct ModelHit {
     hit: bool,
@@ -430,6 +448,7 @@ fn trace_ray(
     dx: f64,
     dy: f64,
     dz: f64,
+    overlay_layers_dropped: &mut usize,
 ) -> (Rgb, RayMeta) {
     let sky = eval_sky(sky_ctx, ox, oy, oz, dx, dy, dz);
     if !w.has_data {
@@ -779,9 +798,9 @@ fn trace_ray(
         accum.g += transmittance * sky.g;
         accum.b += transmittance * sky.b;
     }
-    // See-through text displays ignore depth: nearest-wins blend over the frame.
     if !w.overlays.is_empty() {
-        let mut hits: Vec<OverlayHit> = Vec::new();
+        let mut hits = [(ModelHit::default(), None); MAX_OVERLAY_LAYERS];
+        let mut len = 0;
         for de in &w.overlays {
             if !de
                 .bounds
@@ -790,12 +809,25 @@ fn trace_ray(
                 continue;
             }
             let h = intersect_display(de, cam_rot, ox, oy, oz, dx, dy, dz, 0.0, t_end);
-            if h.hit {
-                hits.push((h.t, h, de.brightness_override));
+            if !h.hit {
+                continue;
             }
+            // Keep the nearest layers. Equal-depth layers paint in scene order.
+            let index = hits[..len].partition_point(|(other, _)| other.t < h.t);
+            if len == MAX_OVERLAY_LAYERS {
+                *overlay_layers_dropped += 1;
+                if index == len {
+                    continue;
+                }
+            } else {
+                len += 1;
+            }
+            hits.copy_within(index..len - 1, index + 1);
+            hits[index] = (h, de.brightness_override);
         }
-        hits.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-        for (_, h, bright) in hits {
+
+        // See-through text ignores world depth. Composite far to near over the frame.
+        for (h, bright) in hits[..len].iter().rev() {
             let hx = ox + dx * h.t;
             let hy = oy + dy * h.t;
             let hz = oz + dz * h.t;
@@ -805,9 +837,9 @@ fn trace_ray(
                 hx.floor() as i32,
                 hy.floor() as i32,
                 hz.floor() as i32,
-                &h,
+                h,
                 false,
-                bright,
+                *bright,
                 hx,
                 hy,
                 hz,
@@ -818,9 +850,7 @@ fn trace_ray(
             } else {
                 1.0
             };
-            accum.r = col.r * alpha + accum.r * (1.0 - alpha);
-            accum.g = col.g * alpha + accum.g * (1.0 - alpha);
-            accum.b = col.b * alpha + accum.b * (1.0 - alpha);
+            accum = accum.lerp(col, alpha);
         }
     }
     (accum, first_meta)

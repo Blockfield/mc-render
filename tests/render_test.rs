@@ -1153,6 +1153,88 @@ fn write_display_entities(path: &std::path::Path, count: i32, write: impl FnOnce
 }
 
 #[test]
+fn see_through_text_blends_nearest_layers_by_depth() {
+    let assets = AssetPack::from_bytes(build_display_assets_zip()).unwrap();
+    let path =
+        std::env::temp_dir().join(format!("mc_render_overlay_layers_{}", std::process::id()));
+    let camera = cam(8.0, 6.2, 13.0, 180.0, 0.0, 45.0, 64);
+    let render = |layers: &[(f64, u32)]| {
+        write_display_entities(&path, layers.len() as i32, |nbt| {
+            for &(z, background) in layers {
+                nbt_tag_string(nbt, "id", "minecraft:text_display");
+                nbt_doubles(nbt, "Pos", &[8.0, 6.0, z]);
+                nbt_tag_byte(nbt, "see_through", 1);
+                nbt_tag_string(nbt, "text", r#"{"text":"A"}"#);
+                nbt_tag_byte(nbt, "text_opacity", 0);
+                nbt_tag_int(nbt, "background", background as i32);
+                nbt.push(0);
+            }
+        });
+        let request = serde_json::json!({"id":"layers", "packagePath": path, "camera": camera});
+        let mut output = Vec::new();
+        run_stdio_loop(
+            Cursor::new(format!("{request}\n")),
+            &mut output,
+            Some(&assets),
+        )
+        .unwrap();
+        let response: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(response["ok"], true, "{response}");
+        let png = STANDARD
+            .decode(response["pngBase64"].as_str().unwrap())
+            .unwrap();
+        (
+            png,
+            response["entityWarnings"]["overlayLayersDropped"]
+                .as_u64()
+                .unwrap_or(0),
+        )
+    };
+    let front = (8.0, 0x80ff0000);
+    let back = (7.0, 0x8000ff00);
+    let (pair, dropped) = render(&[front, back]);
+    assert_eq!(dropped, 0);
+    assert_eq!(
+        pair,
+        render(&[back, front]).0,
+        "NBT order must not affect depth order"
+    );
+    let [r, g, _] = center_pixel(&pair);
+    assert!(r > g, "nearer red must blend over green");
+    assert!(
+        g > center_pixel(&render(&[front]).0)[1],
+        "farther green must contribute"
+    );
+    assert!(
+        r > center_pixel(&render(&[back]).0)[0],
+        "nearer red must contribute"
+    );
+
+    let nearest = [
+        front,
+        back,
+        (6.0, 0x20000000),
+        (5.0, 0x20000000),
+        (4.0, 0x20000000),
+        (3.0, 0x20000000),
+        (2.0, 0x20000000),
+        (1.0, 0x20000000),
+    ];
+    let (eight, dropped) = render(&nearest);
+    assert_eq!(dropped, 0);
+    let mut crowded = vec![(0.5, 0xff0000ff)];
+    crowded.extend(nearest);
+    let (nine, dropped) = render(&crowded);
+    assert!(dropped > 0, "overflow must be reported by the worker");
+    assert_eq!(
+        center_pixel(&eight),
+        center_pixel(&nine),
+        "the farthest layer must be dropped"
+    );
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
 fn display_bounds_include_empty_sections_and_chunk_limits_reject_whole_entities() {
     let assets = AssetPack::from_bytes(build_test_assets_zip()).unwrap();
     let path =

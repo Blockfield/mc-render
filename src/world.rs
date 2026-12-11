@@ -181,6 +181,8 @@ pub struct EntityWarnings {
     #[serde(skip_serializing_if = "is_zero")]
     pub display_limit_exceeded: usize,
     #[serde(skip_serializing_if = "is_zero")]
+    pub overlay_layers_dropped: usize,
+    #[serde(skip_serializing_if = "is_zero")]
     pub ignored_custom_model_data: usize,
     #[serde(skip_serializing_if = "is_zero")]
     pub unsupported_item_components: usize,
@@ -198,6 +200,7 @@ impl EntityWarnings {
         self.skipped_entities == 0
             && self.missing_painting_textures == 0
             && self.display_limit_exceeded == 0
+            && self.overlay_layers_dropped == 0
             && self.ignored_custom_model_data == 0
             && self.unsupported_item_components == 0
             && self.degenerate_displays == 0

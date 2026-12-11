@@ -14,7 +14,7 @@ use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 
 use crate::assets::AssetPack;
-use crate::renderer::{Camera, render_png_env};
+use crate::renderer::{Camera, render_png_with_overlay_warnings};
 use crate::sky::Environment;
 use crate::world::{EntityWarnings, SceneCache};
 
@@ -92,8 +92,13 @@ pub fn handle_request(
     }
     let path = Path::new(&req.package_path);
     match cache.get(path, assets).and_then(|scene| {
-        render_png_env(&scene, assets, req.camera, req.env)
-            .map(|png| (png, scene.warnings.clone(), scene.entity_warnings))
+        let (png, overlay_layers_dropped) =
+            render_png_with_overlay_warnings(&scene, assets, req.camera, req.env)?;
+        let entity_warnings = EntityWarnings {
+            overlay_layers_dropped,
+            ..scene.entity_warnings
+        };
+        Ok((png, scene.warnings.clone(), entity_warnings))
     }) {
         Ok((png, warnings, entity_warnings)) => WorkerResponse {
             entity_warnings,
