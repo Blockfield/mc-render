@@ -584,16 +584,13 @@ fn trace_ray(
             let mut n_voxel = 0usize;
             if id != 0 && !ch.replaced_blocks.contains(&(vx, vy, vz)) {
                 let def = &w.defs[id as usize];
-                let cull_mask = if def.cull_same_neighbor {
-                    compute_cull_mask(w, vx, vy, vz, id, def.is_water)
-                } else {
-                    0
-                };
-                if cull_mask != 0x3f {
+                let model = def.model_at(vx, vy, vz);
+                let cull_mask = block_cull_mask(w, def, model, vx, vy, vz, id);
+                if cull_mask & 0x3f != 0x3f {
                     let lox = ox - f64::from(vx);
                     let loy = oy - f64::from(vy);
                     let loz = oz - f64::from(vz);
-                    let model_hit = match &def.model {
+                    let model_hit = match model {
                         Some(m) => {
                             if m.is_water && w.defs[w.block_id_at(vx, vy + 1, vz) as usize].is_water
                             {
@@ -608,7 +605,7 @@ fn trace_ray(
                                 )
                             }
                         }
-                        None if !def.fluid_only => intersect_fallback_cube(
+                        None if !def.fluid_only && !def.first_invisible => intersect_fallback_cube(
                             def, lox, loy, loz, dx, dy, dz, t_cur, enter_nx, enter_ny, enter_nz,
                             cull_mask,
                         ),
@@ -649,17 +646,13 @@ fn trace_ray(
                         continue;
                     }
                     let ndef = &w.defs[nid as usize];
-                    let Some(nm) = ndef.model.as_ref() else {
+                    let Some(nm) = ndef.model_at(bx, by, bz) else {
                         continue;
                     };
                     if nm.invisible {
                         continue;
                     }
-                    let nmask = if ndef.cull_same_neighbor {
-                        compute_cull_mask(w, bx, by, bz, nid, ndef.is_water)
-                    } else {
-                        0
-                    };
+                    let nmask = block_cull_mask(w, ndef, Some(nm), bx, by, bz, nid);
                     let h = intersect_baked_model(
                         nm,
                         ox - f64::from(bx),
@@ -868,6 +861,55 @@ fn trace_ray(
     (accum, first_meta)
 }
 
+/// Faces of the block at `(vx, vy, vz)` that are not drawn: low six bits hide whole
+/// faces by direction (same-block neighbours of translucent blocks), the next six
+/// bits mark directions with a full opaque neighbour, which hide faces whose
+/// `cullface` points there.
+#[inline]
+fn block_cull_mask(
+    w: &WorldScene,
+    def: &BlockDef,
+    model: Option<&std::sync::Arc<crate::assets::BakedModel>>,
+    vx: i32,
+    vy: i32,
+    vz: i32,
+    id: u16,
+) -> u16 {
+    let mut mask = if def.cull_same_neighbor {
+        u16::from(compute_cull_mask(w, vx, vy, vz, id, def.is_water))
+    } else {
+        0
+    };
+    if let Some(dirs) = model.map(|m| m.cullface_dirs).filter(|&d| d != 0) {
+        mask |= opaque_neighbor_mask(w, vx, vy, vz, dirs) << 6;
+    }
+    mask
+}
+
+/// Bit per direction (`FACE_*`) whose neighbouring cell is a full opaque block,
+/// restricted to `dirs`.
+#[inline]
+fn opaque_neighbor_mask(w: &WorldScene, vx: i32, vy: i32, vz: i32, dirs: u8) -> u16 {
+    const DIRS: [(i32, i32, i32); 6] = [
+        (0, -1, 0),
+        (0, 1, 0),
+        (0, 0, -1),
+        (0, 0, 1),
+        (-1, 0, 0),
+        (1, 0, 0),
+    ];
+    let mut mask = 0;
+    for (bit, (dx, dy, dz)) in DIRS.into_iter().enumerate() {
+        if (dirs & (1 << bit)) == 0 {
+            continue;
+        }
+        if w.is_opaque_at(vx + dx, vy + dy, vz + dz) {
+            mask |= 1 << bit;
+        }
+    }
+    mask
+}
+
 #[inline]
 fn compute_cull_mask(w: &WorldScene, vx: i32, vy: i32, vz: i32, id: u16, is_water: bool) -> u8 {
     let same = |nx: i32, ny: i32, nz: i32| -> bool {
@@ -894,6 +936,13 @@ fn compute_cull_mask(w: &WorldScene, vx: i32, vy: i32, vz: i32, id: u16, is_wate
         mask |= 1 << 5; // FACE_EAST
     }
     mask
+}
+
+/// The face's `cullface` direction has a full opaque neighbour.
+#[inline]
+fn face_culled(f: &crate::assets::BakedFace, cull_mask: u16) -> bool {
+    f.cullface
+        .is_some_and(|dir| cull_mask & (1 << (6 + u16::from(dir))) != 0)
 }
 
 #[inline]
@@ -926,7 +975,7 @@ fn intersect_full_water(
     enter_nx: i32,
     enter_ny: i32,
     enter_nz: i32,
-    cull_mask: u8,
+    cull_mask: u16,
 ) -> ModelHit {
     let (nx, ny, nz) = if enter_nx == 0 && enter_ny == 0 && enter_nz == 0 {
         dominant_axis_normal(-dx, -dy, -dz)
@@ -1167,7 +1216,7 @@ fn intersect_fallback_cube(
     enter_nx: i32,
     enter_ny: i32,
     enter_nz: i32,
-    cull_mask: u8,
+    cull_mask: u16,
 ) -> ModelHit {
     let (nx, ny, nz) = if enter_nx == 0 && enter_ny == 0 && enter_nz == 0 {
         dominant_axis_normal(-dx, -dy, -dz)
@@ -1413,7 +1462,7 @@ fn intersect_baked_model(
     enter_nx: i32,
     enter_ny: i32,
     enter_nz: i32,
-    cull_mask: u8,
+    cull_mask: u16,
 ) -> ModelHit {
     if fast_cube && m.is_full_cube {
         let e = &m.elements[0];
@@ -1427,7 +1476,7 @@ fn intersect_baked_model(
             return ModelHit::default();
         }
         let f = &e.faces[fi];
-        if !f.present {
+        if !f.present || face_culled(f, cull_mask) {
             return ModelHit::default();
         }
         let (lx, ly, lz) = (ox + dx * t_min, oy + dy * t_min, oz + dz * t_min);
@@ -1623,7 +1672,7 @@ fn intersect_element_faces(
     inv_z: f64,
     t_min: f64,
     t_max: f64,
-    cull_mask: u8,
+    cull_mask: u16,
 ) -> ModelHit {
     let b = &e.box_aabb;
     let tx1 = (b.min_x - ox) * inv_x;
@@ -1685,7 +1734,7 @@ fn intersect_element_faces(
             return None;
         }
         let f = &e.faces[fi];
-        if !f.present {
+        if !f.present || face_culled(f, cull_mask) {
             return None;
         }
         let (lx, ly, lz) = (ox + dx * t, oy + dy * t, oz + dz * t);
@@ -2207,6 +2256,8 @@ mod tests {
             transparent: false,
             is_water: false,
             cull_same_neighbor: false,
+            cullface_dirs: 0,
+            fusion_unresolved: false,
             light_level: 0,
         };
         let hit = |t_max| {

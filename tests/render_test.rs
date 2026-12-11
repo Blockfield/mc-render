@@ -3296,6 +3296,44 @@ fn make_bidi_font_png() -> Vec<u8> {
     out
 }
 
+// --- weighted variants, multipart negation, fusion models, cullface ---
+
+const CUBE_ALL: &str = r##"{"elements":[{"from":[0,0,0],"to":[16,16,16],"faces":{
+    "down":{"texture":"#all"},"up":{"texture":"#all"},"north":{"texture":"#all"},
+    "south":{"texture":"#all"},"west":{"texture":"#all"},"east":{"texture":"#all"}}}]}"##;
+
+fn zip_of(files: &[(&str, Vec<u8>)]) -> Vec<u8> {
+    let mut buf = Cursor::new(Vec::new());
+    let mut zw = ZipWriter::new(&mut buf);
+    for (name, data) in files {
+        zw.start_file(*name, SimpleFileOptions::default()).unwrap();
+        zw.write_all(data).unwrap();
+    }
+    zw.finish().unwrap();
+    buf.into_inner()
+}
+
+/// PNG of `tiles` square 16x16 tiles side by side, each one solid colour.
+fn make_strip_png(tiles: &[[u8; 3]]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let width = 16 * tiles.len() as u32;
+    let mut enc = png::Encoder::new(&mut out, width, 16);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    let mut w = enc.write_header().unwrap();
+    let mut data = Vec::new();
+    for _ in 0..16 {
+        for [r, g, b] in tiles {
+            for _ in 0..16 {
+                data.extend_from_slice(&[*r, *g, *b, 255]);
+            }
+        }
+    }
+    w.write_image_data(&data).unwrap();
+    drop(w);
+    out
+}
+
 fn build_bidi_assets_zip() -> Vec<u8> {
     let mut buf = Cursor::new(Vec::new());
     let mut zw = ZipWriter::new(&mut buf);
@@ -3617,4 +3655,362 @@ fn glow_color_override_is_counted_not_drawn() {
         "Glowing + glow_color_override is counted (never drawn, like vanilla text)"
     );
     std::fs::remove_dir_all(path).unwrap();
+}
+
+fn cube_model(texture: &str) -> Vec<u8> {
+    format!(r#"{{"parent":"minecraft:block/cube_all","textures":{{"all":"{texture}"}}}}"#)
+        .into_bytes()
+}
+
+/// World with one section (Y=4, blocks y = 64..79) holding `blocks` as
+/// `(x, y, z, palette index)`; palette index 0 must be air.
+fn write_blocks_world(
+    path: &std::path::Path,
+    palette: &[&str],
+    blocks: &[(usize, usize, usize, u16)],
+) {
+    let mut nbt = Vec::new();
+    nbt_tag_header(&mut nbt, 10, "");
+    nbt_tag_header(&mut nbt, 9, "sections");
+    nbt.push(10);
+    nbt.extend_from_slice(&1i32.to_be_bytes());
+    nbt_tag_header(&mut nbt, 1, "Y");
+    nbt.push(4);
+    nbt_tag_header(&mut nbt, 10, "block_states");
+    nbt_tag_header(&mut nbt, 9, "palette");
+    nbt.push(10);
+    nbt.extend_from_slice(&(palette.len() as i32).to_be_bytes());
+    for name in palette {
+        nbt_tag_header(&mut nbt, 8, "Name");
+        nbt_write_str(&mut nbt, name);
+        nbt.push(0);
+    }
+    let mut cells = [0u16; 4096];
+    for &(x, y, z, id) in blocks {
+        cells[(y << 8) | (z << 4) | x] = id;
+    }
+    nbt_tag_header(&mut nbt, 12, "data");
+    nbt.extend_from_slice(&256i32.to_be_bytes());
+    for chunk in cells.as_chunks::<16>().0 {
+        let mut word = 0u64;
+        for (k, &v) in chunk.iter().enumerate() {
+            word |= (u64::from(v) & 0xf) << (k * 4);
+        }
+        nbt.extend_from_slice(&(word as i64).to_be_bytes());
+    }
+    nbt.push(0); // block_states
+    nbt.push(0); // section
+    nbt.push(0); // root
+    let file = std::fs::File::create(path).unwrap();
+    let mut zw = ZipWriter::new(file);
+    zw.start_file("world/region/r.0.0.mca", SimpleFileOptions::default())
+        .unwrap();
+    zw.write_all(&make_single_chunk_mca(&nbt)).unwrap();
+    zw.finish().unwrap();
+}
+
+fn temp_world(name: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("mc_render_{name}_{}.zip", std::process::id()))
+}
+
+fn face_colour(model: &mc_render::assets::BakedModel, face: usize) -> [u8; 3] {
+    let texel = model.elements[0].faces[face].tex.as_ref().unwrap().pix[0];
+    [texel.r, texel.g, texel.b]
+}
+
+#[test]
+fn weighted_variants_differ_by_position_and_stay_deterministic() {
+    let assets = AssetPack::from_bytes(zip_of(&[
+        (
+            "assets/minecraft/blockstates/wobble.json",
+            br#"{"variants":{"":[
+                {"model":"minecraft:block/wobble_red"},
+                {"model":"minecraft:block/wobble_blue"}]}}"#
+                .to_vec(),
+        ),
+        (
+            "assets/minecraft/models/block/cube_all.json",
+            CUBE_ALL.as_bytes().to_vec(),
+        ),
+        (
+            "assets/minecraft/models/block/wobble_red.json",
+            cube_model("minecraft:block/red"),
+        ),
+        (
+            "assets/minecraft/models/block/wobble_blue.json",
+            cube_model("minecraft:block/blue"),
+        ),
+        (
+            "assets/minecraft/textures/block/red.png",
+            make_solid_png(200, 20, 20, 255),
+        ),
+        (
+            "assets/minecraft/textures/block/blue.png",
+            make_solid_png(20, 20, 200, 255),
+        ),
+    ]))
+    .unwrap();
+    let path = temp_world("weighted_variants");
+    let mut blocks = Vec::new();
+    for z in 0..16 {
+        for x in 0..16 {
+            blocks.push((x, 0, z, 1));
+        }
+    }
+    write_blocks_world(&path, &["minecraft:air", "minecraft:wobble"], &blocks);
+
+    // The variant is picked at render time from the block position, so all blocks
+    // share one def: look at pixels instead, straight down at the whole floor.
+    let shot = || {
+        let scene = load_world(&path, Some(&assets)).unwrap();
+        render_png(
+            &scene,
+            Some(&assets),
+            Camera {
+                x: 8.0,
+                y: 104.0,
+                z: 8.0,
+                yaw: 0.0,
+                pitch: 90.0,
+                fov: 28.0,
+                width: 64,
+                height: 64,
+                night_vision: false,
+            },
+        )
+        .unwrap()
+    };
+    let first = shot();
+    let again = shot();
+    assert_eq!(first, again, "the pick must depend on the position only");
+    let mut reader = png::Decoder::new(Cursor::new(&first)).read_info().unwrap();
+    let mut pixels = vec![0; reader.output_buffer_size()];
+    reader.next_frame(&mut pixels).unwrap();
+    let mut reds = 0;
+    let mut blues = 0;
+    for px in pixels.as_chunks::<3>().0 {
+        if px[0] > 150 {
+            reds += 1;
+        } else if px[2] > 150 {
+            blues += 1;
+        }
+    }
+    assert!(
+        reds > 40 && blues > 40,
+        "both variants must appear over 256 positions, got {reds} red / {blues} blue pixels"
+    );
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn multipart_when_supports_negated_values() {
+    let assets = AssetPack::from_bytes(zip_of(&[
+        (
+            "assets/minecraft/blockstates/rail_post.json",
+            br#"{"multipart":[
+                {"apply":{"model":"minecraft:block/post"}},
+                {"when":{"north":"!none"},"apply":{"model":"minecraft:block/arm"}},
+                {"when":{"south":"!none|low"},"apply":{"model":"minecraft:block/arm"}}]}"#
+                .to_vec(),
+        ),
+        (
+            "assets/minecraft/models/block/post.json",
+            br##"{"textures":{"t":"minecraft:block/red"},"elements":[{"from":[6,0,6],"to":[10,16,10],
+                "faces":{"up":{"texture":"#t"}}}]}"##
+                .to_vec(),
+        ),
+        (
+            "assets/minecraft/models/block/arm.json",
+            br##"{"textures":{"t":"minecraft:block/red"},"elements":[{"from":[7,0,0],"to":[9,8,8],
+                "faces":{"up":{"texture":"#t"}}}]}"##
+                .to_vec(),
+        ),
+        ("assets/minecraft/textures/block/red.png", make_solid_png(200, 20, 20, 255)),
+    ]))
+    .unwrap();
+    let parts = |north: &str, south: &str| {
+        let props = [("north", north), ("south", south)]
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .into_iter()
+            .collect();
+        assets
+            .resolve_model("minecraft:rail_post", &props, &format!("{north}/{south}"))
+            .unwrap()
+            .elements
+            .len()
+    };
+    assert_eq!(
+        parts("none", "none"),
+        1,
+        "the post alone without connections"
+    );
+    assert_eq!(parts("low", "none"), 2, "`!none` matches a connected side");
+    assert_eq!(parts("none", "tall"), 2, "`!none|low` matches `tall`");
+    assert_eq!(parts("none", "low"), 1, "`!none|low` must not match `low`");
+}
+
+#[test]
+fn fusion_models_render_their_base_tile_and_unresolved_ones_are_reported() {
+    let strip = make_strip_png(&[
+        [200, 20, 20],
+        [20, 200, 20],
+        [20, 20, 200],
+        [90, 90, 90],
+        [0, 0, 0],
+    ]);
+    let assets = AssetPack::from_bytes(zip_of(&[
+        (
+            "assets/minecraft/blockstates/beams.json",
+            br#"{"variants":{"":{"model":"minecraft:block/beams"}}}"#.to_vec(),
+        ),
+        (
+            "assets/minecraft/blockstates/orphan.json",
+            br#"{"variants":{"":{"model":"minecraft:block/orphan"}}}"#.to_vec(),
+        ),
+        ("assets/minecraft/models/block/cube_all.json", CUBE_ALL.as_bytes().to_vec()),
+        (
+            "assets/minecraft/models/block/beams.json",
+            br#"{"loader":"fusion:model","type":"fusion:connecting","parent":"minecraft:block/cube_all",
+                "connections":{"side":{"type":"fusion:match_block","block":"minecraft:beams"}},
+                "textures":{"all":"minecraft:block/beams"}}"#
+                .to_vec(),
+        ),
+        (
+            "assets/minecraft/models/block/orphan.json",
+            br#"{"loader":"fusion:model","type":"fusion:connecting","parent":"minecraft:block/gone",
+                "textures":{"all":"minecraft:block/beams"}}"#
+                .to_vec(),
+        ),
+        ("assets/minecraft/textures/block/beams.png", strip),
+    ]))
+    .unwrap();
+
+    let beams = assets
+        .resolve_model("minecraft:beams", &Default::default(), "beams")
+        .unwrap();
+    assert!(!beams.invisible && !beams.fusion_unresolved);
+    let tex = beams.elements[0].faces[mc_render::assets::FACE_UP]
+        .tex
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        (tex.w, tex.h),
+        (16, 16),
+        "only the first tile of the strip is the base"
+    );
+    assert_eq!(
+        face_colour(&beams, mc_render::assets::FACE_UP),
+        [200, 20, 20]
+    );
+
+    let orphan = assets
+        .resolve_model("minecraft:orphan", &Default::default(), "orphan")
+        .unwrap();
+    assert!(
+        orphan.invisible && orphan.fusion_unresolved,
+        "no geometry must not become a cube"
+    );
+
+    let path = temp_world("fusion_models");
+    write_blocks_world(
+        &path,
+        &["minecraft:air", "minecraft:beams", "minecraft:orphan"],
+        &[(2, 0, 2, 1), (3, 0, 2, 2)],
+    );
+    let scene = load_world(&path, Some(&assets)).unwrap();
+    assert_eq!(scene.block_id_at(3, 64, 2), 0);
+    assert_ne!(scene.block_id_at(2, 64, 2), 0);
+    assert!(
+        scene
+            .warnings
+            .iter()
+            .any(|w| w.starts_with("1 fusion:model block states")),
+        "unresolved fusion models must be counted in the warnings: {:?}",
+        scene.warnings
+    );
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn face_with_cullface_is_not_drawn_next_to_a_solid_neighbour() {
+    // The top face (red) hides when the block east of it is opaque; the camera then
+    // sees the back of the bottom face (blue) instead.
+    let assets = AssetPack::from_bytes(zip_of(&[
+        (
+            "assets/minecraft/blockstates/stone.json",
+            br#"{"variants":{"":{"model":"minecraft:block/stone"}}}"#.to_vec(),
+        ),
+        (
+            "assets/minecraft/blockstates/capped.json",
+            br#"{"variants":{"":{"model":"minecraft:block/capped"}}}"#.to_vec(),
+        ),
+        (
+            "assets/minecraft/models/block/cube_all.json",
+            CUBE_ALL.as_bytes().to_vec(),
+        ),
+        (
+            "assets/minecraft/models/block/stone.json",
+            cube_model("minecraft:block/stone"),
+        ),
+        (
+            "assets/minecraft/models/block/capped.json",
+            br##"{"textures":{"top":"minecraft:block/red","bottom":"minecraft:block/blue"},
+                "elements":[{"from":[0,0,0],"to":[16,16,16],"faces":{
+                    "up":{"texture":"#top","cullface":"east"},
+                    "down":{"texture":"#bottom"}}}]}"##
+                .to_vec(),
+        ),
+        (
+            "assets/minecraft/textures/block/stone.png",
+            make_solid_png(128, 128, 128, 255),
+        ),
+        (
+            "assets/minecraft/textures/block/red.png",
+            make_solid_png(230, 20, 20, 255),
+        ),
+        (
+            "assets/minecraft/textures/block/blue.png",
+            make_solid_png(20, 20, 230, 255),
+        ),
+    ]))
+    .unwrap();
+    let render = |east: &[(usize, usize, usize, u16)], name: &str| {
+        let path = temp_world(name);
+        let mut blocks = vec![(8, 0, 8, 2)];
+        blocks.extend_from_slice(east);
+        write_blocks_world(
+            &path,
+            &["minecraft:air", "minecraft:stone", "minecraft:capped"],
+            &blocks,
+        );
+        let scene = load_world(&path, Some(&assets)).unwrap();
+        let png = render_png(
+            &scene,
+            Some(&assets),
+            Camera {
+                x: 8.5,
+                y: 68.0,
+                z: 8.5,
+                yaw: 0.0,
+                pitch: 90.0,
+                fov: 40.0,
+                width: 48,
+                height: 48,
+                night_vision: false,
+            },
+        )
+        .unwrap();
+        let _ = std::fs::remove_file(path);
+        center_pixel(&png)
+    };
+    let open = render(&[], "cullface_open");
+    assert!(
+        open[0] > open[2] + 60,
+        "top face must show red without a neighbour, got {open:?}"
+    );
+    let blocked = render(&[(9, 0, 8, 1)], "cullface_blocked");
+    assert!(
+        blocked[2] > blocked[0] + 60,
+        "top face must be culled next to stone, got {blocked:?}"
+    );
 }

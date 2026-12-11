@@ -226,6 +226,8 @@ pub(crate) fn bake(
             transparent: false,
             is_water: false,
             cull_same_neighbor: false,
+            cullface_dirs: 0,
+            fusion_unresolved: false,
             light_level: 0,
         },
         replace,
