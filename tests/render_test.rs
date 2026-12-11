@@ -4173,3 +4173,278 @@ fn face_with_cullface_is_not_drawn_next_to_a_solid_neighbour() {
         "top face must be culled next to stone, got {blocked:?}"
     );
 }
+
+// ---- Scene cache budget/TTL, biome blending, colormaps, animated frames (T-585) ----
+
+fn make_png(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut enc = png::Encoder::new(&mut out, w, h);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    let mut writer = enc.write_header().unwrap();
+    writer.write_image_data(rgba).unwrap();
+    drop(writer);
+    out
+}
+
+fn cache_test_world(name: &str) -> PathBuf {
+    let section = TestSection::new(0, vec![("minecraft:stone", &[])]);
+    write_region_zip(name, &chunk_nbt(&[section], Some(1)))
+}
+
+#[test]
+fn scene_cache_second_shot_stays_warm() {
+    let path = cache_test_world("cache_warm");
+    let cache = mc_render::world::SceneCache::default();
+    let first = cache.get(&path, None).expect("first load");
+    let second = cache.get(&path, None).expect("second shot");
+    assert!(
+        std::sync::Arc::ptr_eq(&first, &second),
+        "second shot of the same map must reuse the cached scene"
+    );
+    let stats = cache.stats();
+    assert_eq!(
+        stats.load_attempts, 1,
+        "second shot must not reload: {stats:?}"
+    );
+    assert_eq!(stats.hits, 1, "second shot must count as a hit: {stats:?}");
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn scene_cache_byte_budget_evicts_the_lru_world() {
+    use std::time::Duration;
+    let cache = mc_render::world::SceneCache::with_limits(
+        1,
+        Duration::from_secs(600),
+        Duration::from_secs(60),
+    );
+    let a = cache_test_world("cache_evict_a");
+    let b = cache_test_world("cache_evict_b");
+    let c = cache_test_world("cache_evict_c");
+    cache.get(&a, None).unwrap();
+    cache.get(&b, None).unwrap();
+    cache.get(&c, None).unwrap();
+    assert_eq!(cache.stats().load_attempts, 3);
+    cache.get(&a, None).unwrap();
+    assert_eq!(
+        cache.stats().load_attempts,
+        4,
+        "the world evicted by the byte budget must reload from disk"
+    );
+    for path in [a, b, c] {
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
+fn scene_cache_failed_load_is_not_retried_within_negative_ttl() {
+    use std::time::Duration;
+    let path = std::env::temp_dir().join(format!("mc_render_cache_bad_{}.zip", std::process::id()));
+    std::fs::write(&path, b"not a zip").unwrap();
+    let cache = mc_render::world::SceneCache::with_limits(
+        u64::MAX,
+        Duration::from_secs(600),
+        Duration::from_secs(60),
+    );
+    let first = match cache.get(&path, None) {
+        Err(err) => err,
+        Ok(_) => panic!("garbage must fail"),
+    };
+    let second = match cache.get(&path, None) {
+        Err(err) => err,
+        Ok(_) => panic!("garbage must fail again"),
+    };
+    assert_eq!(first, second, "negative cache must replay the same error");
+    assert_eq!(
+        cache.stats().load_attempts,
+        1,
+        "failed load must not be retried within the negative TTL"
+    );
+    std::fs::remove_file(path).unwrap();
+}
+
+fn max_channel_step(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0f32, f32::max)
+}
+
+#[test]
+fn biome_border_has_no_hard_step() {
+    // West half plains, east half desert: the column pair across the border must
+    // blend instead of stepping straight from one biome colour to the other.
+    let mut cells = Vec::with_capacity(64);
+    for _ in 0..16 {
+        cells.extend_from_slice(&[0, 0, 1, 1]);
+    }
+    let mut section = TestSection::new(0, vec![("minecraft:stone", &[])]);
+    section.biomes = Some((vec!["minecraft:plains", "minecraft:desert"], cells));
+    let path = write_region_zip("cache_biome_border", &chunk_nbt(&[section], Some(1)));
+    let scene = load_world(&path, None).unwrap();
+    std::fs::remove_file(path).unwrap();
+
+    let (x0, x1, y, z) = (7, 8, 8, 8);
+    let unblended = max_channel_step(
+        scene.biome_at(x0, y, z).grass,
+        scene.biome_at(x1, y, z).grass,
+    );
+    assert!(unblended > 0.05, "test needs two visibly different biomes");
+    let blended = max_channel_step(
+        scene
+            .resolve_tint(mc_render::assets::TintKind::Grass, 0, x0, y, z)
+            .unwrap(),
+        scene
+            .resolve_tint(mc_render::assets::TintKind::Grass, 0, x1, y, z)
+            .unwrap(),
+    );
+    assert!(
+        blended < unblended / 2.0,
+        "blended border step {blended} must be well below the raw step {unblended}"
+    );
+}
+
+fn colormap_test_pack(extra: &[(&str, Vec<u8>)]) -> AssetPack {
+    let stone_tex = make_solid_png(128, 128, 128, 255);
+    let mut files: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "assets/minecraft/blockstates/stone.json",
+            br#"{"variants":{"":{"model":"minecraft:block/stone"}}}"#.to_vec(),
+        ),
+        (
+            "assets/minecraft/models/block/cube_all.json",
+            br##"{"parent":null,"elements":[{"from":[0,0,0],"to":[16,16,16],"faces":{"down":{"texture":"#all"},"up":{"texture":"#all"},"north":{"texture":"#all"},"south":{"texture":"#all"},"west":{"texture":"#all"},"east":{"texture":"#all"}}]}"##
+                .to_vec(),
+        ),
+        (
+            "assets/minecraft/models/block/stone.json",
+            br#"{"parent":"minecraft:block/cube_all","textures":{"all":"minecraft:block/stone"}}"#
+                .to_vec(),
+        ),
+        (
+            "assets/minecraft/textures/block/stone.png",
+            stone_tex,
+        ),
+    ];
+    for (name, data) in extra {
+        files.push((name, data.clone()));
+    }
+    let mut buf = Cursor::new(Vec::new());
+    let mut zw = ZipWriter::new(&mut buf);
+    for (name, data) in &files {
+        zw.start_file(*name, SimpleFileOptions::default()).unwrap();
+        zw.write_all(data).unwrap();
+    }
+    zw.finish().unwrap();
+    AssetPack::from_bytes(buf.into_inner()).unwrap()
+}
+
+#[test]
+fn grass_tint_comes_from_the_packed_colormap_when_present() {
+    // Solid red colormap: every biome must resolve to red through its own climate.
+    let red = [255u8, 0, 0, 255].repeat(4 * 4);
+    let assets = colormap_test_pack(&[(
+        "assets/minecraft/textures/colormap/grass.png",
+        make_png(4, 4, &red),
+    )]);
+    let mut section = TestSection::new(0, vec![("minecraft:stone", &[])]);
+    section.biomes = Some((vec!["minecraft:plains"], vec![]));
+    let path = write_region_zip("cache_colormap", &chunk_nbt(&[section], Some(1)));
+    let scene = load_world(&path, Some(&assets)).unwrap();
+    std::fs::remove_file(path).unwrap();
+    let tint = scene
+        .resolve_tint(mc_render::assets::TintKind::Grass, 0, 8, 8, 8)
+        .unwrap();
+    assert!(
+        (tint[0] - 1.0).abs() < 1e-6 && tint[1].abs() < 1e-6 && tint[2].abs() < 1e-6,
+        "grass tint must come from the packed colormap, got {tint:?}"
+    );
+    // Foliage has no colormap in this pack: the hardcoded triplet stays.
+    let foliage = scene
+        .resolve_tint(mc_render::assets::TintKind::Foliage, 0, 8, 8, 8)
+        .unwrap();
+    let plains = mc_render::biome::PLAINS.foliage;
+    assert!(
+        max_channel_step(foliage, plains) < 1e-6,
+        "foliage without a colormap must keep the hardcoded triplet, got {foliage:?}"
+    );
+}
+
+fn animated_test_pack(strip: Vec<u8>, mcmeta: Option<Vec<u8>>) -> AssetPack {
+    let mut files: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "assets/minecraft/blockstates/anim_test.json",
+            br#"{"variants":{"":{"model":"minecraft:block/anim_test"}}}"#.to_vec(),
+        ),
+        (
+            "assets/minecraft/models/block/anim_test.json",
+            br#"{"parent":"minecraft:block/cube_all","textures":{"all":"minecraft:block/anim_test"}}"#
+                .to_vec(),
+        ),
+        (
+            "assets/minecraft/models/block/cube_all.json",
+            br##"{"elements":[{"from":[0,0,0],"to":[16,16,16],"faces":{"down":{"texture":"#all"},"up":{"texture":"#all"},"north":{"texture":"#all"},"south":{"texture":"#all"},"west":{"texture":"#all"},"east":{"texture":"#all"}}]}"##
+                .to_vec(),
+        ),
+        (
+            "assets/minecraft/textures/block/anim_test.png",
+            strip,
+        ),
+    ];
+    if let Some(meta) = mcmeta {
+        files.push(("assets/minecraft/textures/block/anim_test.png.mcmeta", meta));
+    }
+    let mut buf = Cursor::new(Vec::new());
+    let mut zw = ZipWriter::new(&mut buf);
+    for (name, data) in &files {
+        zw.start_file(*name, SimpleFileOptions::default()).unwrap();
+        zw.write_all(data).unwrap();
+    }
+    zw.finish().unwrap();
+    AssetPack::from_bytes(buf.into_inner()).unwrap()
+}
+
+fn frame_pixels(top: [u8; 4], bottom: [u8; 4]) -> Vec<u8> {
+    let mut pix = Vec::with_capacity(16 * 32 * 4);
+    for _ in 0..16 * 16 {
+        pix.extend_from_slice(&top);
+    }
+    for _ in 0..16 * 16 {
+        pix.extend_from_slice(&bottom);
+    }
+    pix
+}
+
+#[test]
+fn animated_strip_without_mcmeta_samples_only_frame_zero() {
+    let red = [255u8, 0, 0, 255];
+    let blue = [0u8, 0, 255, 255];
+    let pack = animated_test_pack(make_png(16, 32, &frame_pixels(red, blue)), None);
+    let tex = pack.texture("minecraft:block/anim_test").unwrap();
+    assert_eq!((tex.w, tex.h), (16, 16), "strip must be cropped to frame 0");
+    assert_eq!([tex.pix[0].r, tex.pix[0].g, tex.pix[0].b], [255, 0, 0]);
+}
+
+#[test]
+fn animated_strip_honours_mcmeta_frame_size_and_first_frame() {
+    // 16x20 strip with two 16x10 frames; the mcmeta lists frame 1 first.
+    let red = [255u8, 0, 0, 255];
+    let blue = [0u8, 0, 255, 255];
+    let mut pix = Vec::with_capacity(16 * 20 * 4);
+    for _ in 0..16 * 10 {
+        pix.extend_from_slice(&red);
+    }
+    for _ in 0..16 * 10 {
+        pix.extend_from_slice(&blue);
+    }
+    let mcmeta = br#"{"animation":{"height":10,"frames":[1],"frametime":5}}"#.to_vec();
+    let pack = animated_test_pack(make_png(16, 20, &pix), Some(mcmeta));
+    let tex = pack.texture("minecraft:block/anim_test").unwrap();
+    assert_eq!((tex.w, tex.h), (16, 10), "mcmeta must size the frame");
+    assert_eq!(
+        [tex.pix[0].r, tex.pix[0].g, tex.pix[0].b],
+        [0, 0, 255],
+        "first listed mcmeta frame wins"
+    );
+}
