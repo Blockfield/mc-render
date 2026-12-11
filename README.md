@@ -40,7 +40,7 @@ The `camera` object also accepts two optional fields:
 
 Without `timeOfDay` the shot keeps the daytime sky without a sun, and without both fields the output is identical to v0.5.0. `timeOfDay: 6000` draws the noon sun, and `weather` alone uses noon. The one-shot CLI has `--time-of-day <ticks>` and `--weather clear|rain|thunder`.
 
-A worker response may include `entityWarnings` with counts of skipped entities and missing painting textures. `displayLimitExceeded` counts displays skipped or truncated by geometry, count or text memory limits. `ignoredCustomModelData` and `unsupportedItemComponents` count item displays rendered with an approximation for their stack components.
+A worker response may include `entityWarnings` with counts of skipped entities and missing painting textures. `displayLimitExceeded` counts displays skipped or truncated by geometry, count or text memory limits. `overlayLayersDropped` counts see-through text intersections discarded beyond the nearest eight layers per ray sample. `ignoredCustomModelData` and `unsupportedItemComponents` count item displays rendered with an approximation for their stack components.
 
 Text displays resolve translation keys through `assets/minecraft/lang/en_us.json` and use the component's fallback text when a key is absent. For Unicode glyphs outside the bitmap sheets, include the `unihex` provider and its ZIP or HEX data in the font stack.
 
