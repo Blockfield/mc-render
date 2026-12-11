@@ -16,13 +16,13 @@ use crate::assets::{
     FACE_UP, FACE_WEST, SignGeometry, TexImage, Texel, block_light_level, is_air_or_invisible,
     is_leaves_name, short_block_name,
 };
-use crate::decor::Decoration;
 use crate::math::{Aabb, Affine3x4, Mat3, floor_div16};
 use crate::nbt::{
     MAX_EXTERNAL_BYTES, MAX_REGION_BYTES, MAX_REGION_NBT, NbtBudget, NbtValue,
     decode_packed_indices, parse_region, parse_region_coords,
 };
 use crate::text::{self, FONT_SCALE};
+use crate::{block_entity, decor::Decoration};
 
 const MAX_SCENE_CHUNKS: usize = 16_384;
 const MAX_CACHE_WORLDS: usize = 4;
@@ -38,6 +38,7 @@ pub struct BlockDef {
     pub cull_same_neighbor: bool,
     pub light_level: u8,
     sign: Option<SignGeometry>,
+    block_entity_props: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Clone)]
@@ -111,6 +112,7 @@ pub struct ChunkData {
     pub sections: FxHashMap<i32, SectionData>,
     pub lights: Vec<(i32, i32, i32, u8)>,
     pub displays: Vec<DisplayEntity>,
+    pub(crate) replaced_blocks: FxHashSet<(i32, i32, i32)>,
     pub max_section_y: i32,
 }
 
@@ -158,6 +160,7 @@ impl WorldScene {
                 cull_same_neighbor: false,
                 light_level: 0,
                 sign: None,
+                block_entity_props: None,
             }],
             def_index: FxHashMap::default(),
             chunks: FxHashMap::default(),
@@ -232,6 +235,9 @@ impl WorldScene {
             cull_same_neighbor,
             light_level,
             sign: SignGeometry::from_state(short, props),
+            block_entity_props: (crate::assets::split_ns(full_name).0 == "minecraft"
+                && block_entity::kind(short).is_some())
+            .then(|| props.clone()),
         });
         self.def_index.insert(key, id);
         id
@@ -257,6 +263,10 @@ impl WorldScene {
     #[inline]
     pub fn is_opaque(&self, x: i32, y: i32, z: i32) -> bool {
         self.defs[self.block_id_at(x, y, z) as usize].opaque
+            && !self
+                .chunks
+                .get(&(floor_div16(x), floor_div16(z)))
+                .is_some_and(|ch| ch.replaced_blocks.contains(&(x, y, z)))
     }
 
     /// Reads 4-bit `(sky, block)` light levels `[0..15]` at `(x, y, z)`.
@@ -1027,9 +1037,84 @@ fn ingest_region_chunk(
         }
         ch.lights.extend(pending_lights);
     }
+    ingest_block_entities(scene, cx, cz, root, assets);
     ingest_signs(scene, root, assets);
     ingest_entity_chunk(scene, root, assets);
     added_any
+}
+
+fn ingest_block_entities(
+    scene: &mut WorldScene,
+    cx: i32,
+    cz: i32,
+    root: &FxHashMap<String, NbtValue>,
+    assets: Option<&AssetPack>,
+) {
+    let (Some(assets), Some(entities)) = (
+        assets,
+        root.get("block_entities").and_then(NbtValue::as_list),
+    ) else {
+        return;
+    };
+    let mut seen = FxHashSet::default();
+    for tags in entities.iter().filter_map(NbtValue::as_compound) {
+        let Some(id) = tags.get("id").and_then(NbtValue::as_str) else {
+            continue;
+        };
+        let (namespace, id) = crate::assets::split_ns(id);
+        let [Some(x), Some(y), Some(z)] =
+            ["x", "y", "z"].map(|key| tags.get(key).and_then(NbtValue::as_i32))
+        else {
+            continue;
+        };
+        if namespace != "minecraft" || floor_div16(x) != cx || floor_div16(z) != cz {
+            continue;
+        }
+        let block = &scene.defs[usize::from(scene.block_id_at(x, y, z))];
+        let Some(props) = &block.block_entity_props else {
+            continue;
+        };
+        if block_entity::kind(&block.name) != Some(id) || !seen.insert((x, y, z)) {
+            continue;
+        }
+        let Some((model, replace)) = block_entity::bake(assets, &block.name, props, tags) else {
+            continue;
+        };
+        let anchor = [f64::from(x), f64::from(y), f64::from(z)];
+        if let Some(bounds) = push_display(
+            scene,
+            &Affine3x4::translation(anchor[0], anchor[1], anchor[2]),
+            Affine3x4::IDENTITY,
+            Affine3x4::IDENTITY,
+            Some(Arc::new(model)),
+            Texel::default(),
+            None,
+            0,
+            anchor,
+            0.0,
+            0.0,
+            false,
+        ) {
+            for (x, y, z) in [
+                (bounds.min_x, bounds.min_y, bounds.min_z),
+                (bounds.max_x, bounds.max_y, bounds.max_z),
+            ] {
+                scene.update_bounds(
+                    floor_div16(x.floor() as i32),
+                    floor_div16(y.floor() as i32),
+                    floor_div16(z.floor() as i32),
+                );
+            }
+            if replace {
+                scene
+                    .chunks
+                    .get_mut(&(cx, cz))
+                    .expect("block entity chunk")
+                    .replaced_blocks
+                    .insert((x, y, z));
+            }
+        }
+    }
 }
 
 fn ingest_signs(
@@ -1088,7 +1173,7 @@ fn ingest_signs(
                 .and_then(NbtValue::as_i32)
                 .unwrap_or(0)
                 != 0;
-            let color = sign_dye(
+            let color = dye_rgb(
                 side.get("color")
                     .and_then(NbtValue::as_str)
                     .unwrap_or("black"),
@@ -1169,7 +1254,7 @@ fn ingest_signs(
     }
 }
 
-fn sign_dye(name: &str) -> [u8; 3] {
+pub(crate) fn dye_rgb(name: &str) -> [u8; 3] {
     match name {
         "white" => [249, 255, 254],
         "orange" => [249, 128, 29],

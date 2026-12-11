@@ -521,7 +521,7 @@ fn trace_ray(
                 .unwrap_or(0);
 
             let mut voxel_hit = ModelHit::default();
-            if id != 0 {
+            if id != 0 && !ch.replaced_blocks.contains(&(vx, vy, vz)) {
                 let def = &w.defs[id as usize];
                 let cull_mask = if def.cull_same_neighbor {
                     compute_cull_mask(w, vx, vy, vz, id, def.is_water)
