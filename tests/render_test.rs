@@ -758,6 +758,11 @@ fn nbt_tag_int(out: &mut Vec<u8>, name: &str, v: i32) {
     out.extend_from_slice(&v.to_be_bytes());
 }
 
+fn nbt_tag_float(out: &mut Vec<u8>, name: &str, v: f32) {
+    nbt_tag_header(out, 5, name);
+    out.extend_from_slice(&v.to_be_bytes());
+}
+
 fn nbt_tag_byte(out: &mut Vec<u8>, name: &str, v: i8) {
     nbt_tag_header(out, 1, name);
     out.push(v as u8);
@@ -778,7 +783,8 @@ fn nbt_doubles(out: &mut Vec<u8>, name: &str, vals: &[f64]) {
 }
 
 fn make_font_png() -> Vec<u8> {
-    // 128x8: cell 0 all white (glyph 'A'), rest transparent.
+    // 128x8: cell 0 all white (glyph 'A'), cell 1 left-half white (glyph 'B'),
+    // rest transparent.
     let mut out = Vec::new();
     let mut enc = png::Encoder::new(&mut out, 128, 8);
     enc.set_color(png::ColorType::Rgba);
@@ -787,6 +793,10 @@ fn make_font_png() -> Vec<u8> {
     let mut data = vec![0u8; 128 * 8 * 4];
     for y in 0..8 {
         for x in 0..8 {
+            let o = (y * 128 + x) * 4;
+            data[o..o + 4].copy_from_slice(&[255, 255, 255, 255]);
+        }
+        for x in 8..12 {
             let o = (y * 128 + x) * 4;
             data[o..o + 4].copy_from_slice(&[255, 255, 255, 255]);
         }
@@ -865,7 +875,17 @@ fn build_display_assets_zip() -> Vec<u8> {
             br#"{"providers":[
                 {"type":"space","advances":{" ":4}},
                 {"type":"bitmap","file":"minecraft:font/test.png","ascent":7,
-                 "chars":["A               "] }
+                 "chars":["AB              "] }
+            ]}"#
+            .to_vec(),
+        ),
+        // Per-component font: same texture, swapped cells ('A' reads the
+        // half-inked cell, 'B' the full one), so a font switch changes pixels.
+        (
+            "assets/minecraft/font/alt.json",
+            br#"{"providers":[
+                {"type":"bitmap","file":"minecraft:font/test.png","ascent":7,
+                 "chars":["BA              "] }
             ]}"#
             .to_vec(),
         ),
@@ -1019,25 +1039,17 @@ fn font_reference_chain_loads_bitmap_and_space() {
 fn text_bake_measures_wrap_and_alignment() {
     let assets = AssetPack::from_bytes(build_display_assets_zip()).unwrap();
     let font = assets.font().unwrap();
-    let one = mc_render::text::bake_text(
-        font.as_ref(),
-        r#"{"text":"A"}"#,
-        200.0,
-        "center",
-        255,
-        false,
-    );
+    let one = bake(&font, r#"{"text":"A"}"#, 200.0, "center", 255, false);
     assert_eq!(one.width_px, 9.0);
     // Client-measured: a one-line block is 10px (background 11px with its pad).
     assert_eq!(one.height_px, mc_render::text::LINE_ADVANCE_PX);
     assert!(one.tex.pix.iter().any(|t| t.a > 12));
     // "A A" at line_width 10 wraps: space does not fit, second A moves down.
-    let two =
-        mc_render::text::bake_text(font.as_ref(), r#"{"text":"A A"}"#, 10.0, "left", 255, false);
+    let two = bake(&font, r#"{"text":"A A"}"#, 10.0, "left", 255, false);
     assert_eq!(two.height_px, 2.0 * mc_render::text::LINE_ADVANCE_PX);
     // Bare JSON list of components (vanilla allows it): bold middle adds 1px.
-    let arr = mc_render::text::bake_text(
-        font.as_ref(),
+    let arr = bake(
+        &font,
         r#"["A",{"text":"A","bold":true},"A"]"#,
         200.0,
         "left",
@@ -1046,8 +1058,8 @@ fn text_bake_measures_wrap_and_alignment() {
     );
     assert_eq!(arr.width_px, 28.0);
     // A bold space is one pixel wider, as in the client (4 + 1).
-    let spaced = mc_render::text::bake_text(
-        font.as_ref(),
+    let spaced = bake(
+        &font,
         r#"{"text":" ","bold":true}"#,
         200.0,
         "left",
@@ -1165,7 +1177,9 @@ fn see_through_text_blends_nearest_layers_by_depth() {
                 nbt_doubles(nbt, "Pos", &[8.0, 6.0, z]);
                 nbt_tag_byte(nbt, "see_through", 1);
                 nbt_tag_string(nbt, "text", r#"{"text":"A"}"#);
-                nbt_tag_byte(nbt, "text_opacity", 0);
+                // Discard-range opacity (vanilla drops 4..=26): background-only
+                // layers, so the blend test sees no text ink.
+                nbt_tag_byte(nbt, "text_opacity", 8);
                 nbt_tag_int(nbt, "background", background as i32);
                 nbt.push(0);
             }
@@ -1383,8 +1397,8 @@ fn display_item_components_and_text_appearance_survive_nbt_loading() {
     // Unihex rows decode on first use, not at font load.
     assert!(!font.glyphs.contains_key(&'🚀'));
     assert_eq!(font.glyph('🚀').unwrap().tex.h, 16);
-    let direct = mc_render::text::bake_text(&font, r#"["🚀"," A %"]"#, 15.0, "center", 84, false);
-    let translated = mc_render::text::bake_text(
+    let direct = bake(&font, r#"["🚀"," A %"]"#, 15.0, "center", 84, false);
+    let translated = bake(
         &font,
         r#"{"translate":"test.status","with":["A","🚀"]}"#,
         15.0,
@@ -1407,8 +1421,7 @@ fn glyph_bake_covers_exactly_its_cell() {
     // (the client draws one nearest-sampled quad per glyph).
     let assets = AssetPack::from_bytes(build_display_assets_zip()).unwrap();
     let font = assets.font().unwrap();
-    let baked =
-        mc_render::text::bake_text(font.as_ref(), r#"{"text":"A"}"#, 200.0, "left", 255, false);
+    let baked = bake(&font, r#"{"text":"A"}"#, 200.0, "left", 255, false);
     let k = mc_render::text::OVERSAMPLE;
     let inked: Vec<(usize, usize)> = (0..baked.tex.h)
         .flat_map(|y| (0..baked.tex.w).map(move |x| (x, y)))
@@ -1932,6 +1945,41 @@ fn cam(x: f64, y: f64, z: f64, yaw: f64, pitch: f64, fov: f64, size: u32) -> Cam
         height: size,
         night_vision: false,
     }
+}
+
+fn bake(
+    font: &std::sync::Arc<mc_render::assets::FontPack>,
+    raw: &str,
+    width: f32,
+    align: &str,
+    opacity: u8,
+    shadow: bool,
+) -> mc_render::text::BakedText {
+    bake_seeded(font, raw, width, align, opacity, shadow, 0)
+}
+
+fn bake_seeded(
+    font: &std::sync::Arc<mc_render::assets::FontPack>,
+    raw: &str,
+    width: f32,
+    align: &str,
+    opacity: u8,
+    shadow: bool,
+    seed: u64,
+) -> mc_render::text::BakedText {
+    let extra = rustc_hash::FxHashMap::default();
+    mc_render::text::bake_text(
+        &mc_render::text::FontSet {
+            default: font,
+            extra: &extra,
+        },
+        raw,
+        width,
+        align,
+        opacity,
+        shadow,
+        seed,
+    )
 }
 
 fn build_fluid_assets_zip() -> Vec<u8> {
@@ -3139,4 +3187,434 @@ fn worker_parses_time_and_weather_and_rejects_unknown_weather() {
         "{:?}",
         lines[4]
     );
+}
+
+fn ink(tex: &mc_render::assets::TexImage) -> Vec<(u8, u8, u8, u8)> {
+    tex.pix.iter().map(|t| (t.r, t.g, t.b, t.a)).collect()
+}
+
+#[test]
+fn obfuscated_text_differs_but_keeps_width() {
+    let assets = AssetPack::from_bytes(build_display_assets_zip()).unwrap();
+    let font = assets.font().unwrap();
+    let plain = bake(&font, r#"{"text":"AAAAAAAAAA"}"#, 200.0, "left", 255, false);
+    let seed = 1234u64;
+    let obf = bake_seeded(
+        &font,
+        r#"{"text":"AAAAAAAAAA","obfuscated":true}"#,
+        200.0,
+        "left",
+        255,
+        false,
+        seed,
+    );
+    assert_eq!(
+        plain.width_px, obf.width_px,
+        "obfuscation swaps glyphs, never advances"
+    );
+    assert_ne!(
+        ink(&plain.tex),
+        ink(&obf.tex),
+        "obfuscated text must differ from the plain text"
+    );
+    // Deterministic per seed: the bake keeps one stable frame.
+    let again = bake_seeded(
+        &font,
+        r#"{"text":"AAAAAAAAAA","obfuscated":true}"#,
+        200.0,
+        "left",
+        255,
+        false,
+        seed,
+    );
+    assert_eq!(ink(&obf.tex), ink(&again.tex));
+}
+
+#[test]
+fn component_font_changes_pixels_and_falls_back() {
+    let assets = AssetPack::from_bytes(build_display_assets_zip()).unwrap();
+    let font = assets.font().unwrap();
+    let alt = assets
+        .font_for("minecraft:alt")
+        .expect("pack ships minecraft:alt");
+    let extra = rustc_hash::FxHashMap::from_iter([("minecraft:alt".to_owned(), alt)]);
+    let fonts = mc_render::text::FontSet {
+        default: &font,
+        extra: &extra,
+    };
+    let bake_with =
+        |raw: &str| mc_render::text::bake_text(&fonts, raw, 200.0, "left", 255, false, 0);
+    let plain = bake_with(r#"{"text":"A"}"#);
+    let alted = bake_with(r#"{"text":"A","font":"minecraft:alt"}"#);
+    assert_ne!(
+        ink(&plain.tex),
+        ink(&alted.tex),
+        "minecraft:alt must render its own glyphs"
+    );
+    assert_ne!(plain.width_px, alted.width_px);
+    let missing = bake_with(r#"{"text":"A","font":"minecraft:nope"}"#);
+    assert_eq!(
+        ink(&plain.tex),
+        ink(&missing.tex),
+        "unknown font ids fall back to default"
+    );
+}
+
+fn make_bidi_font_png() -> Vec<u8> {
+    // 32x8, four cells: full ink (A), left-half ink (B), top-half ink (alef),
+    // bottom-half ink (bet) — distinct patterns and advances (9, 5, 9, 9).
+    let mut out = Vec::new();
+    let mut enc = png::Encoder::new(&mut out, 32, 8);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    let mut w = enc.write_header().unwrap();
+    let mut data = vec![0u8; 32 * 8 * 4];
+    let mut px = |x: usize, y: usize| {
+        let o = (y * 32 + x) * 4;
+        data[o..o + 4].copy_from_slice(&[255, 255, 255, 255]);
+    };
+    for y in 0..8 {
+        for x in 0..8 {
+            px(x, y);
+        }
+        for x in 8..12 {
+            px(x, y);
+        }
+        for x in 16..24 {
+            if y < 4 {
+                px(x, y);
+            }
+        }
+        for x in 24..32 {
+            if y >= 4 {
+                px(x, y);
+            }
+        }
+    }
+    w.write_image_data(&data).unwrap();
+    drop(w);
+    out
+}
+
+fn build_bidi_assets_zip() -> Vec<u8> {
+    let mut buf = Cursor::new(Vec::new());
+    let mut zw = ZipWriter::new(&mut buf);
+    let opts = SimpleFileOptions::default();
+    let files: &[(&str, Vec<u8>)] = &[
+        (
+            "assets/minecraft/font/default.json",
+            br#"{"providers":[
+                {"type":"space","advances":{" ":4}},
+                {"type":"bitmap","file":"minecraft:font/bidi.png","ascent":7,
+                 "chars":["AB\u05d0\u05d1"] }
+            ]}"#
+            .to_vec(),
+        ),
+        (
+            "assets/minecraft/textures/font/bidi.png",
+            make_bidi_font_png(),
+        ),
+    ];
+    for (name, data) in files {
+        zw.start_file(*name, opts).unwrap();
+        zw.write_all(data).unwrap();
+    }
+    zw.finish().unwrap();
+    buf.into_inner()
+}
+
+/// First-glyph texel rect of a left-aligned single-line bake.
+fn first_glyph_rect(baked: &mc_render::text::BakedText, glyph_w_px: f32) -> Vec<(u8, u8, u8, u8)> {
+    let k = mc_render::text::OVERSAMPLE;
+    let cols = (glyph_w_px * k as f32).round() as usize;
+    let rows = (mc_render::text::LINE_ADVANCE_PX * k as f32).round() as usize;
+    let mut out = Vec::new();
+    for y in 0..rows {
+        for x in 0..cols {
+            let t = baked.tex.pix[y * baked.tex.w + x];
+            out.push((t.r, t.g, t.b, t.a));
+        }
+    }
+    out
+}
+
+#[test]
+fn rtl_runs_render_in_visual_order() {
+    let assets = AssetPack::from_bytes(build_bidi_assets_zip()).unwrap();
+    let font = assets.font().unwrap();
+    // Logical order alef,bet must paint as bet,alef (mirrored).
+    let ab = bake(&font, r#"{"text":"אב"}"#, 200.0, "left", 255, false);
+    let alef = bake(&font, r#"{"text":"א"}"#, 200.0, "left", 255, false);
+    let bet = bake(&font, r#"{"text":"ב"}"#, 200.0, "left", 255, false);
+    assert_eq!(ab.width_px, alef.width_px + bet.width_px);
+    assert_eq!(
+        first_glyph_rect(&ab, bet.width_px),
+        first_glyph_rect(&bet, bet.width_px),
+        "the RTL run must start with the last logical glyph"
+    );
+    assert_ne!(
+        first_glyph_rect(&ab, bet.width_px),
+        first_glyph_rect(&alef, bet.width_px),
+        "guard: the two glyphs really differ"
+    );
+}
+
+#[test]
+fn text_opacity_threshold_matches_vanilla() {
+    // minecraft.wiki/w/Display: 0..=3 render fully opaque, 4..=26 discard
+    // the text entirely.
+    let assets = AssetPack::from_bytes(build_display_assets_zip()).unwrap();
+    let font = assets.font().unwrap();
+    for op in [4u8, 8, 26] {
+        let baked = bake(&font, r#"{"text":"A"}"#, 200.0, "left", op, false);
+        assert!(
+            !baked.tex.pix.iter().any(|t| t.a > 0),
+            "opacity {op} must discard the text"
+        );
+    }
+    for op in [0u8, 1, 2, 3] {
+        let baked = bake(&font, r#"{"text":"A"}"#, 200.0, "left", op, false);
+        assert_eq!(
+            baked.tex.pix.iter().map(|t| t.a).max(),
+            Some(255),
+            "opacity {op} must render fully opaque"
+        );
+    }
+}
+
+fn build_text_world_zip(
+    path: &PathBuf,
+    ceiling: bool,
+    write_entities: impl FnOnce(&mut Vec<u8>) -> i32,
+) {
+    // Flat stone floor at y=64 (section Y=4, ly=0); optional stone ceiling at
+    // y=67 over x 0..8 (casts a sky-light shadow on the left half).
+    let mut nbt = Vec::new();
+    nbt_tag_header(&mut nbt, 10, "");
+    nbt_tag_header(&mut nbt, 3, "xPos");
+    nbt.extend_from_slice(&0i32.to_be_bytes());
+    nbt_tag_header(&mut nbt, 3, "zPos");
+    nbt.extend_from_slice(&0i32.to_be_bytes());
+    nbt_tag_header(&mut nbt, 9, "sections");
+    nbt.push(10);
+    nbt.extend_from_slice(&1i32.to_be_bytes());
+    {
+        nbt_tag_header(&mut nbt, 1, "Y");
+        nbt.push(4);
+        nbt_tag_header(&mut nbt, 10, "block_states");
+        {
+            nbt_tag_header(&mut nbt, 9, "palette");
+            nbt.push(10);
+            nbt.extend_from_slice(&2i32.to_be_bytes());
+            for name in ["minecraft:air", "minecraft:stone"] {
+                nbt_tag_header(&mut nbt, 8, "Name");
+                nbt_write_str(&mut nbt, name);
+                nbt.push(0);
+            }
+            let mut blocks = [0u16; 4096];
+            for z in 0..16 {
+                for x in 0..16 {
+                    blocks[(z << 4) | x] = 1;
+                }
+            }
+            if ceiling {
+                for z in 0..16 {
+                    for x in 0..8 {
+                        blocks[(3 << 8) | (z << 4) | x] = 1;
+                    }
+                }
+            }
+            nbt_tag_header(&mut nbt, 12, "data");
+            nbt.extend_from_slice(&256i32.to_be_bytes());
+            for chunk16 in blocks.as_chunks::<16>().0 {
+                let mut word = 0u64;
+                for (k, &v) in chunk16.iter().enumerate() {
+                    word |= ((v as u64) & 0xf) << (k * 4);
+                }
+                nbt.extend_from_slice(&(word as i64).to_be_bytes());
+            }
+            nbt.push(0);
+        }
+        nbt.push(0);
+    }
+    nbt.push(0);
+    let region_mca = make_single_chunk_mca(&nbt);
+
+    let mut inner = Vec::new();
+    let count = write_entities(&mut inner);
+    let mut ent = Vec::new();
+    nbt_tag_header(&mut ent, 10, "");
+    nbt_tag_header(&mut ent, 9, "Entities");
+    ent.push(10);
+    ent.extend_from_slice(&count.to_be_bytes());
+    ent.extend_from_slice(&inner);
+    ent.push(0);
+    let ent_mca = make_single_chunk_mca(&ent);
+
+    let file = std::fs::File::create(path).unwrap();
+    let mut zw = ZipWriter::new(file);
+    let opts = SimpleFileOptions::default();
+    zw.start_file("world/region/r.0.0.mca", opts).unwrap();
+    zw.write_all(&region_mca).unwrap();
+    zw.start_file("world/entities/r.0.0.mca", opts).unwrap();
+    zw.write_all(&ent_mca).unwrap();
+    zw.finish().unwrap();
+}
+
+fn decode_rgb(png: &[u8]) -> (usize, usize, Vec<u8>) {
+    let mut reader = png::Decoder::new(Cursor::new(png)).read_info().unwrap();
+    let mut pixels = vec![0; reader.output_buffer_size()];
+    reader.next_frame(&mut pixels).unwrap();
+    let (w, h) = (reader.info().width as usize, reader.info().height as usize);
+    (w, h, pixels)
+}
+
+#[test]
+fn display_beyond_view_range_is_absent() {
+    let assets = AssetPack::from_bytes(build_display_assets_zip()).unwrap();
+    let with =
+        std::env::temp_dir().join(format!("mc_render_view_range_{}.zip", std::process::id()));
+    let without = std::env::temp_dir().join(format!(
+        "mc_render_view_range_empty_{}.zip",
+        std::process::id()
+    ));
+    for (path, text) in [(&with, r#"{"text":"A"}"#), (&without, r#"{"text":""}"#)] {
+        build_text_world_zip(path, false, |nbt| {
+            nbt_tag_string(nbt, "id", "minecraft:text_display");
+            nbt_doubles(nbt, "Pos", &[7.0, 66.0, 8.0]);
+            nbt_tag_string(nbt, "text", text);
+            nbt_tag_string(nbt, "alignment", "center");
+            nbt_tag_int(nbt, "background", 0xFF20_1010u32 as i32);
+            // Vanilla: culled past view_range * 64 blocks (3.2 here).
+            nbt_tag_float(nbt, "view_range", 0.05);
+            nbt.push(0);
+            1
+        });
+    }
+    let scene = load_world(&with, Some(&assets)).unwrap();
+    assert!(
+        !scene.chunks.get(&(0, 0)).unwrap().displays.is_empty(),
+        "text display ingested"
+    );
+    let empty = load_world(&without, Some(&assets)).unwrap();
+    // Two blocks away: inside 3.2 blocks, the display renders.
+    let near = Camera {
+        x: 7.0,
+        y: 66.1,
+        z: 10.0,
+        yaw: 180.0,
+        pitch: 0.0,
+        fov: 70.0,
+        width: 160,
+        height: 90,
+        night_vision: false,
+    };
+    assert_ne!(
+        render_png(&scene, Some(&assets), near).unwrap(),
+        render_png(&empty, Some(&assets), near).unwrap(),
+        "display inside view_range must render"
+    );
+    // Twelve blocks away: past 3.2 blocks, the client culls it.
+    let far = Camera { z: 20.0, ..near };
+    assert_eq!(
+        render_png(&scene, Some(&assets), far).unwrap(),
+        render_png(&empty, Some(&assets), far).unwrap(),
+        "display beyond view_range must be absent"
+    );
+    let _ = std::fs::remove_file(&with);
+    let _ = std::fs::remove_file(&without);
+}
+
+#[test]
+fn display_light_is_sampled_at_entity_position() {
+    let assets = AssetPack::from_bytes(build_display_assets_zip()).unwrap();
+    let path =
+        std::env::temp_dir().join(format!("mc_render_entity_light_{}.zip", std::process::id()));
+    // Wide opaque-green quad straddling a ceiling shadow edge at x=8; the
+    // entity anchor (8,66,8) stands in the open half.
+    build_text_world_zip(&path, true, |nbt| {
+        nbt_tag_string(nbt, "id", "minecraft:text_display");
+        nbt_doubles(nbt, "Pos", &[8.0, 66.0, 8.0]);
+        nbt_tag_string(nbt, "text", r#"{"text":"AAAAAAAAAAAAAAAAAAAA"}"#);
+        nbt_tag_string(nbt, "alignment", "center");
+        nbt_tag_int(nbt, "background", 0xFF00_C800u32 as i32);
+        // Discard-range opacity: background-only quad, no text-ink edges.
+        nbt_tag_byte(nbt, "text_opacity", 8);
+        nbt.push(0);
+        1
+    });
+    let scene = load_world(&path, Some(&assets)).unwrap();
+    let cam = Camera {
+        x: 8.0,
+        y: 66.2,
+        z: 10.5,
+        yaw: 180.0,
+        pitch: 0.0,
+        fov: 70.0,
+        width: 160,
+        height: 90,
+        night_vision: false,
+    };
+    let (w, h, px) = decode_rgb(&render_png(&scene, Some(&assets), cam).unwrap());
+    let mut sides = [Vec::new(), Vec::new()];
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) * 3;
+            let (r, g, b) = (px[i], px[i + 1], px[i + 2]);
+            // Green-dominant pixels are the display background under light;
+            // stone floor and sky never pass this filter.
+            if g > 20 && u16::from(g) > u16::from(r) * 3 / 2 && u16::from(g) > u16::from(b) * 3 / 2
+            {
+                sides[usize::from(x >= w / 2)].push((r, g, b));
+            }
+        }
+    }
+    let mean = |v: &[(u8, u8, u8)]| {
+        let n = v.len() as f32;
+        (
+            v.iter().map(|&(r, _, _)| f32::from(r)).sum::<f32>() / n,
+            v.iter().map(|&(_, g, _)| f32::from(g)).sum::<f32>() / n,
+            v.iter().map(|&(_, _, b)| f32::from(b)).sum::<f32>() / n,
+        )
+    };
+    assert!(
+        sides[0].len() > 100 && sides[1].len() > 100,
+        "quad must cover both halves ({} vs {})",
+        sides[0].len(),
+        sides[1].len()
+    );
+    let (lr, lg, lb) = mean(&sides[0]);
+    let (rr, rg, rb) = mean(&sides[1]);
+    for (l, r, ch) in [(lr, rr, "r"), (lg, rg, "g"), (lb, rb, "b")] {
+        assert!(
+            (l - r).abs() <= 5.0,
+            "one light value per entity: {ch} means differ ({l} vs {r})"
+        );
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn glow_color_override_is_counted_not_drawn() {
+    let assets = AssetPack::from_bytes(build_display_assets_zip()).unwrap();
+    let path = std::env::temp_dir().join(format!("mc_render_glow_override_{}", std::process::id()));
+    write_display_entities(&path, 2, |nbt| {
+        nbt_tag_string(nbt, "id", "minecraft:text_display");
+        nbt_doubles(nbt, "Pos", &[8.0, 6.0, 8.0]);
+        nbt_tag_string(nbt, "text", r#"{"text":"A"}"#);
+        nbt_tag_byte(nbt, "Glowing", 1);
+        nbt_tag_int(nbt, "glow_color_override", 5);
+        nbt.push(0);
+        nbt_tag_string(nbt, "id", "minecraft:text_display");
+        nbt_doubles(nbt, "Pos", &[9.0, 6.0, 8.0]);
+        nbt_tag_string(nbt, "text", r#"{"text":"A"}"#);
+        nbt.push(0);
+    });
+    let scene = load_world(&path, Some(&assets)).unwrap();
+    assert_eq!(
+        serde_json::to_value(scene.entity_warnings).unwrap()["ignoredGlowColorOverride"],
+        1,
+        "Glowing + glow_color_override is counted (never drawn, like vanilla text)"
+    );
+    std::fs::remove_dir_all(path).unwrap();
 }
