@@ -4173,3 +4173,438 @@ fn face_with_cullface_is_not_drawn_next_to_a_solid_neighbour() {
         "top face must be culled next to stone, got {blocked:?}"
     );
 }
+
+// ---- T-579: item-display overrides, builtin/entity items, handedness ----
+
+fn nbt_float_list(out: &mut Vec<u8>, name: &str, vals: &[f32]) {
+    nbt_tag_header(out, 9, name);
+    out.push(5);
+    out.extend_from_slice(&(vals.len() as i32).to_be_bytes());
+    for v in vals {
+        out.extend_from_slice(&v.to_be_bytes());
+    }
+}
+
+fn build_item_audit_assets_zip(with_shield_texture: bool) -> Vec<u8> {
+    let mut buf = Cursor::new(Vec::new());
+    let mut zw = ZipWriter::new(&mut buf);
+    let opts = SimpleFileOptions::default();
+    let mut files: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "assets/minecraft/models/item/generated.json",
+            br#"{"parent":"builtin/generated"}"#.to_vec(),
+        ),
+        (
+            "assets/minecraft/models/item/wand.json",
+            br#"{"parent":"minecraft:item/generated",
+                "textures":{"layer0":"minecraft:item/wand"},
+                "display":{"fixed":{"rotation":[0,180,0],"scale":[1,1,1]}},
+                "overrides":[
+                    {"predicate":{"custom_model_data":1},"model":"item/wand_hot"},
+                    {"predicate":{"custom_model_data":2},"model":"item/wand_overcharged"}]}"#
+                .to_vec(),
+        ),
+        (
+            "assets/minecraft/models/item/wand_hot.json",
+            br#"{"parent":"minecraft:item/generated","textures":{"layer0":"minecraft:item/wand_hot"}}"#
+                .to_vec(),
+        ),
+        (
+            "assets/minecraft/models/item/wand_overcharged.json",
+            br#"{"parent":"minecraft:item/generated","textures":{"layer0":"minecraft:item/wand_overcharged"}}"#
+                .to_vec(),
+        ),
+        (
+            "assets/minecraft/models/item/pick.json",
+            br#"{"parent":"minecraft:item/generated",
+                "textures":{"layer0":"minecraft:item/pick"},
+                "overrides":[
+                    {"predicate":{"damage":0.5},"model":"item/pick_worn"},
+                    {"predicate":{"damaged":1},"model":"item/pick_used"}]}"#
+                .to_vec(),
+        ),
+        (
+            "assets/minecraft/models/item/pick_worn.json",
+            br#"{"parent":"minecraft:item/generated","textures":{"layer0":"minecraft:item/pick_worn"}}"#
+                .to_vec(),
+        ),
+        (
+            "assets/minecraft/models/item/pick_used.json",
+            br#"{"parent":"minecraft:item/generated","textures":{"layer0":"minecraft:item/pick_used"}}"#
+                .to_vec(),
+        ),
+        (
+            "assets/minecraft/models/item/bracer.json",
+            br#"{"parent":"minecraft:item/generated",
+                "textures":{"layer0":"minecraft:item/wand"},
+                "display":{"thirdperson_righthand":{
+                    "rotation":[10,20,30],"translation":[1,2,3],"scale":[1,1,1]}}}"#
+                .to_vec(),
+        ),
+        (
+            "assets/minecraft/models/item/gauntlet.json",
+            br#"{"parent":"minecraft:item/generated",
+                "textures":{"layer0":"minecraft:item/wand"},
+                "display":{
+                    "thirdperson_righthand":{
+                        "rotation":[10,20,30],"translation":[1,2,3],"scale":[1,1,1]},
+                    "thirdperson_lefthand":{
+                        "rotation":[40,50,60],"translation":[7,8,9],"scale":[2,2,2]}}}"#
+                .to_vec(),
+        ),
+        (
+            "assets/minecraft/models/item/chest.json",
+            br#"{"parent":"builtin/entity",
+                "textures":{"particle":"block/oak_planks"},
+                "display":{"gui":{"rotation":[30,225,0],"scale":[0.625,0.625,0.625]}}}"#
+                .to_vec(),
+        ),
+        (
+            "assets/minecraft/models/item/player_head.json",
+            br#"{"parent":"builtin/entity","textures":{"particle":"block/soul_sand"}}"#.to_vec(),
+        ),
+        (
+            "assets/minecraft/models/item/shield.json",
+            br#"{"parent":"builtin/entity",
+                "textures":{"particle":"block/dark_oak_planks"},
+                "display":{"thirdperson_righthand":{
+                    "rotation":[0,90,0],"translation":[10,6,-4],"scale":[1,1,1]}}}"#
+                .to_vec(),
+        ),
+        (
+            "assets/minecraft/models/item/trident.json",
+            br#"{"parent":"builtin/entity","textures":{"particle":"minecraft:item/trident"}}"#
+                .to_vec(),
+        ),
+        (
+            "assets/minecraft/models/item/conduit.json",
+            br#"{"parent":"builtin/entity","textures":{"particle":"minecraft:block/conduit"}}"#
+                .to_vec(),
+        ),
+        ("assets/minecraft/textures/item/wand.png", make_solid_png(40, 80, 220, 255)),
+        ("assets/minecraft/textures/item/wand_hot.png", make_solid_png(220, 40, 40, 255)),
+        (
+            "assets/minecraft/textures/item/wand_overcharged.png",
+            make_solid_png(40, 220, 40, 255),
+        ),
+        ("assets/minecraft/textures/item/pick.png", make_solid_png(40, 80, 220, 255)),
+        ("assets/minecraft/textures/item/pick_worn.png", make_solid_png(220, 40, 40, 255)),
+        ("assets/minecraft/textures/item/pick_used.png", make_solid_png(40, 220, 40, 255)),
+        (
+            "assets/minecraft/textures/entity/chest/normal.png",
+            make_solid_png(170, 100, 20, 255),
+        ),
+        (
+            "assets/minecraft/textures/entity/player/wide/steve.png",
+            make_solid_png(200, 150, 100, 255),
+        ),
+        (
+            "assets/minecraft/textures/entity/trident.png",
+            make_solid_png(150, 150, 160, 255),
+        ),
+    ];
+    if with_shield_texture {
+        files.push((
+            "assets/minecraft/textures/entity/shield_base_nopattern.png",
+            make_solid_png(120, 60, 30, 255),
+        ));
+    }
+    for (name, data) in files {
+        zw.start_file(name, opts).unwrap();
+        zw.write_all(&data).unwrap();
+    }
+    zw.finish().unwrap();
+    buf.into_inner()
+}
+
+/// First face texture colour of a baked item: every fixture item below uses a
+/// single solid layer texture, so this identifies the selected model.
+fn baked_layer_rgb(baked: &mc_render::assets::BakedItem) -> [u8; 3] {
+    let face = &baked.model.elements[0].faces[mc_render::assets::FACE_NORTH];
+    let tex = face.tex.as_ref().expect("layer face must be textured");
+    [tex.pix[0].r, tex.pix[0].g, tex.pix[0].b]
+}
+
+fn wand_stack(cmd: Option<f32>) -> rustc_hash::FxHashMap<String, mc_render::nbt::NbtValue> {
+    use mc_render::nbt::NbtValue::{Compound, Float, Int, List};
+    let mut stack = rustc_hash::FxHashMap::default();
+    stack.insert(
+        "id".to_owned(),
+        mc_render::nbt::NbtValue::String("minecraft:wand".to_owned()),
+    );
+    stack.insert("count".to_owned(), Int(1));
+    if let Some(cmd) = cmd {
+        stack.insert(
+            "components".to_owned(),
+            Compound(rustc_hash::FxHashMap::from_iter([(
+                "minecraft:custom_model_data".to_owned(),
+                Compound(rustc_hash::FxHashMap::from_iter([(
+                    "floats".to_owned(),
+                    List(vec![Float(cmd)]),
+                )])),
+            )])),
+        );
+    }
+    stack
+}
+
+fn pick_stack(
+    damage: i32,
+    max_damage: i32,
+) -> rustc_hash::FxHashMap<String, mc_render::nbt::NbtValue> {
+    use mc_render::nbt::NbtValue::{Compound, Int};
+    rustc_hash::FxHashMap::from_iter([
+        (
+            "id".to_owned(),
+            mc_render::nbt::NbtValue::String("minecraft:pick".to_owned()),
+        ),
+        ("count".to_owned(), Int(1)),
+        (
+            "components".to_owned(),
+            Compound(rustc_hash::FxHashMap::from_iter([
+                ("minecraft:damage".to_owned(), Int(damage)),
+                ("minecraft:max_damage".to_owned(), Int(max_damage)),
+            ])),
+        ),
+    ])
+}
+
+#[test]
+fn item_override_custom_model_data_selects_last_match() {
+    let assets = AssetPack::from_bytes(build_item_audit_assets_zip(true)).unwrap();
+    // No component: base model, nothing to honour.
+    let plain = assets.resolve_item_stack("minecraft:wand", None, &wand_stack(None));
+    assert_eq!(baked_layer_rgb(&plain.baked.unwrap()), [40, 80, 220]);
+    assert!(!plain.ignored_cmd);
+    assert!(!plain.builtin_unresolved);
+    // Below every threshold: base model, but the component was not honoured.
+    let low = assets.resolve_item_stack("minecraft:wand", None, &wand_stack(Some(0.0)));
+    assert_eq!(baked_layer_rgb(&low.baked.unwrap()), [40, 80, 220]);
+    assert!(low.ignored_cmd);
+    // First threshold: alternate model, component honoured.
+    let hot = assets.resolve_item_stack("minecraft:wand", None, &wand_stack(Some(1.0)));
+    assert_eq!(baked_layer_rgb(&hot.baked.unwrap()), [220, 40, 40]);
+    assert!(!hot.ignored_cmd);
+    // Both thresholds hold: the last matching override wins, like the client.
+    let over = assets.resolve_item_stack("minecraft:wand", None, &wand_stack(Some(2.0)));
+    assert_eq!(baked_layer_rgb(&over.baked.unwrap()), [40, 220, 40]);
+    assert!(!over.ignored_cmd);
+    // Legacy int tag feeds the same predicate.
+    let mut legacy = wand_stack(None);
+    legacy.insert(
+        "tag".to_owned(),
+        mc_render::nbt::NbtValue::Compound(rustc_hash::FxHashMap::from_iter([(
+            "CustomModelData".to_owned(),
+            mc_render::nbt::NbtValue::Int(2),
+        )])),
+    );
+    let legacy_hot = assets.resolve_item_stack("minecraft:wand", None, &legacy);
+    assert_eq!(baked_layer_rgb(&legacy_hot.baked.unwrap()), [40, 220, 40]);
+    assert!(!legacy_hot.ignored_cmd);
+}
+
+#[test]
+fn item_override_damage_predicates_use_sensible_defaults() {
+    let assets = AssetPack::from_bytes(build_item_audit_assets_zip(true)).unwrap();
+    // damage 8/10: both `damage:0.5` and `damaged:1` hold, last one wins.
+    let worn = assets.resolve_item_stack("minecraft:pick", None, &pick_stack(8, 10));
+    assert_eq!(baked_layer_rgb(&worn.baked.unwrap()), [40, 220, 40]);
+    // damage 2/10: only `damaged:1` holds.
+    let used = assets.resolve_item_stack("minecraft:pick", None, &pick_stack(2, 10));
+    assert_eq!(baked_layer_rgb(&used.baked.unwrap()), [40, 220, 40]);
+    // Undamaged: no override matches, base model.
+    let fresh = assets.resolve_item_stack("minecraft:pick", None, &pick_stack(0, 10));
+    assert_eq!(baked_layer_rgb(&fresh.baked.unwrap()), [40, 80, 220]);
+}
+
+fn write_wand_entities(path: &std::path::Path, cmds: &[Option<f32>]) {
+    write_display_entities(path, cmds.len() as i32, |nbt| {
+        for (i, cmd) in cmds.iter().enumerate() {
+            nbt_tag_string(nbt, "id", "minecraft:item_display");
+            nbt_doubles(nbt, "Pos", &[6.0 + 2.0 * i as f64, 6.0, 8.0]);
+            nbt_tag_header(nbt, 10, "item");
+            nbt_tag_string(nbt, "id", "minecraft:wand");
+            if let Some(cmd) = cmd {
+                nbt_tag_header(nbt, 10, "components");
+                nbt_tag_header(nbt, 10, "minecraft:custom_model_data");
+                nbt_float_list(nbt, "floats", &[*cmd]);
+                nbt.push(0);
+                nbt.push(0);
+            }
+            nbt.push(0);
+            nbt_tag_string(nbt, "item_display", "none");
+            nbt.push(0);
+        }
+    });
+}
+
+#[test]
+fn item_display_override_changes_render_and_honours_cmd() {
+    let assets = AssetPack::from_bytes(build_item_audit_assets_zip(true)).unwrap();
+    let path = std::env::temp_dir().join(format!("mc_render_wand_override_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&path);
+    write_wand_entities(&path, &[Some(2.0), None]);
+    let scene = load_world(&path, Some(&assets)).unwrap();
+    assert_eq!(
+        serde_json::to_value(scene.entity_warnings).unwrap()["ignoredCustomModelData"]
+            .as_u64()
+            .unwrap_or(0),
+        0,
+        "a honoured custom_model_data must not be counted"
+    );
+    let camera = Camera {
+        x: 7.0,
+        y: 6.2,
+        z: 13.0,
+        yaw: 180.0,
+        pitch: 0.0,
+        fov: 50.0,
+        width: 160,
+        height: 100,
+        night_vision: false,
+    };
+    let alt = render_png(&scene, Some(&assets), camera).unwrap();
+    write_wand_entities(&path, &[Some(0.0), None]);
+    let scene = load_world(&path, Some(&assets)).unwrap();
+    assert_eq!(
+        serde_json::to_value(scene.entity_warnings).unwrap()["ignoredCustomModelData"]
+            .as_u64()
+            .unwrap_or(0),
+        1,
+        "an unhonoured custom_model_data still counts"
+    );
+    // Same camera, same slots: only the override target differs.
+    let base = render_png(&scene, Some(&assets), camera).unwrap();
+    assert_ne!(
+        alt, base,
+        "custom_model_data must select the alternate model"
+    );
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+fn write_builtin_item_entities(path: &std::path::Path) {
+    write_display_entities(path, 4, |nbt| {
+        for (i, id) in [
+            "minecraft:chest",
+            "minecraft:player_head",
+            "minecraft:shield",
+            "minecraft:conduit",
+        ]
+        .iter()
+        .enumerate()
+        {
+            nbt_tag_string(nbt, "id", "minecraft:item_display");
+            nbt_doubles(nbt, "Pos", &[6.0 + 2.0 * i as f64, 6.0, 8.0]);
+            nbt_tag_header(nbt, 10, "item");
+            nbt_tag_string(nbt, "id", id);
+            nbt.push(0);
+            nbt_tag_string(nbt, "item_display", "none");
+            nbt.push(0);
+        }
+    });
+}
+
+#[test]
+fn builtin_entity_items_render_as_block_entities_not_cubes() {
+    let assets = AssetPack::from_bytes(build_item_audit_assets_zip(true)).unwrap();
+    let path = std::env::temp_dir().join(format!("mc_render_builtin_items_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&path);
+    write_builtin_item_entities(&path);
+    let scene = load_world(&path, Some(&assets)).unwrap();
+    let warnings = serde_json::to_value(scene.entity_warnings).unwrap();
+    // Conduit has no block-entity model: counted once instead of a cube.
+    assert_eq!(warnings["unresolvedBuiltinItems"], 1);
+    let displays: Vec<_> = scene
+        .chunks
+        .values()
+        .flat_map(|chunk| chunk.displays.iter())
+        .collect();
+    // Conduit is skipped, the other three render.
+    assert_eq!(displays.len(), 3);
+    for display in displays {
+        let model = display
+            .model
+            .as_ref()
+            .expect("builtin item must resolve a model");
+        assert!(!model.elements.is_empty());
+        assert!(!model.is_full_cube, "builtin item must not be a unit cube");
+        let (w, h, d) = (
+            display.bounds.max_x - display.bounds.min_x,
+            display.bounds.max_y - display.bounds.min_y,
+            display.bounds.max_z - display.bounds.min_z,
+        );
+        assert!(
+            w < 1.0 - 1e-9 || h < 1.0 - 1e-9 || d < 1.0 - 1e-9,
+            "builtin item bounds must not be the unit cube: {w} {h} {d}"
+        );
+    }
+    // The builtin/entity display map still applies (chest item keeps gui).
+    let chest = assets.resolve_item_stack("minecraft:chest", None, &wand_stack(None));
+    let baked = chest
+        .baked
+        .expect("chest item resolves via block-entity model");
+    assert!(baked.display.contains_key("gui"));
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn shield_renders_when_its_texture_is_present() {
+    let assets = AssetPack::from_bytes(build_item_audit_assets_zip(true)).unwrap();
+    let shield = assets.resolve_item_stack("minecraft:shield", None, &wand_stack(None));
+    let baked = shield
+        .baked
+        .expect("shield resolves with its entity texture");
+    assert_eq!(baked.model.elements.len(), 2);
+    assert!(!shield.builtin_unresolved);
+    assert!(baked.display.contains_key("thirdperson_righthand"));
+
+    let bare = AssetPack::from_bytes(build_item_audit_assets_zip(false)).unwrap();
+    let missing = bare.resolve_item_stack("minecraft:shield", None, &wand_stack(None));
+    assert!(missing.baked.is_none());
+    assert!(missing.builtin_unresolved);
+}
+
+#[test]
+fn trident_renders_through_static_model() {
+    let assets = AssetPack::from_bytes(build_item_audit_assets_zip(true)).unwrap();
+    let trident = assets.resolve_item_stack("minecraft:trident", None, &wand_stack(None));
+    let baked = trident
+        .baked
+        .expect("trident resolves with its entity texture");
+    assert_eq!(baked.model.elements.len(), 5);
+}
+
+#[test]
+fn left_hand_display_transform_mirrors() {
+    use mc_render::math::Affine3x4;
+    let assets = AssetPack::from_bytes(build_item_audit_assets_zip(true)).unwrap();
+    // Missing left entry: mirror of the right entry (conjugation by (-1,1,1)).
+    let bracer = assets.resolve_item("minecraft:bracer").unwrap();
+    let right = bracer.display_matrix("thirdperson_righthand");
+    let left = bracer.display_matrix("thirdperson_lefthand");
+    let mirror = Affine3x4::scale(-1.0, 1.0, 1.0)
+        .mul(&right)
+        .mul(&Affine3x4::scale(-1.0, 1.0, 1.0));
+    for (got, want) in left.0.iter().zip(mirror.0.iter()) {
+        assert!(
+            (got - want).abs() < 1e-12,
+            "left {left:?} != mirror {mirror:?}"
+        );
+    }
+    // Explicit left entry: used verbatim, never mirrored.
+    let gauntlet = assets.resolve_item("minecraft:gauntlet").unwrap();
+    let explicit = gauntlet.display_matrix("thirdperson_lefthand");
+    let want = Affine3x4::translation(7.0 / 16.0, 8.0 / 16.0, 9.0 / 16.0)
+        .mul(&mc_render::assets::euler_xyz(
+            40.0_f64.to_radians(),
+            50.0_f64.to_radians(),
+            60.0_f64.to_radians(),
+        ))
+        .mul(&Affine3x4::scale(2.0, 2.0, 2.0));
+    for (got, want) in explicit.0.iter().zip(want.0.iter()) {
+        assert!((got - want).abs() < 1e-12);
+    }
+    // No entry at all: identity.
+    let none = gauntlet.display_matrix("head");
+    assert_eq!(none.0, Affine3x4::IDENTITY.0);
+}
