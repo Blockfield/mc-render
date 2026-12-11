@@ -30,6 +30,8 @@ const MAX_CACHE_WORLDS: usize = 4;
 const MAX_DISPLAY_REFERENCES: usize = 16_384;
 const MAX_DISPLAY_ENTITIES: usize = 4096;
 const MAX_DISPLAYS_PER_CHUNK: usize = 512;
+/// Light sources seeded per chunk when light must be recomputed.
+const MAX_CHUNK_LIGHTS: usize = 512;
 const MAX_DISPLAY_CHUNKS: i64 = 256;
 const MAX_DISPLAY_OVERLAYS: usize = 512;
 const MAX_DISPLAY_TEXT_BYTES: usize = 32 << 20;
@@ -182,6 +184,9 @@ pub struct EntityWarnings {
     pub ignored_custom_model_data: usize,
     #[serde(skip_serializing_if = "is_zero")]
     pub unsupported_item_components: usize,
+    /// Displays with a zero or near-zero scale axis: invisible in game too.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub degenerate_displays: usize,
 }
 
 fn is_zero(value: &usize) -> bool {
@@ -195,6 +200,7 @@ impl EntityWarnings {
             && self.display_limit_exceeded == 0
             && self.ignored_custom_model_data == 0
             && self.unsupported_item_components == 0
+            && self.degenerate_displays == 0
     }
 }
 
@@ -1176,6 +1182,10 @@ impl<'a> AnvilLoader<'a> {
         for ch in self.scene.chunks.values_mut() {
             ch.max_section_y = ch.sections.keys().copied().max().unwrap_or(i32::MIN);
         }
+        if !self.scene.has_data {
+            self.scene
+                .warn("world has no blocks: the image shows only the sky".to_owned());
+        }
         if self.scene.has_data {
             if self.scene.needs_light() {
                 self.scene.compute_lighting();
@@ -1318,6 +1328,7 @@ fn ingest_region_chunk(
 
     let mut pending_sections: Vec<(i32, SectionData)> = Vec::new();
     let mut pending_lights: Vec<(i32, i32, i32, u8)> = Vec::new();
+    let mut dropped_lights = 0usize;
     let mut unpacked = [0u16; 4096];
     let mut pal_ids = Vec::new();
     let mut invisible_lights = Vec::new();
@@ -1461,14 +1472,18 @@ fn ingest_region_chunk(
             let mut non_empty = false;
             for (i, &pi_u16) in unpacked.iter().enumerate() {
                 let pi = pi_u16 as usize;
-                if invisible_lights[pi] > 0 && pending_lights.len() < 512 {
-                    let (ly, lz, lx) = ((i >> 8) & 15, (i >> 4) & 15, i & 15);
-                    pending_lights.push((
-                        cx * 16 + lx as i32,
-                        sy * 16 + ly as i32,
-                        cz * 16 + lz as i32,
-                        invisible_lights[pi],
-                    ));
+                if invisible_lights[pi] > 0 {
+                    if pending_lights.len() < MAX_CHUNK_LIGHTS {
+                        let (ly, lz, lx) = ((i >> 8) & 15, (i >> 4) & 15, i & 15);
+                        pending_lights.push((
+                            cx * 16 + lx as i32,
+                            sy * 16 + ly as i32,
+                            cz * 16 + lz as i32,
+                            invisible_lights[pi],
+                        ));
+                    } else {
+                        dropped_lights += 1;
+                    }
                     continue;
                 }
                 let id = pal_ids[pi];
@@ -1478,7 +1493,7 @@ fn ingest_region_chunk(
                 blocks[i] = id;
                 non_empty = true;
                 let lvl = scene.defs[id as usize].light_level;
-                if lvl > 0 && pending_lights.len() < 512 {
+                if lvl > 0 && pending_lights.len() < MAX_CHUNK_LIGHTS {
                     let (ly, lz, lx) = ((i >> 8) & 15, (i >> 4) & 15, i & 15);
                     pending_lights.push((
                         cx * 16 + lx as i32,
@@ -1486,6 +1501,8 @@ fn ingest_region_chunk(
                         cz * 16 + lz as i32,
                         lvl,
                     ));
+                } else if lvl > 0 {
+                    dropped_lights += 1;
                 }
             }
             if non_empty {
@@ -1522,6 +1539,11 @@ fn ingest_region_chunk(
         }
     }
 
+    if dropped_lights > 0 {
+        scene.warn(format!(
+            "chunk ({cx}, {cz}): {dropped_lights} light sources over the {MAX_CHUNK_LIGHTS}-per-chunk limit were ignored for relighting"
+        ));
+    }
     if !pending_sections.is_empty() || !pending_lights.is_empty() {
         let ch = scene.chunks.entry((cx, cz)).or_default();
         for (sy, sec) in pending_sections {
@@ -1875,6 +1897,7 @@ fn ingest_entity_chunk(
                     !length_sq.is_finite() || length_sq >= 1e8
                 })
             }) {
+                scene.entity_warnings.degenerate_displays += 1;
                 continue;
             }
             let anchor = [px, py, pz];
