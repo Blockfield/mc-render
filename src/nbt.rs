@@ -8,7 +8,9 @@ use rustc_hash::FxHashMap;
 pub const MAX_REGION_BYTES: usize = 32 << 20;
 pub const MAX_CHUNK_NBT: usize = 8 << 20;
 pub(crate) const MAX_EXTERNAL_BYTES: usize = MAX_CHUNK_NBT + (64 << 10);
-pub const MAX_SCENE_NBT: usize = 256 << 20;
+/// Per region file: decompressed chunk bytes plus parsed values, so one
+/// 32 MiB region cannot inflate without bound while large maps still load whole.
+pub const MAX_REGION_NBT: usize = 256 << 20;
 const MAX_NBT_DEPTH: usize = 64;
 
 #[derive(Debug)]
