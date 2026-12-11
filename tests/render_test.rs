@@ -3788,7 +3788,7 @@ fn weighted_variants_differ_by_position_and_stay_deterministic() {
     reader.next_frame(&mut pixels).unwrap();
     let mut reds = 0;
     let mut blues = 0;
-    for px in pixels.chunks_exact(3) {
+    for px in pixels.as_chunks::<3>().0 {
         if px[0] > 150 {
             reds += 1;
         } else if px[2] > 150 {
