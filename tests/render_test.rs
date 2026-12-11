@@ -557,6 +557,10 @@ fn build_display_assets_zip() -> Vec<u8> {
             make_solid_png(128, 128, 128, 255),
         ),
         (
+            "assets/minecraft/textures/block/oak_planks.png",
+            make_solid_png(160, 120, 80, 255),
+        ),
+        (
             "assets/minecraft/textures/item/apple.png",
             make_solid_png(220, 30, 30, 255),
         ),
@@ -880,4 +884,108 @@ fn textures_sample_nearest_texel() {
     };
     assert_eq!(tex.sample(0.45, 0.5).r, 0);
     assert_eq!(tex.sample(0.55, 0.5).r, 255);
+}
+
+#[test]
+fn sign_faces_render_their_own_four_lines() {
+    let assets = AssetPack::from_bytes(build_display_assets_zip()).unwrap();
+    let path = std::env::temp_dir().join(format!("mc_render_signs_{}", std::process::id()));
+    let region = path.join("region");
+    std::fs::create_dir_all(&region).unwrap();
+    let render = |face: &str| {
+        let mut nbt = Vec::new();
+        nbt_tag_header(&mut nbt, 10, "");
+        nbt_tag_header(&mut nbt, 9, "sections");
+        nbt.push(10);
+        nbt.extend_from_slice(&1i32.to_be_bytes());
+        nbt_tag_byte(&mut nbt, "Y", 0);
+        nbt_tag_header(&mut nbt, 10, "block_states");
+        nbt_tag_header(&mut nbt, 9, "palette");
+        nbt.push(10);
+        nbt.extend_from_slice(&2i32.to_be_bytes());
+        for name in ["minecraft:air", "minecraft:oak_sign"] {
+            nbt_tag_string(&mut nbt, "Name", name);
+            nbt.push(0);
+        }
+        nbt_tag_header(&mut nbt, 12, "data");
+        nbt.extend_from_slice(&256i32.to_be_bytes());
+        for i in 0..256 {
+            let word: u64 = if i == 8 { 1 << 32 } else { 0 };
+            nbt.extend_from_slice(&word.to_be_bytes());
+        }
+        nbt.extend_from_slice(&[0, 0]);
+        nbt_tag_header(&mut nbt, 9, "block_entities");
+        nbt.push(10);
+        nbt.extend_from_slice(&1i32.to_be_bytes());
+        nbt_tag_string(&mut nbt, "id", "minecraft:sign");
+        nbt_tag_int(&mut nbt, "x", 8);
+        nbt_tag_int(&mut nbt, "y", 0);
+        nbt_tag_int(&mut nbt, "z", 8);
+        nbt_tag_header(&mut nbt, 10, face);
+        nbt_tag_string(&mut nbt, "color", "red");
+        nbt_tag_byte(&mut nbt, "has_glowing_text", 1);
+        nbt_tag_header(&mut nbt, 9, "messages");
+        nbt.push(8);
+        nbt.extend_from_slice(&4i32.to_be_bytes());
+        for line in [r#""AA""#, r#""A""#, r#""A""#, r#""AAAA""#] {
+            nbt_write_str(&mut nbt, line);
+        }
+        nbt.extend_from_slice(&[0, 0, 0]);
+        std::fs::write(region.join("r.0.0.mca"), make_single_chunk_mca(&nbt)).unwrap();
+        let scene = load_world(&path, Some(&assets)).unwrap();
+        let text = &scene.chunks[&(0, 0)].displays;
+        if face != "ignored" {
+            assert_eq!(text[0].model.as_ref().unwrap().elements.len(), 4);
+        }
+        let front = Camera {
+            x: 8.5,
+            y: 0.75,
+            z: 10.0,
+            yaw: 180.0,
+            pitch: 0.0,
+            fov: 38.0,
+            width: 160,
+            height: 160,
+            night_vision: false,
+        };
+        let back = Camera {
+            z: 7.0,
+            yaw: 0.0,
+            ..front
+        };
+        [front, back].map(|camera| render_png(&scene, Some(&assets), camera).unwrap())
+    };
+    let [blank_front, blank_back] = render("ignored");
+    let [front, back] = render("front_text");
+    assert_ne!(front, blank_front);
+    assert_eq!(back, blank_back);
+    let [front, back] = render("back_text");
+    assert_eq!(front, blank_front);
+    assert_ne!(back, blank_back);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn sign_rotation_and_hanging_supports_change_geometry() {
+    use std::collections::BTreeMap;
+
+    let assets = AssetPack::from_bytes(build_display_assets_zip()).unwrap();
+    let model = |name: &str, property: &str, value: &str| {
+        assets
+            .resolve_model(
+                name,
+                &BTreeMap::from([(property.into(), value.into())]),
+                &format!("{name}:{value}"),
+            )
+            .unwrap()
+    };
+    let south = model("minecraft:oak_sign", "rotation", "0");
+    let turned = model("minecraft:oak_sign", "rotation", "1");
+    assert!(turned.elements[0].bounds.min_z < south.elements[0].bounds.min_z);
+    let straight = model("minecraft:oak_hanging_sign", "attached", "false");
+    let angled = model("minecraft:oak_hanging_sign", "attached", "true");
+    let wall = model("minecraft:oak_wall_hanging_sign", "facing", "south");
+    assert_eq!(straight.elements.len(), 3);
+    assert_ne!(straight.elements[1].inv_mat.0, angled.elements[1].inv_mat.0);
+    assert_eq!(wall.elements.len(), 4);
 }
