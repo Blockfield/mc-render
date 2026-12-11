@@ -1296,10 +1296,10 @@ fn display_item_components_and_text_appearance_survive_nbt_loading() {
         render_png(&fixture(false), Some(&assets), camera).unwrap(),
     );
     let font = assets.font().unwrap();
-    assert!(
-        font.glyphs.contains_key(&'🚀'),
-        "nested unihex ZIP supplies the glyph"
-    );
+    assert!(font.has_glyph('🚀'), "nested unihex ZIP supplies the glyph");
+    // Unihex rows decode on first use, not at font load.
+    assert!(!font.glyphs.contains_key(&'🚀'));
+    assert_eq!(font.glyph('🚀').unwrap().tex.h, 16);
     let direct = mc_render::text::bake_text(&font, r#"["🚀"," A %"]"#, 15.0, "center", 84, false);
     let translated = mc_render::text::bake_text(
         &font,

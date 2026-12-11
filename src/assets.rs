@@ -1430,6 +1430,51 @@ pub struct FontPack {
     pub glyphs: FxHashMap<char, FontGlyph>,
     pub spaces: FxHashMap<char, f32>,
     pub translations: FxHashMap<String, String>,
+    /// `unihex` tables in provider order, decoded per glyph on first use: the
+    /// full unifont has ~57k glyphs and costs >100 MB decoded up front.
+    unihex: Vec<UnihexTable>,
+    unihex_cache: RwLock<FxHashMap<char, Option<FontGlyph>>>,
+}
+
+/// Raw `.hex` text plus the byte range of each glyph's bitmap digits.
+#[derive(Debug, Default)]
+struct UnihexTable {
+    text: String,
+    rows: FxHashMap<char, (u32, u32)>,
+}
+
+impl FontPack {
+    /// Whether `ch` has a glyph: a bitmap provider or an indexed unihex row.
+    pub fn has_glyph(&self, ch: char) -> bool {
+        self.glyphs.contains_key(&ch) || self.unihex.iter().any(|t| t.rows.contains_key(&ch))
+    }
+
+    /// Bitmap glyphs win; unihex rows are the fallback (vanilla lists unifont
+    /// after the bitmap providers).
+    pub fn glyph(&self, ch: char) -> Option<FontGlyph> {
+        if let Some(g) = self.glyphs.get(&ch) {
+            return Some(g.clone());
+        }
+        if self.unihex.is_empty() {
+            return None;
+        }
+        if let Some(hit) = self
+            .unihex_cache
+            .read()
+            .ok()
+            .and_then(|m| m.get(&ch).cloned())
+        {
+            return hit;
+        }
+        let glyph = self.unihex.iter().find_map(|t| {
+            let &(a, b) = t.rows.get(&ch)?;
+            decode_hex_glyph(&t.text[a as usize..b as usize])
+        });
+        if let Ok(mut m) = self.unihex_cache.write() {
+            m.insert(ch, glyph.clone());
+        }
+        glyph
+    }
 }
 
 impl AssetPack {
@@ -1633,80 +1678,87 @@ impl AssetPack {
                 let mut text = String::new();
                 used += entry.size();
                 if entry.read_to_string(&mut text).is_ok() {
-                    Self::load_hex_glyphs(&text, pack);
+                    Self::index_hex_glyphs(text, pack);
                 }
             }
             return;
         }
         let suffix = if fp.ends_with(".hex") { "" } else { ".hex" };
         if let Some(raw) = self.read_file(&format!("assets/{ns}/font/{fp}{suffix}")) {
-            Self::load_hex_glyphs(&String::from_utf8_lossy(&raw), pack);
+            Self::index_hex_glyphs(String::from_utf8_lossy(&raw).into_owned(), pack);
         }
     }
 
-    fn load_hex_glyphs(text: &str, pack: &mut FontPack) {
-        for line in text.lines() {
+    fn index_hex_glyphs(text: String, pack: &mut FontPack) {
+        let mut rows = FxHashMap::default();
+        let mut at = 0usize;
+        for line in text.split_inclusive('\n') {
+            let start = at;
+            at += line.len();
             let Some((cp, bits)) = line.split_once(':') else {
                 continue;
             };
-            let Ok(cp) = u32::from_str_radix(cp, 16) else {
+            let Some(ch) = u32::from_str_radix(cp, 16).ok().and_then(char::from_u32) else {
                 continue;
             };
-            let Some(ch) = char::from_u32(cp) else {
-                continue;
-            };
-            if pack.glyphs.contains_key(&ch) {
-                continue;
-            }
-            let bits = bits.trim();
-            let w = match bits.len() {
-                32 => 8,
-                64 => 16,
-                96 => 24,
-                128 => 32,
-                _ => continue,
-            };
-            if !bits.bytes().all(|b| b.is_ascii_hexdigit()) {
-                continue;
-            }
-            let mut ink = Vec::with_capacity(w * 16);
-            for byte in bits.as_bytes().as_chunks::<2>().0 {
-                let value =
-                    u8::from_str_radix(std::str::from_utf8(byte.as_slice()).unwrap(), 16).unwrap();
-                ink.extend((0..8).map(|bit| value & (0x80 >> bit) != 0));
-            }
-            let has_col = |x| (0..16).any(|row| ink[row * w + x]);
-            let left = (0..w).find(|&x| has_col(x)).unwrap_or(0);
-            let right = (0..w).rfind(|&x| has_col(x)).unwrap_or(w - 1);
-            let mut pix = Vec::with_capacity((right + 1 - left) * 16);
-            for row in ink.chunks_exact(w) {
-                pix.extend(row[left..=right].iter().map(|&on| Texel {
-                    r: 255,
-                    g: 255,
-                    b: 255,
-                    a: if on { 255 } else { 0 },
-                }));
-            }
-            let w = right + 1 - left;
-            let tex = Arc::new(TexImage {
-                w,
-                h: 16,
-                pix,
-                has_transparent: true,
-                has_translucent: false,
-            });
-            pack.glyphs.entry(ch).or_insert(FontGlyph {
-                tex,
-                u0: 0.0,
-                v0: 0.0,
-                u1: 1.0,
-                v1: 1.0,
-                advance: w as f32 * 0.5 + 1.0,
-                ascent: 7.0,
-                scale: 0.5,
-            });
+            let a = start + cp.len() + 1;
+            rows.entry(ch)
+                .or_insert((a as u32, (a + bits.len()) as u32));
+        }
+        if !rows.is_empty() {
+            pack.unihex.push(UnihexTable { text, rows });
         }
     }
+}
+
+/// One unihex row's bitmap digits (8/16/24/32 px wide, 16 px tall) as a
+/// trimmed white-on-transparent glyph.
+fn decode_hex_glyph(bits: &str) -> Option<FontGlyph> {
+    let bits = bits.trim();
+    let w = match bits.len() {
+        32 => 8,
+        64 => 16,
+        96 => 24,
+        128 => 32,
+        _ => return None,
+    };
+    if !bits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut ink = Vec::with_capacity(w * 16);
+    for byte in bits.as_bytes().as_chunks::<2>().0 {
+        let value = u8::from_str_radix(std::str::from_utf8(byte.as_slice()).ok()?, 16).ok()?;
+        ink.extend((0..8).map(|bit| value & (0x80 >> bit) != 0));
+    }
+    let has_col = |x| (0..16).any(|row| ink[row * w + x]);
+    let left = (0..w).find(|&x| has_col(x)).unwrap_or(0);
+    let right = (0..w).rfind(|&x| has_col(x)).unwrap_or(w - 1);
+    let mut pix = Vec::with_capacity((right + 1 - left) * 16);
+    for row in ink.chunks_exact(w) {
+        pix.extend(row[left..=right].iter().map(|&on| Texel {
+            r: 255,
+            g: 255,
+            b: 255,
+            a: if on { 255 } else { 0 },
+        }));
+    }
+    let w = right + 1 - left;
+    Some(FontGlyph {
+        tex: Arc::new(TexImage {
+            w,
+            h: 16,
+            pix,
+            has_transparent: true,
+            has_translucent: false,
+        }),
+        u0: 0.0,
+        v0: 0.0,
+        u1: 1.0,
+        v1: 1.0,
+        advance: w as f32 * 0.5 + 1.0,
+        ascent: 7.0,
+        scale: 0.5,
+    })
 }
 
 // --- JSON schemas ---

@@ -203,12 +203,8 @@ fn shape_runs(runs: &[Run], font: &FontPack) -> Vec<Shaped> {
                 });
                 continue;
             }
-            let glyph = if font.glyphs.contains_key(&ch) {
-                ch
-            } else {
-                '\u{fffd}'
-            };
-            if let Some(g) = font.glyphs.get(&glyph) {
+            let glyph = if font.has_glyph(ch) { ch } else { '\u{fffd}' };
+            if let Some(g) = font.glyph(glyph) {
                 let mut adv = g.advance;
                 if run.style.bold {
                     adv += 1.0;
@@ -528,7 +524,7 @@ fn rasterize(
             if g.space || g.ch == '\n' {
                 continue;
             }
-            let Some(gl) = font.glyphs.get(&g.ch) else {
+            let Some(gl) = font.glyph(g.ch) else {
                 // Vanilla's missing glyph is an outlined box.
                 let a = (alpha * 255.0) as u8;
                 for (x, y, w, h) in [
