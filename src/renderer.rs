@@ -6,13 +6,12 @@ use std::sync::OnceLock;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::assets::{AssetPack, BakedElement, BakedModel, CloudPattern, Texel};
+use crate::assets::{AssetPack, BakedElement, BakedModel, CloudPattern, Texel, TintKind};
 use crate::math::{Aabb, Affine3x4, Mat3, floor_div16, safe_inv};
 use crate::world::{BlockDef, DisplayEntity, WorldScene, normal_to_face};
 
 const MAX_RAY_DIST: f64 = 256.0;
 const MAX_RAY_STEPS: usize = 450;
-const MAX_TRANSLUCENT_HITS: usize = 6;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct Camera {
@@ -380,6 +379,8 @@ struct ModelHit {
     shade: bool,
     translucent: bool,
     emissive: bool,
+    /// Dynamic tint (`TintKind::is_dynamic`): resolved per block in `shade_hit`.
+    tint_kind: TintKind,
     /// Block/item display face: lit like an entity, not like a world block.
     entity_light: bool,
 }
@@ -443,7 +444,6 @@ fn trace_ray(
 
     let mut accum = Rgb::default();
     let mut transmittance = 1.0f32;
-    let mut translucent_hits = 0usize;
     // A display plane on a voxel boundary is seen from both voxels: a
     // translucent display hit must not be blended twice.
     let mut disp_t_min = 0.0f64;
@@ -521,7 +521,8 @@ fn trace_ray(
                 })
                 .unwrap_or(0);
 
-            let mut voxel_hit = ModelHit::default();
+            let mut voxel_hits: [ModelHit; 2] = [ModelHit::default(), ModelHit::default()];
+            let mut n_voxel = 0usize;
             if id != 0 && !ch.replaced_blocks.contains(&(vx, vy, vz)) {
                 let def = &w.defs[id as usize];
                 let cull_mask = if def.cull_same_neighbor {
@@ -533,8 +534,7 @@ fn trace_ray(
                     let lox = ox - f64::from(vx);
                     let loy = oy - f64::from(vy);
                     let loz = oz - f64::from(vz);
-                    let t_cap = if disp_hit.hit { disp_hit.t } else { t_next };
-                    voxel_hit = match &def.model {
+                    let model_hit = match &def.model {
                         Some(m) => {
                             if m.is_water && w.defs[w.block_id_at(vx, vy + 1, vz) as usize].is_water
                             {
@@ -545,33 +545,56 @@ fn trace_ray(
                             } else {
                                 intersect_baked_model(
                                     m, lox, loy, loz, dx, dy, dz, inv_x, inv_y, inv_z, t_cur,
-                                    t_cap, true, enter_nx, enter_ny, enter_nz, cull_mask,
+                                    t_next, true, enter_nx, enter_ny, enter_nz, cull_mask,
                                 )
                             }
                         }
-                        None => intersect_fallback_cube(
+                        None if !def.fluid_only => intersect_fallback_cube(
                             def, lox, loy, loz, dx, dy, dz, t_cur, enter_nx, enter_ny, enter_nz,
                             cull_mask,
                         ),
+                        None => ModelHit::default(),
                     };
+                    if model_hit.hit {
+                        voxel_hits[0] = model_hit;
+                        n_voxel = 1;
+                    }
+                    // Waterlogged blocks draw the host model and the fluid in one cell.
+                    if let Some(fluid) = &def.fluid
+                        && let h = intersect_fluid(
+                            w, vx, vy, vz, fluid, lox, loy, loz, dx, dy, dz, inv_x, inv_y, inv_z,
+                            t_cur, t_next, enter_nx, enter_ny, enter_nz,
+                        )
+                        && h.hit
+                    {
+                        voxel_hits[n_voxel] = h;
+                        n_voxel += 1;
+                    }
+                    if n_voxel == 2 && voxel_hits[1].t < voxel_hits[0].t {
+                        voxel_hits.swap(0, 1);
+                    }
                 }
             }
 
-            // Pick nearer of voxel_hit and disp_hit.
-            let (chosen, is_disp) = match (voxel_hit.hit, disp_hit.hit) {
-                (true, true) => {
-                    if disp_hit.t < voxel_hit.t {
-                        (disp_hit, true)
-                    } else {
-                        (voxel_hit, false)
-                    }
-                }
-                (true, false) => (voxel_hit, false),
-                (false, true) => (disp_hit, true),
-                (false, false) => (ModelHit::default(), false),
-            };
+            // Blend nearer-first: display plane vs up to two voxel hits in this cell.
+            let mut plane: [(ModelHit, bool); 3] = [Default::default(); 3];
+            let mut n_plane = 0usize;
+            for hit in voxel_hits.iter().take(n_voxel) {
+                plane[n_plane] = (*hit, false);
+                n_plane += 1;
+            }
+            if disp_hit.hit {
+                plane[n_plane] = (disp_hit, true);
+                n_plane += 1;
+            }
+            plane[..n_plane].sort_by(|a, b| {
+                a.0.t
+                    .partial_cmp(&b.0.t)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
 
-            if chosen.hit {
+            for (chosen, is_disp) in plane.iter().take(n_plane) {
+                let (chosen, is_disp) = (*chosen, *is_disp);
                 let hx = ox + dx * chosen.t;
                 let hy = oy + dy * chosen.t;
                 let hz = oz + dz * chosen.t;
@@ -608,7 +631,7 @@ fn trace_ray(
                 } else {
                     1.0
                 };
-                if alpha >= 1.0 || (!is_disp && translucent_hits >= MAX_TRANSLUCENT_HITS) {
+                if alpha >= 1.0 {
                     accum.r += transmittance * col.r;
                     accum.g += transmittance * col.g;
                     accum.b += transmittance * col.b;
@@ -619,14 +642,16 @@ fn trace_ray(
                 accum.g += transmittance * alpha * col.g;
                 accum.b += transmittance * alpha * col.b;
                 transmittance *= 1.0 - alpha;
-                translucent_hits += 1;
+                if transmittance < 0.02 {
+                    transmittance = 0.0;
+                    break;
+                }
                 if is_disp {
                     disp_t_min = chosen.t + 1e-6;
-                    // The block behind the text may still be in this voxel.
-                    if translucent_hits <= MAX_TRANSLUCENT_HITS {
-                        continue;
-                    }
                 }
+            }
+            if transmittance <= 0.0 {
+                break;
             }
         }
 
@@ -735,6 +760,23 @@ fn compute_cull_mask(w: &WorldScene, vx: i32, vy: i32, vz: i32, id: u16, is_wate
     mask
 }
 
+#[inline]
+fn face_sample(
+    f: &crate::assets::BakedFace,
+    fi: usize,
+    lx: f64,
+    ly: f64,
+    lz: f64,
+    b: &Aabb,
+) -> Texel {
+    if f.tint_kind.is_dynamic() {
+        // Biome/state tints are resolved per block in shade_hit, not baked.
+        f.sample_raw(fi, lx, ly, lz, b)
+    } else {
+        f.sample(fi, lx, ly, lz, b)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn intersect_full_water(
     m: &BakedModel,
@@ -761,7 +803,7 @@ fn intersect_full_water(
     }
     let f = &m.elements[0].faces[fi];
     let (lx, ly, lz) = (ox + dx * t_enter, oy + dy * t_enter, oz + dz * t_enter);
-    let px = f.sample(fi, lx, ly, lz, &Aabb::UNIT);
+    let px = face_sample(f, fi, lx, ly, lz, &Aabb::UNIT);
     let (u, v) = face_uv(lx, ly, lz, nx, ny, nz);
     ModelHit {
         hit: true,
@@ -779,7 +821,224 @@ fn intersect_full_water(
         shade: f.shade,
         translucent: true,
         emissive: f.emissive,
+        tint_kind: f.tint_kind,
         entity_light: false,
+    }
+}
+
+/// Fluid surface for one cell: flat top at the vanilla level height, `still`
+/// texture on top/bottom and `flow` on the sides of running fluid, faces
+/// culled against same-fluid neighbours and solid blocks.
+#[allow(clippy::too_many_arguments)]
+fn intersect_fluid(
+    w: &WorldScene,
+    vx: i32,
+    vy: i32,
+    vz: i32,
+    fluid: &crate::world::FluidDef,
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    inv_x: f64,
+    inv_y: f64,
+    inv_z: f64,
+    t_min: f64,
+    t_max: f64,
+    enter_nx: i32,
+    enter_ny: i32,
+    enter_nz: i32,
+) -> ModelHit {
+    let same_height = |nx: i32, ny: i32, nz: i32| -> Option<f64> {
+        let nid = w.block_id_at(nx, ny, nz);
+        if nid == 0 {
+            return None;
+        }
+        w.defs[nid as usize]
+            .fluid
+            .as_ref()
+            .filter(|f| f.lava == fluid.lava)
+            .map(|f| f.own_height())
+    };
+    let capped = same_height(vx, vy + 1, vz).is_some();
+    let top = if capped { 1.0 } else { fluid.own_height() };
+    if top <= 0.01 {
+        return ModelHit::default();
+    }
+    // Side faces are hidden inside neighbouring fluid at equal-or-higher
+    // level or inside a solid block; the top is hidden under fluid above.
+    let mut culled = [false; 6];
+    if capped {
+        culled[1] = true;
+    }
+    let below = w.block_id_at(vx, vy - 1, vz);
+    if below != 0
+        && (w.defs[below as usize].solid
+            || w.defs[below as usize]
+                .fluid
+                .as_ref()
+                .is_some_and(|f| f.lava == fluid.lava))
+    {
+        culled[0] = true;
+    }
+    for (dir, (nx, nz)) in [(vx, vz - 1), (vx, vz + 1), (vx - 1, vz), (vx + 1, vz)]
+        .into_iter()
+        .enumerate()
+    {
+        // dir 0..3 -> FACE_NORTH, SOUTH, WEST, EAST = 2,3,4,5.
+        let fi = 2 + dir;
+        let nid = w.block_id_at(nx, vy, nz);
+        if nid == 0 {
+            continue;
+        }
+        let nd = &w.defs[nid as usize];
+        let neighbor_hides = nd.solid
+            || nd
+                .fluid
+                .as_ref()
+                .filter(|f| f.lava == fluid.lava)
+                .is_some_and(|f| {
+                    let h = if same_height(nx, vy + 1, nz).is_some() {
+                        1.0
+                    } else {
+                        f.own_height()
+                    };
+                    h >= top - 1e-3
+                });
+        if neighbor_hides {
+            culled[fi] = true;
+        }
+    }
+
+    // Box [0,0,0]x[1,top,1] slab test, both faces (fluid is double-sided).
+    let tx1 = (0.0 - ox) * inv_x;
+    let tx2 = (1.0 - ox) * inv_x;
+    let (mut enter, mut exit) = if tx1 <= tx2 { (tx1, tx2) } else { (tx2, tx1) };
+    let (mut enx, mut eny, mut enz) = if tx1 <= tx2 { (-1, 0, 0) } else { (1, 0, 0) };
+    let ty1 = (0.0 - oy) * inv_y;
+    let ty2 = (top - oy) * inv_y;
+    let (tminy, tmaxy, fny0, fny1) = if ty1 <= ty2 {
+        (ty1, ty2, -1, 1)
+    } else {
+        (ty2, ty1, 1, -1)
+    };
+    if tminy > enter {
+        enter = tminy;
+        (enx, eny, enz) = (0, fny0, 0);
+    }
+    exit = exit.min(tmaxy);
+    let tz1 = (0.0 - oz) * inv_z;
+    let tz2 = (1.0 - oz) * inv_z;
+    let (tminz, tmaxz, fnz0, _fnz1) = if tz1 <= tz2 {
+        (tz1, tz2, -1, 1)
+    } else {
+        (tz2, tz1, 1, -1)
+    };
+    if tminz > enter {
+        enter = tminz;
+        (enx, eny, enz) = (0, 0, fnz0);
+    }
+    exit = exit.min(tmaxz);
+    if enter > exit || exit < t_min || enter > t_max {
+        return ModelHit::default();
+    }
+    // Flowing cells (or steps down to a neighbour) use the flow texture on sides.
+    let mut flowing = fluid.level > 0;
+    if !flowing {
+        for (nx, nz) in [(vx + 1, vz), (vx - 1, vz), (vx, vz + 1), (vx, vz - 1)] {
+            if let Some(h) = same_height(nx, vy, nz)
+                && (h - top).abs() > 1e-3
+            {
+                flowing = true;
+                break;
+            }
+        }
+    }
+    let tex = |fi: usize| {
+        if fi == 1 || fi == 0 || !flowing {
+            &fluid.textures.still
+        } else {
+            &fluid.textures.flow
+        }
+    };
+    let test = |t: f64, lnx: i32, lny: i32, lnz: i32| -> Option<ModelHit> {
+        if t < t_min || t > t_max {
+            return None;
+        }
+        let fi = normal_to_face(lnx, lny, lnz);
+        if culled[fi] {
+            return None;
+        }
+        let (lx, ly, lz) = (ox + dx * t, oy + dy * t, oz + dz * t);
+        let (mu, mv) = (lx, lz);
+        let (u, v) = match fi {
+            1 => (mu.clamp(0.0, 1.0) as f32, (1.0 - mv).clamp(0.0, 1.0) as f32),
+            0 => (mu.clamp(0.0, 1.0) as f32, mv.clamp(0.0, 1.0) as f32),
+            _ => face_uv(lx, ly / top.max(1e-6), lz, lnx, lny, lnz),
+        };
+        let px = tex(fi).sample(u, v);
+        if px.a <= 12 {
+            return None;
+        }
+        let (in_x, in_y, in_z) =
+            dominant_axis_normal(f64::from(lnx), f64::from(lny), f64::from(lnz));
+        Some(ModelHit {
+            hit: true,
+            t,
+            nx: f64::from(lnx),
+            ny: f64::from(lny),
+            nz: f64::from(lnz),
+            in_x,
+            in_y,
+            in_z,
+            u,
+            v,
+            sample: px,
+            shade: !fluid.lava,
+            translucent: !fluid.lava,
+            emissive: fluid.lava,
+            tint_index: None,
+            tint_kind: if fluid.lava {
+                TintKind::None
+            } else {
+                TintKind::Water
+            },
+            entity_light: false,
+        })
+    };
+    if let Some(hit) = test(enter, enx, eny, enz) {
+        return hit;
+    }
+    if enter < t_min && t_min <= exit {
+        // The ray enters the voxel already inside the fluid (e.g. water around
+        // stairs): report the entry surface instead of missing it entirely.
+        let (in_x, in_y, in_z) = if enter_nx == 0 && enter_ny == 0 && enter_nz == 0 {
+            dominant_axis_normal(-dx, -dy, -dz)
+        } else {
+            (enter_nx, enter_ny, enter_nz)
+        };
+        if let Some(hit) = test(t_min, in_x, in_y, in_z) {
+            return hit;
+        }
+    }
+    // Back face: recompute which slab gives the exit.
+    let (ex, ey, ez) = {
+        let ex = if tx1 <= tx2 { tx2 } else { tx1 };
+        let ey = if ty1 <= ty2 { ty2 } else { ty1 };
+        let ez = if tz1 <= tz2 { tz2 } else { tz1 };
+        (ex, ey, ez)
+    };
+    if ex <= ey && ex <= ez {
+        let n = if tx1 <= tx2 { (1, 0, 0) } else { (-1, 0, 0) };
+        test(ex, n.0, n.1, n.2).unwrap_or_default()
+    } else if ey <= ez {
+        let n = (0, if ty1 <= ty2 { fny1 } else { fny0 }, 0);
+        test(ey, n.0, n.1, n.2).unwrap_or_default()
+    } else {
+        let n = (0, 0, if tz1 <= tz2 { 1 } else { -1 });
+        test(ez, n.0, n.1, n.2).unwrap_or_default()
     }
 }
 
@@ -825,6 +1084,7 @@ fn intersect_fallback_cube(
         shade: def.light_level < 12,
         translucent: def.transparent,
         emissive: def.light_level >= 12,
+        tint_kind: TintKind::None,
         entity_light: false,
     }
 }
@@ -1002,6 +1262,7 @@ fn intersect_unit_box_fallback(
         shade: true,
         translucent: color.a < 250,
         emissive: false,
+        tint_kind: TintKind::None,
         entity_light: false,
     }
 }
@@ -1042,7 +1303,7 @@ fn intersect_baked_model(
             return ModelHit::default();
         }
         let (lx, ly, lz) = (ox + dx * t_min, oy + dy * t_min, oz + dz * t_min);
-        let px = f.sample(fi, lx, ly, lz, &e.box_aabb);
+        let px = face_sample(f, fi, lx, ly, lz, &e.box_aabb);
         if px.a <= 12 {
             // Transparent cutout on front face (e.g. leaves, glass) -> test back faces too.
             return intersect_baked_model(
@@ -1082,6 +1343,7 @@ fn intersect_baked_model(
             shade: f.shade,
             translucent: f.translucent,
             emissive: f.emissive,
+            tint_kind: f.tint_kind,
             entity_light: false,
         };
     }
@@ -1216,7 +1478,7 @@ fn intersect_element_faces(
             return None;
         }
         let (lx, ly, lz) = (ox + dx * t, oy + dy * t, oz + dz * t);
-        let px = f.sample(fi, lx, ly, lz, b);
+        let px = face_sample(f, fi, lx, ly, lz, b);
         if px.a == 0 || (!f.translucent && px.a <= 12) {
             return None;
         }
@@ -1249,6 +1511,7 @@ fn intersect_element_faces(
             shade: f.shade,
             translucent: f.translucent,
             emissive: f.emissive,
+            tint_kind: f.tint_kind,
             entity_light: false,
         })
     };
@@ -1293,9 +1556,18 @@ fn shade_hit(
     hz: f64,
     sky: Rgb,
 ) -> Rgb {
-    let ar = f32::from(h.sample.r) / 255.0;
-    let ag = f32::from(h.sample.g) / 255.0;
-    let ab = f32::from(h.sample.b) / 255.0;
+    let mut ar = f32::from(h.sample.r) / 255.0;
+    let mut ag = f32::from(h.sample.g) / 255.0;
+    let mut ab = f32::from(h.sample.b) / 255.0;
+    // Biome/state tints are baked as plains white in tests and resolved here per block.
+    if h.tint_kind.is_dynamic() {
+        let def = &w.defs[w.block_id_at(vx, vy, vz) as usize];
+        if let Some(tint) = w.resolve_tint(h.tint_kind, def.tint_param, vx, vy, vz) {
+            ar *= tint[0];
+            ag *= tint[1];
+            ab *= tint[2];
+        }
+    }
 
     if h.emissive {
         return apply_fog(Rgb::new(ar, ag, ab), sky, h.t);

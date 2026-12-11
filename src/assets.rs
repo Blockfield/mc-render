@@ -59,6 +59,53 @@ impl TexImage {
     }
 }
 
+/// How a face tint is resolved. `Grass`, `Foliage` and `Water` follow the biome at the
+/// block, `Redstone` and `Stem` the block state; `Fixed` is a constant colour.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TintKind {
+    #[default]
+    None,
+    Grass,
+    Foliage,
+    Water,
+    Redstone,
+    Stem,
+    Fixed,
+}
+
+impl TintKind {
+    /// Tints the renderer resolves per hit instead of baking one colour into the face.
+    pub fn is_dynamic(self) -> bool {
+        matches!(
+            self,
+            Self::Grass | Self::Foliage | Self::Water | Self::Redstone | Self::Stem
+        )
+    }
+
+    /// Tint kind and the plains/default colour for faces with a `tintindex` on `short`.
+    pub fn for_block(short: &str) -> (Self, [f32; 3]) {
+        use crate::biome::PLAINS;
+        match short {
+            "birch_leaves" => (Self::Fixed, [0.502, 0.655, 0.333]), // #80a755
+            "spruce_leaves" => (Self::Fixed, [0.380, 0.600, 0.380]), // #619961
+            "lily_pad" => (Self::Fixed, [0.125, 0.502, 0.188]),     // #208030
+            "attached_melon_stem" | "attached_pumpkin_stem" => {
+                (Self::Fixed, [0.878, 0.784, 0.078]) // #e0c814
+            }
+            "melon_stem" | "pumpkin_stem" => (Self::Stem, crate::biome::stem_color(7)),
+            "redstone_wire" => (Self::Redstone, crate::biome::redstone_color(15)),
+            "water" | "water_cauldron" | "bubble_column" => (Self::Water, PLAINS.water),
+            s if s.contains("water") => (Self::Water, PLAINS.water),
+            s if s.contains("leaves") || s.contains("vine") => (Self::Foliage, PLAINS.foliage),
+            s if s.contains("grass") || s.contains("fern") || s.contains("sugar_cane") => {
+                (Self::Grass, PLAINS.grass)
+            }
+            // A tintindex without a known colour source renders untinted, as the client does.
+            _ => (Self::None, [1.0, 1.0, 1.0]),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct BakedFace {
     pub present: bool,
@@ -68,8 +115,10 @@ pub struct BakedFace {
     pub u1: f32,
     pub v1: f32,
     pub uv_rot: u16, // 0, 90, 180, 270 clockwise degrees
+    /// Default (plains) colour; applied by [`BakedFace::sample`] outside the world renderer.
     pub tint: [f32; 3],
     pub tint_index: Option<i32>,
+    pub tint_kind: TintKind,
     pub shade: bool,
     pub translucent: bool,
     pub emissive: bool,
@@ -87,6 +136,7 @@ impl Default for BakedFace {
             uv_rot: 0,
             tint: [1.0, 1.0, 1.0],
             tint_index: None,
+            tint_kind: TintKind::None,
             shade: true,
             translucent: false,
             emissive: false,
@@ -98,6 +148,19 @@ impl BakedFace {
     /// Sample this face at element-local point `(lx, ly, lz)` on face `fi` of `box_aabb`.
     #[inline]
     pub fn sample(&self, fi: usize, lx: f64, ly: f64, lz: f64, b: &Aabb) -> Texel {
+        let mut px = self.sample_raw(fi, lx, ly, lz, b);
+        if self.tint[0] != 1.0 || self.tint[1] != 1.0 || self.tint[2] != 1.0 {
+            px.r = ((px.r as f32 * self.tint[0]).clamp(0.0, 255.0)) as u8;
+            px.g = ((px.g as f32 * self.tint[1]).clamp(0.0, 255.0)) as u8;
+            px.b = ((px.b as f32 * self.tint[2]).clamp(0.0, 255.0)) as u8;
+        }
+        px
+    }
+
+    /// Like [`Self::sample`] without the default tint, for faces whose tint depends
+    /// on the block position or state (`tint_kind.is_dynamic()`).
+    #[inline]
+    pub fn sample_raw(&self, fi: usize, lx: f64, ly: f64, lz: f64, b: &Aabb) -> Texel {
         let Some(tex) = &self.tex else {
             return Texel::default();
         };
@@ -127,13 +190,7 @@ impl BakedFace {
         };
         let u = self.u0 + (self.u1 - self.u0) * rs;
         let v = self.v0 + (self.v1 - self.v0) * rt;
-        let mut px = tex.sample(u, v);
-        if self.tint[0] != 1.0 || self.tint[1] != 1.0 || self.tint[2] != 1.0 {
-            px.r = ((px.r as f32 * self.tint[0]).clamp(0.0, 255.0)) as u8;
-            px.g = ((px.g as f32 * self.tint[1]).clamp(0.0, 255.0)) as u8;
-            px.b = ((px.b as f32 * self.tint[2]).clamp(0.0, 255.0)) as u8;
-        }
-        px
+        tex.sample(u, v)
     }
 }
 
@@ -160,6 +217,14 @@ pub struct BakedModel {
     pub is_water: bool,
     pub cull_same_neighbor: bool,
     pub light_level: u8,
+}
+
+/// Textures of one fluid: `still` for the flat surface and bottom, `flow` for sides and
+/// sloped surfaces.
+#[derive(Debug, Clone)]
+pub struct FluidTextures {
+    pub still: Arc<TexImage>,
+    pub flow: Arc<TexImage>,
 }
 
 /// Baked `item_display` model: block-model elements or extruded `generated`
@@ -684,7 +749,7 @@ impl AssetPack {
         let (ns, raw_name) = split_ns(full_name);
         let clean_name = raw_name.strip_prefix("clip_").unwrap_or(raw_name);
         let light_level = block_light_level(clean_name, props);
-        let is_emissive = light_level >= 10 || is_self_lit_block(clean_name, props);
+        let is_emissive = is_fullbright_material(clean_name);
 
         if clean_name == "water" || clean_name == "lava" {
             return self.build_fluid_model(clean_name, props);
@@ -808,6 +873,18 @@ impl AssetPack {
         })
     }
 
+    /// Still and flowing textures of water or lava; `None` when the pack has no still texture.
+    pub fn fluid_textures(&self, lava: bool) -> Option<FluidTextures> {
+        let (still, flow) = if lava {
+            ("minecraft:block/lava_still", "minecraft:block/lava_flow")
+        } else {
+            ("minecraft:block/water_still", "minecraft:block/water_flow")
+        };
+        let still = self.texture(still)?;
+        let flow = self.texture(flow).unwrap_or_else(|| still.clone());
+        Some(FluidTextures { still, flow })
+    }
+
     fn build_fluid_model(
         &self,
         name: &str,
@@ -842,6 +919,7 @@ impl AssetPack {
             uv_rot: 0,
             tint,
             tint_index: None,
+            tint_kind: Default::default(),
             shade: is_water,
             translucent: is_water,
             emissive: !is_water,
@@ -902,6 +980,7 @@ impl AssetPack {
                     uv_rot: 0,
                     tint: [1.0, 1.0, 1.0],
                     tint_index: None,
+                    tint_kind: Default::default(),
                     shade: true,
                     translucent: tex.has_translucent,
                     emissive: false,
@@ -1081,10 +1160,10 @@ impl AssetPack {
                 continue;
             };
             let (u0, v0, u1, v1) = compute_face_uv(fi, re.from, re.to, rf.uv.as_deref());
-            let tint = if rf.tintindex.is_some_and(|i| i >= 0) {
-                biome_tint_for(short_name)
+            let (tint_kind, tint) = if rf.tintindex.is_some_and(|i| i >= 0) {
+                TintKind::for_block(short_name)
             } else {
-                [1.0, 1.0, 1.0]
+                (TintKind::None, [1.0, 1.0, 1.0])
             };
             let translucent = force_translucent || tex.has_translucent;
             faces[fi] = BakedFace {
@@ -1097,6 +1176,7 @@ impl AssetPack {
                 uv_rot: rf.rotation.rem_euclid(360) as u16,
                 tint,
                 tint_index: rf.tintindex,
+                tint_kind,
                 shade: elem_shade && !emissive,
                 translucent,
                 emissive,
@@ -1931,76 +2011,92 @@ fn is_translucent_name(short: &str) -> bool {
         || short == "nether_portal"
 }
 
-fn biome_tint_for(short: &str) -> [f32; 3] {
-    // Vanilla plains biome defaults (Minecraft 1.21.1 BiomeColors / BlockColors).
-    match short {
-        "birch_leaves" => [0.502, 0.655, 0.333],  // #80a755
-        "spruce_leaves" => [0.380, 0.600, 0.380], // #619961
-        "lily_pad" => [0.125, 0.502, 0.188],      // #208030
-        "water" | "water_cauldron" | "bubble_column" => [0.247, 0.463, 0.894], // #3f76e4
-        "redstone_wire" => [0.75, 0.08, 0.04],
-        s if s.contains("leaves") || s.contains("vine") => [0.467, 0.671, 0.184], // #77ab2f
-        s if s.contains("grass")
-            || s.contains("fern")
-            || s.contains("sugar_cane")
-            || s.contains("moss") =>
-        {
-            [0.569, 0.741, 0.349] // #91bd59 plains grass
-        }
-        _ => [0.569, 0.741, 0.349],
-    }
-}
-
+/// Block light emitted by a block state, as the vanilla `lightLevel` of the block.
+/// Unknown (modded) names containing `lamp`, `lantern`, `neon` or `glow` emit 15/14
+/// unless a `lit`/`powered` property says they are off.
 pub fn block_light_level(short: &str, props: &BTreeMap<String, String>) -> u8 {
-    let lit = props.get("lit").map(String::as_str);
-    if matches!(
-        short,
-        "redstone_lamp"
-            | "furnace"
-            | "blast_furnace"
-            | "smoker"
-            | "campfire"
-            | "soul_campfire"
-            | "candle"
-    ) || short.ends_with("_candle")
-        || short.contains("copper_bulb")
-    {
-        if lit != Some("true") {
-            return 0;
+    let prop = |key: &str| props.get(key).map(String::as_str);
+    let lit = prop("lit") != Some("false");
+    let count = |key: &str| prop(key).and_then(|v| v.parse::<u8>().ok());
+    let lit_only = |level: u8| {
+        if prop("lit") == Some("true") {
+            level
+        } else {
+            0
         }
-        return match short {
-            "soul_campfire" => 10,
-            s if s.contains("candle") => 9,
-            s if s.contains("furnace") || s == "smoker" => 13,
-            _ => 15,
-        };
-    }
+    };
     match short {
-        "glowstone"
+        "torch" | "wall_torch" | "end_rod" => 14,
+        "soul_torch" | "soul_wall_torch" | "soul_lantern" | "soul_fire" | "crying_obsidian" => 10,
+        "lantern"
+        | "glowstone"
         | "sea_lantern"
         | "shroomlight"
         | "ochre_froglight"
         | "verdant_froglight"
         | "pearlescent_froglight"
         | "jack_o_lantern"
-        | "lantern"
         | "beacon"
+        | "conduit"
         | "lava"
         | "fire"
-        | "conduit"
         | "end_gateway"
-        | "end_portal" => 15,
-        "torch" | "wall_torch" | "end_rod" | "glow_berries" => 14,
-        "soul_lantern" | "soul_torch" | "soul_wall_torch" | "soul_fire" => 10,
-        "crying_obsidian" | "respawn_anchor" => 10,
-        "redstone_torch" | "redstone_wall_torch" | "glow_lichen" => 7,
-        "amethyst_cluster" | "magma_block" => 5,
-        s if s.contains("lamp") || s.contains("light_bulb") || s.contains("fluorescent") => 15,
-        s if s.contains("lantern") || s.contains("neon") || s.contains("glow") => 14,
+        | "end_portal"
+        | "lava_cauldron" => 15,
+        "redstone_torch" | "redstone_wall_torch" => lit_only(7),
+        "redstone_lamp" => lit_only(15),
+        "campfire" => lit_only(15),
+        "soul_campfire" => lit_only(10),
+        "furnace" | "blast_furnace" | "smoker" => lit_only(13),
+        "redstone_ore" | "deepslate_redstone_ore" => lit_only(9),
+        "copper_bulb" => lit_only(15),
+        "exposed_copper_bulb" => lit_only(12),
+        "weathered_copper_bulb" => lit_only(8),
+        "oxidized_copper_bulb" => lit_only(4),
+        "candle_cake" => lit_only(3),
+        "candle" => lit_only(3 * count("candles").unwrap_or(1).clamp(1, 4)),
+        s if s.ends_with("_candle") => lit_only(3 * count("candles").unwrap_or(1).clamp(1, 4)),
+        "sea_pickle" if prop("waterlogged") == Some("true") => {
+            3 + 3 * count("pickles").unwrap_or(1).clamp(1, 4)
+        }
+        "sea_pickle" => 0,
+        "respawn_anchor" => match count("charges").unwrap_or(0) {
+            0 => 0,
+            n => (4 * n.min(4)).saturating_sub(1).min(15),
+        },
+        "magma_block" => 3,
+        "amethyst_cluster" => 5,
+        "large_amethyst_bud" => 4,
+        "medium_amethyst_bud" => 2,
+        "small_amethyst_bud" => 1,
+        "glow_lichen" => 7,
+        "cave_vines" | "cave_vines_plant" if prop("berries") == Some("true") => 14,
+        "enchanting_table" | "ender_chest" => 7,
+        "nether_portal" => 11,
+        "sculk_catalyst" => 6,
+        "sculk_sensor"
+        | "calibrated_sculk_sensor"
+        | "brewing_stand"
+        | "dragon_egg"
+        | "end_portal_frame" => 1,
+        s if s.contains("lamp") || s.contains("light_bulb") || s.contains("fluorescent") => {
+            if lit && prop("powered") != Some("false") {
+                15
+            } else {
+                0
+            }
+        }
+        s if (s.contains("lantern") || s.contains("neon") || s.contains("glow")) && lit => 14,
         _ => 0,
     }
 }
 
-fn is_self_lit_block(short: &str, props: &BTreeMap<String, String>) -> bool {
-    block_light_level(short, props) >= 12
+/// Blocks the client draws at full brightness regardless of light (`emissiveRendering`
+/// and fluids that carry their own glow). Other emitters light their surroundings and
+/// are shaded through the lightmap like any block.
+pub fn is_fullbright_material(short: &str) -> bool {
+    matches!(
+        short,
+        "lava" | "magma_block" | "fire" | "soul_fire" | "end_portal" | "end_gateway"
+    )
 }
