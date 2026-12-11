@@ -14,16 +14,16 @@ use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
 
 fn make_solid_png(r: u8, g: u8, b: u8, a: u8) -> Vec<u8> {
+    make_texture_png(&[r, g, b, a].repeat(16 * 16))
+}
+
+fn make_texture_png(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut enc = png::Encoder::new(&mut out, 16, 16);
     enc.set_color(png::ColorType::Rgba);
     enc.set_depth(png::BitDepth::Eight);
     let mut w = enc.write_header().unwrap();
-    let mut data = Vec::with_capacity(16 * 16 * 4);
-    for _ in 0..(16 * 16) {
-        data.extend_from_slice(&[r, g, b, a]);
-    }
-    w.write_image_data(&data).unwrap();
+    w.write_image_data(data).unwrap();
     drop(w);
     out
 }
@@ -2031,6 +2031,17 @@ fn build_fluid_assets_zip() -> Vec<u8> {
             make_solid_png(220, 220, 220, 170),
         ),
         (
+            "assets/minecraft/textures/block/lava_still.png",
+            make_solid_png(255, 100, 0, 255),
+        ),
+        (
+            "assets/minecraft/textures/block/lava_flow.png",
+            // A red upstream half and yellow downstream half expose UV rotation.
+            make_texture_png(
+                &[[255, 0, 0, 255].repeat(128), [255, 255, 0, 255].repeat(128)].concat(),
+            ),
+        ),
+        (
             "assets/minecraft/textures/block/water_flow.png",
             make_solid_png(220, 220, 220, 170),
         ),
@@ -2212,6 +2223,91 @@ fn build_decor_assets_zip() -> Vec<u8> {
 
 fn fluid_assets() -> AssetPack {
     AssetPack::from_bytes(build_fluid_assets_zip()).unwrap()
+}
+
+#[test]
+fn fluid_levels_share_sloped_edges_and_rotate_the_flow_texture() {
+    let assets = fluid_assets();
+    let mut sec = TestSection::new(
+        4,
+        vec![
+            ("minecraft:air", &[]),
+            ("minecraft:lava", &[("level", "0")]),
+            ("minecraft:lava", &[("level", "3")]),
+            ("minecraft:lava", &[("level", "7")]),
+        ],
+    );
+    for x in 7..=9 {
+        sec.set(x, 1, 8, (x - 6) as u16);
+    }
+    let scene = load_test_world("fluid_slope", &[sec], None, &assets);
+    let side = render_frame(
+        "fluid_side",
+        &scene,
+        &assets,
+        cam(8.5, 65.0, 13.5, 180.0, 0.0, 42.0, 192),
+    );
+    let top = render_frame(
+        "fluid_top",
+        &scene,
+        &assets,
+        cam(8.5, 68.5, 8.5, 180.0, 89.9, 50.0, 192),
+    );
+
+    // The middle block spans columns 68..124. Its silhouette must descend
+    // inside the block and meet both neighbours without a step or a hole.
+    let is_lava = |frame: &Frame, x: usize, y: usize| frame.rgb[(y * frame.w + x) * 3 + 2] < 40;
+    let edge = |x| (0..96).find(|&y| is_lava(&side, x, y)).unwrap();
+    assert!(edge(115) > edge(77) + 12, "flat middle cell");
+    for x in 63..130 {
+        assert!(edge(x).abs_diff(edge(x + 1)) <= 2, "step at x={x}");
+        assert!(
+            (edge(x)..95).all(|y| is_lava(&side, x, y)),
+            "side gap at x={x}"
+        );
+    }
+    for y in 84..108 {
+        assert!((24..168).all(|x| is_lava(&top, x, y)), "top gap at y={y}");
+    }
+    let upstream = top.mean(76, 90, 84, 102);
+    let downstream = top.mean(108, 90, 116, 102);
+    assert!(
+        upstream[1] < 10.0 && downstream[1] > 245.0,
+        "flow must follow +X"
+    );
+}
+
+#[test]
+fn water_beside_a_stacked_column_reaches_the_full_shared_edge() {
+    let assets = fluid_assets();
+    let mut sec = TestSection::new(
+        4,
+        vec![
+            ("minecraft:air", &[]),
+            ("minecraft:water", &[("level", "0")]),
+            ("minecraft:water", &[("level", "7")]),
+            ("minecraft:stone", &[]),
+        ],
+    );
+    sec.set(7, 1, 8, 1);
+    sec.set(7, 2, 8, 1);
+    sec.set(8, 1, 8, 2);
+    // A neutral backdrop makes gaps visible through the translucent water.
+    for x in 6..=10 {
+        for y in 1..=3 {
+            sec.set(x, y, 7, 3);
+        }
+    }
+    let scene = load_test_world("water_column", &[sec], None, &assets);
+    let frame = render_frame(
+        "water_column",
+        &scene,
+        &assets,
+        cam(8.5, 65.0, 13.5, 180.0, 0.0, 42.0, 192),
+    );
+    // Just inside the shallow cell, the slope starts at y=66 and descends east.
+    assert_eq!(frame.blue_pixels(74, 55, 78, 60), 20);
+    assert_eq!(frame.blue_pixels(110, 55, 114, 60), 0);
 }
 
 fn stairs_world(name: &str, waterlogged: &'static str, assets: &AssetPack) -> Frame {

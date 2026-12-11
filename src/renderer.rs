@@ -6,7 +6,9 @@ use std::sync::OnceLock;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::assets::{AssetPack, BakedElement, BakedModel, BakedTri, CloudPattern, Texel, TintKind};
+use crate::assets::{
+    AssetPack, BakedElement, BakedModel, BakedTri, CloudPattern, TexImage, Texel, TintKind,
+};
 use crate::math::{Aabb, Affine3x4, Mat3, floor_div16, safe_inv};
 use crate::sky::{Environment, Sky};
 use crate::world::{BlockDef, DisplayEntity, WorldScene, normal_to_face};
@@ -615,7 +617,7 @@ fn trace_ray(
                     if let Some(fluid) = &def.fluid
                         && let h = intersect_fluid(
                             w, vx, vy, vz, fluid, lox, loy, loz, dx, dy, dz, inv_x, inv_y, inv_z,
-                            t_cur, t_next, enter_nx, enter_ny, enter_nz,
+                            t_cur, t_next,
                         )
                         && h.hit
                     {
@@ -950,9 +952,28 @@ fn intersect_full_water(
     }
 }
 
-/// Fluid surface for one cell: flat top at the vanilla level height, `still`
-/// texture on top/bottom and `flow` on the sides of running fluid, faces
-/// culled against same-fluid neighbours and solid blocks.
+/// LiquidBlockRenderer gives source-height columns ten times the weight of
+/// lower levels. Air contributes zero, solid cells are excluded.
+fn fluid_corner(center: f64, a: f64, b: f64, diagonal: impl FnOnce() -> f64) -> f64 {
+    if a == 1.0 || b == 1.0 {
+        return 1.0;
+    }
+    let opposite = if a > 0.0 || b > 0.0 { diagonal() } else { -1.0 };
+    if opposite == 1.0 {
+        return 1.0;
+    }
+    let mut sum = 0.0;
+    let mut total = 0.0;
+    for h in [center, a, b, opposite] {
+        if h >= 0.0 {
+            let weight = if h >= 0.8 { 10.0 } else { 1.0 };
+            sum += weight * h;
+            total += weight;
+        }
+    }
+    sum / total
+}
+
 #[allow(clippy::too_many_arguments)]
 fn intersect_fluid(
     w: &WorldScene,
@@ -971,199 +992,156 @@ fn intersect_fluid(
     inv_z: f64,
     t_min: f64,
     t_max: f64,
-    enter_nx: i32,
-    enter_ny: i32,
-    enter_nz: i32,
 ) -> ModelHit {
-    let same_height = |nx: i32, ny: i32, nz: i32| -> Option<f64> {
-        let nid = w.block_id_at(nx, ny, nz);
-        if nid == 0 {
-            return None;
-        }
-        w.defs[nid as usize]
-            .fluid
-            .as_ref()
-            .filter(|f| f.lava == fluid.lava)
-            .map(|f| f.own_height())
-    };
-    let capped = same_height(vx, vy + 1, vz).is_some();
-    let top = if capped { 1.0 } else { fluid.own_height() };
-    if top <= 0.01 {
-        return ModelHit::default();
-    }
-    // Side faces are hidden inside neighbouring fluid at equal-or-higher
-    // level or inside a solid block; the top is hidden under fluid above.
-    let mut culled = [false; 6];
-    if capped {
-        culled[1] = true;
-    }
-    let below = w.block_id_at(vx, vy - 1, vz);
-    if below != 0
-        && (w.defs[below as usize].solid
-            || w.defs[below as usize]
-                .fluid
-                .as_ref()
-                .is_some_and(|f| f.lava == fluid.lava))
-    {
-        culled[0] = true;
-    }
-    for (dir, (nx, nz)) in [(vx, vz - 1), (vx, vz + 1), (vx - 1, vz), (vx + 1, vz)]
-        .into_iter()
-        .enumerate()
-    {
-        // dir 0..3 -> FACE_NORTH, SOUTH, WEST, EAST = 2,3,4,5.
-        let fi = 2 + dir;
-        let nid = w.block_id_at(nx, vy, nz);
-        if nid == 0 {
-            continue;
-        }
-        let nd = &w.defs[nid as usize];
-        let neighbor_hides = nd.solid
-            || nd
-                .fluid
-                .as_ref()
-                .filter(|f| f.lava == fluid.lava)
-                .is_some_and(|f| {
-                    let h = if same_height(nx, vy + 1, nz).is_some() {
-                        1.0
-                    } else {
-                        f.own_height()
-                    };
-                    h >= top - 1e-3
-                });
-        if neighbor_hides {
-            culled[fi] = true;
-        }
-    }
-
-    // Box [0,0,0]x[1,top,1] slab test, both faces (fluid is double-sided).
-    let tx1 = (0.0 - ox) * inv_x;
-    let tx2 = (1.0 - ox) * inv_x;
-    let (mut enter, mut exit) = if tx1 <= tx2 { (tx1, tx2) } else { (tx2, tx1) };
-    let (mut enx, mut eny, mut enz) = if tx1 <= tx2 { (-1, 0, 0) } else { (1, 0, 0) };
-    let ty1 = (0.0 - oy) * inv_y;
-    let ty2 = (top - oy) * inv_y;
-    let (tminy, tmaxy, fny0, fny1) = if ty1 <= ty2 {
-        (ty1, ty2, -1, 1)
-    } else {
-        (ty2, ty1, 1, -1)
-    };
-    if tminy > enter {
-        enter = tminy;
-        (enx, eny, enz) = (0, fny0, 0);
-    }
-    exit = exit.min(tmaxy);
-    let tz1 = (0.0 - oz) * inv_z;
-    let tz2 = (1.0 - oz) * inv_z;
-    let (tminz, tmaxz, fnz0, _fnz1) = if tz1 <= tz2 {
-        (tz1, tz2, -1, 1)
-    } else {
-        (tz2, tz1, 1, -1)
-    };
-    if tminz > enter {
-        enter = tminz;
-        (enx, eny, enz) = (0, 0, fnz0);
-    }
-    exit = exit.min(tmaxz);
-    if enter > exit || exit < t_min || enter > t_max {
-        return ModelHit::default();
-    }
-    // Flowing cells (or steps down to a neighbour) use the flow texture on sides.
-    let mut flowing = fluid.level > 0;
-    if !flowing {
-        for (nx, nz) in [(vx + 1, vz), (vx - 1, vz), (vx, vz + 1), (vx, vz - 1)] {
-            if let Some(h) = same_height(nx, vy, nz)
-                && (h - top).abs() > 1e-3
-            {
-                flowing = true;
-                break;
+    let at = |x, y, z| &w.defs[w.block_id_at(vx + x, vy + y, vz + z) as usize];
+    let same = |def: &BlockDef| def.fluid.as_ref().is_some_and(|f| f.lava == fluid.lava);
+    let capped = same(at(0, 1, 0));
+    let height = |x, z| {
+        let def = at(x, 0, z);
+        if let Some(f) = def.fluid.as_ref().filter(|f| f.lava == fluid.lava) {
+            if capped || same(at(x, 1, z)) {
+                1.0
+            } else {
+                f.own_height()
             }
-        }
-    }
-    let tex = |fi: usize| {
-        if fi == 1 || fi == 0 || !flowing {
-            &fluid.textures.still
+        } else if def.solid {
+            -1.0
         } else {
-            &fluid.textures.flow
+            0.0
         }
     };
-    let test = |t: f64, lnx: i32, lny: i32, lnz: i32| -> Option<ModelHit> {
-        if t < t_min || t > t_max {
-            return None;
+    let (north, south, west, east) = (height(0, -1), height(0, 1), height(-1, 0), height(1, 0));
+    let [nw, ne, sw, se] = if capped {
+        [1.0; 4]
+    } else {
+        let h = fluid.own_height();
+        [
+            fluid_corner(h, north, west, || height(-1, -1)),
+            fluid_corner(h, north, east, || height(1, -1)),
+            fluid_corner(h, south, west, || height(-1, 1)),
+            fluid_corner(h, south, east, || height(1, 1)),
+        ]
+    };
+
+    // The DDA already clips the ray to the unit voxel. Include both ends
+    // so a hit on a shared edge survives rounding in either cell.
+    const EPS: f64 = 1e-7;
+    let mut best = ModelHit::default();
+    let mut hit = |t: f64, (nx, ny, nz): (i32, i32, i32), tex: &TexImage, u: f64, v: f64| {
+        if best.hit && t >= best.t {
+            return;
         }
-        let fi = normal_to_face(lnx, lny, lnz);
-        if culled[fi] {
-            return None;
+        let (u, v) = (u as f32, v as f32);
+        let sample = tex.sample(u, v);
+        if sample.a <= 12 {
+            return;
         }
-        let (lx, ly, lz) = (ox + dx * t, oy + dy * t, oz + dz * t);
-        let (mu, mv) = (lx, lz);
-        let (u, v) = match fi {
-            1 => (mu.clamp(0.0, 1.0) as f32, (1.0 - mv).clamp(0.0, 1.0) as f32),
-            0 => (mu.clamp(0.0, 1.0) as f32, mv.clamp(0.0, 1.0) as f32),
-            _ => face_uv(lx, ly / top.max(1e-6), lz, lnx, lny, lnz),
-        };
-        let px = tex(fi).sample(u, v);
-        if px.a <= 12 {
-            return None;
-        }
-        let (in_x, in_y, in_z) =
-            dominant_axis_normal(f64::from(lnx), f64::from(lny), f64::from(lnz));
-        Some(ModelHit {
+        best = ModelHit {
             hit: true,
             t,
-            nx: f64::from(lnx),
-            ny: f64::from(lny),
-            nz: f64::from(lnz),
-            in_x,
-            in_y,
-            in_z,
+            nx: f64::from(nx),
+            ny: f64::from(ny),
+            nz: f64::from(nz),
+            in_x: nx,
+            in_y: ny,
+            in_z: nz,
             u,
             v,
-            sample: px,
+            sample,
             shade: !fluid.lava,
             translucent: !fluid.lava,
             emissive: fluid.lava,
-            tint_index: None,
             tint_kind: if fluid.lava {
                 TintKind::None
             } else {
                 TintKind::Water
             },
-            entity_light: false,
-        })
-    };
-    if let Some(hit) = test(enter, enx, eny, enz) {
-        return hit;
-    }
-    if enter < t_min && t_min <= exit {
-        // The ray enters the voxel already inside the fluid (e.g. water around
-        // stairs): report the entry surface instead of missing it entirely.
-        let (in_x, in_y, in_z) = if enter_nx == 0 && enter_ny == 0 && enter_nz == 0 {
-            dominant_axis_normal(-dx, -dy, -dz)
-        } else {
-            (enter_nx, enter_ny, enter_nz)
+            ..Default::default()
         };
-        if let Some(hit) = test(t_min, in_x, in_y, in_z) {
-            return hit;
+    };
+    let range = t_min - EPS..=t_max + EPS;
+    let still = &fluid.textures.still;
+    let flow = &fluid.textures.flow;
+    if !capped {
+        // Two planes y = nw + ax*x + az*z share the NW-SE diagonal.
+        for (ax, az, east_half) in [(ne - nw, se - ne, true), (se - sw, sw - nw, false)] {
+            let t = (nw + ax * ox + az * oz - oy) / (dy - ax * dx - az * dz);
+            if !range.contains(&t) {
+                continue;
+            }
+            let (x, z) = (ox + t * dx, oz + t * dz);
+            if (east_half && x + EPS < z) || (!east_half && z + EPS < x) {
+                continue;
+            }
+            // Flow depends on neighbouring levels before corner smoothing.
+            // A spill into a lower cell adds a full source height to the drop.
+            let drop_to = |x, z| {
+                let neighbor = at(x, 0, z);
+                if let Some(f) = &neighbor.fluid {
+                    if f.lava == fluid.lava {
+                        return fluid.own_height() - f.own_height();
+                    }
+                } else if !neighbor.solid
+                    && let Some(f) = &at(x, -1, z).fluid
+                    && f.lava == fluid.lava
+                {
+                    return fluid.own_height() + 8.0 / 9.0 - f.own_height();
+                }
+                0.0
+            };
+            let fx = drop_to(1, 0) - drop_to(-1, 0);
+            let fz = drop_to(0, 1) - drop_to(0, -1);
+            // Rotate the central half of the flow sprite with +V downhill.
+            let len = (fx * fx + fz * fz).sqrt();
+            if len > EPS {
+                let (x, z) = ((x - 0.5) * 0.5 / len, (z - 0.5) * 0.5 / len);
+                hit(
+                    t,
+                    (0, 1, 0),
+                    flow,
+                    0.5 + x * fz - z * fx,
+                    0.5 + x * fx + z * fz,
+                );
+            } else {
+                hit(t, (0, 1, 0), still, x, z);
+            }
         }
     }
-    // Back face: recompute which slab gives the exit.
-    let (ex, ey, ez) = {
-        let ex = if tx1 <= tx2 { tx2 } else { tx1 };
-        let ey = if ty1 <= ty2 { ty2 } else { ty1 };
-        let ez = if tz1 <= tz2 { tz2 } else { tz1 };
-        (ex, ey, ez)
-    };
-    if ex <= ey && ex <= ez {
-        let n = if tx1 <= tx2 { (1, 0, 0) } else { (-1, 0, 0) };
-        test(ex, n.0, n.1, n.2).unwrap_or_default()
-    } else if ey <= ez {
-        let n = (0, if ty1 <= ty2 { fny1 } else { fny0 }, 0);
-        test(ey, n.0, n.1, n.2).unwrap_or_default()
-    } else {
-        let n = (0, 0, if tz1 <= tz2 { 1 } else { -1 });
-        test(ez, n.0, n.1, n.2).unwrap_or_default()
+
+    // Same-fluid neighbours share both edge heights, even at different levels.
+    // Only exposed edges need a side, clipped at the interpolated top.
+    for (neighbor, t, normal, start, end) in [
+        (north, -oz * inv_z, (0, 0, -1), nw, ne),
+        (south, (1.0 - oz) * inv_z, (0, 0, 1), sw, se),
+        (west, -ox * inv_x, (-1, 0, 0), nw, sw),
+        (east, (1.0 - ox) * inv_x, (1, 0, 0), ne, se),
+    ] {
+        if neighbor != 0.0 || !range.contains(&t) {
+            continue;
+        }
+        let along = if normal.0 == 0 {
+            ox + dx * t
+        } else {
+            oz + dz * t
+        };
+        let y = oy + dy * t;
+        if y <= start + along * (end - start) + EPS {
+            let u = if normal.2 < 0 || normal.0 > 0 {
+                1.0 - along
+            } else {
+                along
+            };
+            hit(t, normal, flow, u * 0.5, (1.0 - y) * 0.5);
+        }
     }
+    let t = -oy * inv_y;
+    if range.contains(&t) {
+        let below = at(0, -1, 0);
+        if !below.solid && !same(below) {
+            hit(t, (0, -1, 0), still, ox + dx * t, oz + dz * t);
+        }
+    }
+    best
 }
 
 #[allow(clippy::too_many_arguments)]
