@@ -473,6 +473,127 @@ fn night_vision_brightens_unlit_interior() {
     let _ = std::fs::remove_file(&tmp);
 }
 
+fn integrity_chunk(version: i32, sections: &[(&[&str], Option<i64>)]) -> Vec<u8> {
+    let mut nbt = Vec::new();
+    nbt_tag_header(&mut nbt, 10, "");
+    nbt_tag_int(&mut nbt, "DataVersion", version);
+    nbt_tag_header(&mut nbt, 9, "sections");
+    nbt.push(10);
+    nbt.extend_from_slice(&(sections.len() as i32).to_be_bytes());
+    for (y, (palette, first_word)) in sections.iter().enumerate() {
+        nbt_tag_byte(&mut nbt, "Y", y as i8);
+        nbt_tag_header(&mut nbt, 10, "block_states");
+        nbt_tag_header(&mut nbt, 9, "palette");
+        nbt.push(10);
+        nbt.extend_from_slice(&(palette.len() as i32).to_be_bytes());
+        for name in *palette {
+            nbt_tag_string(&mut nbt, "Name", name);
+            nbt.push(0);
+        }
+        if let Some(word) = first_word {
+            nbt_tag_header(&mut nbt, 12, "data");
+            nbt.extend_from_slice(&256i32.to_be_bytes());
+            nbt.extend_from_slice(&word.to_be_bytes());
+            nbt.extend_from_slice(&[0; 255 * 8]);
+        }
+        nbt.extend_from_slice(&[0, 0]);
+    }
+    nbt.push(0);
+    make_single_chunk_mca(&nbt)
+}
+
+#[test]
+fn external_chunk_loads_from_directory_and_zip_and_missing_payload_errors() {
+    let dir = std::env::temp_dir().join(format!("mc_render_mcc_{}", std::process::id()));
+    let regions = dir.join("world/region");
+    std::fs::create_dir_all(&regions).unwrap();
+    let mut mca = integrity_chunk(3955, &[(&["minecraft:stone"], None)]);
+    let length = u32::from_be_bytes(mca[8192..8196].try_into().unwrap()) as usize;
+    let payload = mca[8197..8196 + length].to_vec();
+    mca[8192..8197].copy_from_slice(&[0, 0, 0, 1, 0x82]);
+    mca[8197..].fill(0);
+    // Last slot of r.-1.-1 houses chunk (-1, -1).
+    mca[..4].fill(0);
+    mca[4092..4096].copy_from_slice(&[0, 0, 2, 1]);
+    let region = regions.join("r.-1.-1.mca");
+    let sidecar = regions.join("c.-1.-1.mcc");
+    std::fs::write(&region, &mca).unwrap();
+    std::fs::write(&sidecar, &payload).unwrap();
+    let zip = dir.join("package.zip");
+    let mut writer = ZipWriter::new(std::fs::File::create(&zip).unwrap());
+    for (name, bytes) in [
+        ("world/region/r.-1.-1.mca", &mca),
+        ("world/region/c.-1.-1.mcc", &payload),
+    ] {
+        writer
+            .start_file(name, SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(bytes).unwrap();
+    }
+    writer.finish().unwrap();
+    for path in [&dir, &zip] {
+        let scene = load_world(path, None).unwrap();
+        assert_ne!(scene.block_id_at(-1, 0, -1), 0, "external terrain missing");
+    }
+
+    std::fs::remove_file(sidecar).unwrap();
+    match load_world(&dir, None) {
+        Err(err) => assert!(err.contains("c.-1.-1.mcc") && err.contains("chunk (-1, -1)")),
+        Ok(_) => panic!("missing sidecar returned a scene"),
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn worker_reports_unknown_version_and_invalid_packed_palette() {
+    let dir = std::env::temp_dir().join(format!("mc_render_integrity_{}", std::process::id()));
+    let regions = dir.join("region");
+    std::fs::create_dir_all(&regions).unwrap();
+    let region = regions.join("r.0.0.mca");
+    let request = serde_json::json!({
+        "id": "integrity",
+        "packagePath": dir,
+        "camera": {"x": 8, "y": 30, "z": 8, "yaw": 0, "pitch": 70, "width": 64, "height": 64},
+    });
+    let render = |data: &[u8]| {
+        std::fs::write(&region, data).unwrap();
+        let mut response = Vec::new();
+        run_stdio_loop(Cursor::new(request.to_string()), &mut response, None).unwrap();
+        serde_json::from_slice::<serde_json::Value>(&response).unwrap()
+    };
+    let corrupt = (&["minecraft:air", "minecraft:stone"][..], Some(15));
+    let response = render(&integrity_chunk(
+        9999,
+        &[(&["minecraft:stone"], None), corrupt],
+    ));
+    assert_eq!(response["ok"], true);
+    assert!(response["pngBase64"].is_string());
+    let warnings = response["warnings"]
+        .as_array()
+        .expect("missing diagnostics");
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.as_str().unwrap().contains("unknown DataVersion 9999"))
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.as_str().unwrap().contains("section Y=1: corrupt palette"))
+    );
+
+    let response = render(&integrity_chunk(3955, &[corrupt]));
+    assert_eq!(response["ok"], false);
+    assert!(
+        response["error"]
+            .as_str()
+            .unwrap()
+            .contains("corrupt palette")
+    );
+    assert!(response.get("pngBase64").is_none());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 fn nbt_tag_int(out: &mut Vec<u8>, name: &str, v: i32) {
     nbt_tag_header(out, 3, name);
     out.extend_from_slice(&v.to_be_bytes());
