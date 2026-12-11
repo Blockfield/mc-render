@@ -33,6 +33,13 @@ When `--assets` is omitted, `mc-render` probes `MC_RENDER_ASSETS`, `CP_RENDER_AS
 
 Item frames, paintings and posed armor stands are rendered from entity chunks. For painting artwork, include the `assets/<namespace>/textures/painting/` textures in the asset pack, with `data/<namespace>/painting_variant/` definitions for custom variant sizes. Frames with a filled map use the item sprite.
 
+The `camera` object also accepts two optional fields:
+
+- `timeOfDay`: Minecraft day ticks (`0` sunrise, `6000` noon, `12000` sunset, `18000` midnight; values wrap modulo 24000). It sets the sky colour, the sun, moon and stars, and the sky-light level of the lightmap as the vanilla client computes it. Block light does not change, so torches and lamps stand out at night. `nightVision` still lifts dark places to the same floor as in daytime.
+- `weather`: `clear` (default), `rain` or `thunder`. Rain and thunder darken the sky light, grey the sky, fog and clouds and hide the sun and moon. There are no rain particles.
+
+Without `timeOfDay` the shot keeps the daytime sky without a sun, and without both fields the output is identical to v0.5.0. `timeOfDay: 6000` draws the noon sun, and `weather` alone uses noon. The one-shot CLI has `--time-of-day <ticks>` and `--weather clear|rain|thunder`.
+
 A worker response may include `entityWarnings` with counts of skipped entities and missing painting textures. `displayLimitExceeded` counts displays skipped or truncated by geometry, count or text memory limits. `ignoredCustomModelData` and `unsupportedItemComponents` count item displays rendered with an approximation for their stack components.
 
 Text displays resolve translation keys through `assets/minecraft/lang/en_us.json` and use the component's fallback text when a key is absent. For Unicode glyphs outside the bitmap sheets, include the `unihex` provider and its ZIP or HEX data in the font stack.

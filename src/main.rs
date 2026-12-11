@@ -3,7 +3,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use mc_render::assets::AssetPack;
-use mc_render::renderer::{Camera, render_png};
+use mc_render::renderer::{Camera, render_png_env};
+use mc_render::sky::{Environment, Weather};
 use mc_render::worker::run_stdio_loop;
 use mc_render::world::load_world;
 
@@ -104,6 +105,7 @@ fn run_oneshot(args: &[String]) -> ExitCode {
         height: 720,
         night_vision: false,
     };
+    let mut env = Environment::default();
 
     let mut i = 0;
     while i < args.len() {
@@ -126,6 +128,10 @@ fn run_oneshot(args: &[String]) -> ExitCode {
             ("--fov", Some(v)) => cam.fov = parse_or_exit("--fov", v),
             ("--width", Some(v)) => cam.width = parse_or_exit("--width", v),
             ("--height", Some(v)) => cam.height = parse_or_exit("--height", v),
+            ("--time-of-day", Some(v)) => env.time_of_day = Some(parse_or_exit("--time-of-day", v)),
+            ("--weather", Some("clear")) => env.weather = Weather::Clear,
+            ("--weather", Some("rain")) => env.weather = Weather::Rain,
+            ("--weather", Some("thunder")) => env.weather = Weather::Thunder,
             ("--help" | "-h", _) => {
                 print_usage();
                 return ExitCode::SUCCESS;
@@ -177,7 +183,7 @@ fn run_oneshot(args: &[String]) -> ExitCode {
     for warning in &scene.warnings {
         eprintln!("mc-render: {warning}");
     }
-    let png = match render_png(&scene, assets.as_ref(), cam) {
+    let png = match render_png_env(&scene, assets.as_ref(), cam, env) {
         Ok(b) => b,
         Err(err) => {
             eprintln!("mc-render: {err}");
@@ -219,7 +225,8 @@ fn print_usage() {
            mc-render [worker] [--assets <render-assets.zip>]\n\
                Persistent JSON-lines stdio worker (reads MC_RENDER_ASSETS / CP_RENDER_ASSETS / /assets/render-assets.zip).\n\
            mc-render render --world <map.zip|dir> --out <out.png> [--assets <render-assets.zip>]\n\
-               [--x 0 --y 72 --z 0 --yaw 0 --pitch 0 --fov 75 --width 1280 --height 720 --night-vision]",
+               [--x 0 --y 72 --z 0 --yaw 0 --pitch 0 --fov 75 --width 1280 --height 720 --night-vision\n\
+               --time-of-day 6000 --weather clear|rain|thunder]",
         env!("CARGO_PKG_VERSION")
     );
 }

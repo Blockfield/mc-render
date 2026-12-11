@@ -6,7 +6,8 @@ use base64::engine::general_purpose::STANDARD;
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use mc_render::assets::AssetPack;
-use mc_render::renderer::{Camera, render_png};
+use mc_render::renderer::{Camera, render_png, render_png_env};
+use mc_render::sky::{Environment, Weather};
 use mc_render::worker::run_stdio_loop;
 use mc_render::world::load_world;
 use zip::ZipWriter;
@@ -2606,4 +2607,326 @@ fn decor_protruding_geometry_renders_from_neighbor_voxel() {
         "protruding pillar face must render bright gray, got [{r},{g},{b}]"
     );
     std::fs::remove_file(tmp).unwrap();
+}
+
+// ---- Time of day and weather (T-573) ----
+
+fn fnv1a(data: &[u8]) -> u64 {
+    data.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+fn stone_palette() -> Vec<(&'static str, Props)> {
+    vec![("minecraft:air", &[] as Props), ("minecraft:stone", &[])]
+}
+
+/// One stone floor with sky light 15 (no block light), a second one 32 blocks
+/// higher lit like a torch area (sky 15, block 14), 8 blocks wide at `x >= 8`.
+fn lit_and_unlit_floors(name: &str, assets: &AssetPack) -> mc_render::world::WorldScene {
+    let mut unlit = TestSection::new(4, stone_palette());
+    unlit.floor(0, 1);
+    unlit.sky = Some(15);
+    unlit.block_light = Some(0);
+    let mut lit = TestSection::new(6, stone_palette());
+    for z in 0..16 {
+        for x in 8..16 {
+            lit.set(x, 0, z, 1);
+        }
+    }
+    lit.sky = Some(15);
+    lit.block_light = Some(14);
+    // A cave floor with little sky light for the night-vision frame.
+    let mut cave = TestSection::new(2, stone_palette());
+    cave.floor(0, 1);
+    cave.sky = Some(3);
+    cave.block_light = Some(0);
+    load_test_world(name, &[cave, unlit, lit], None, assets)
+}
+
+/// Floor seen straight down: `(unlit, lit)` camera.
+fn floor_cams() -> (Camera, Camera) {
+    (
+        cam(4.5, 80.0, 8.0, 0.0, 89.9, 30.0, 64),
+        cam(12.5, 112.0, 8.0, 0.0, 89.9, 30.0, 64),
+    )
+}
+
+fn luma(c: [f64; 3]) -> f64 {
+    0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]
+}
+
+fn frame_env(
+    name: &str,
+    scene: &mc_render::world::WorldScene,
+    assets: &AssetPack,
+    camera: Camera,
+    env: Environment,
+) -> Frame {
+    let png_bytes = render_png_env(scene, Some(assets), camera, env).unwrap();
+    if let Ok(dir) = std::env::var("MC_RENDER_DUMP_DIR") {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(PathBuf::from(dir).join(format!("{name}.png")), &png_bytes).unwrap();
+    }
+    let mut reader = png::Decoder::new(Cursor::new(&png_bytes))
+        .read_info()
+        .unwrap();
+    let mut rgb = vec![0u8; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut rgb).unwrap();
+    Frame {
+        w: info.width as usize,
+        h: info.height as usize,
+        rgb,
+    }
+}
+
+fn env(time_of_day: Option<f64>, weather: Weather) -> Environment {
+    Environment {
+        time_of_day,
+        weather,
+    }
+}
+
+fn run_worker(lines: &[serde_json::Value], assets: &AssetPack) -> Vec<serde_json::Value> {
+    let input: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    let mut out = Vec::new();
+    run_stdio_loop(Cursor::new(input.as_bytes()), &mut out, Some(assets)).unwrap();
+    String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[test]
+fn requests_without_time_or_weather_render_like_v0_5_0() {
+    // Hashes of the decoded frames, taken with the v0.5.0 renderer on this scene.
+    let assets = fluid_assets();
+    let scene = lit_and_unlit_floors("legacy_frames", &assets);
+    let horizon = cam(8.5, 66.0, 8.5, 20.0, 12.0, 75.0, 96);
+    let up = cam(8.5, 66.0, 8.5, 200.0, -40.0, 75.0, 96);
+    let cave = cam(8.5, 40.0, 8.5, 0.0, 80.0, 60.0, 96);
+    let mut night_vision = cave;
+    night_vision.night_vision = true;
+    let golden = [
+        ("horizon", horizon, 0x2293_6494_07a4_cd0e_u64),
+        ("up", up, 0x5c10_8fe8_bbcc_8b1b),
+        ("cave", cave, 0x7a8e_d986_a52c_4325),
+        ("night_vision", night_vision, 0x73be_9364_0d08_1f25),
+    ];
+    for (label, camera, hash) in golden {
+        let frame = render_frame(label, &scene, &assets, camera);
+        assert_eq!(fnv1a(&frame.rgb), hash, "{label} changed");
+        // Explicit defaults are the same request.
+        let clear = frame_env(label, &scene, &assets, camera, env(None, Weather::Clear));
+        assert_eq!(
+            fnv1a(&clear.rgb),
+            hash,
+            "{label} with explicit clear changed"
+        );
+    }
+
+    // The worker path: no fields, `weather: "clear"` and nulls all keep the legacy sky.
+    let path = write_region_zip("legacy_worker", &chunk_nbt(&[], None));
+    let shot = |id: &str, extra: serde_json::Value| {
+        let mut camera = serde_json::json!({"x": 8.5, "y": 66.0, "z": 8.5, "yaw": 200.0, "pitch": -89.9, "fov": 75.0, "width": 96, "height": 96});
+        camera
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        serde_json::json!({"id": id, "packagePath": path.to_string_lossy(), "camera": camera})
+    };
+    let lines = run_worker(
+        &[
+            shot("plain", serde_json::json!({})),
+            shot("clear", serde_json::json!({"weather": "clear"})),
+            shot(
+                "nulls",
+                serde_json::json!({"weather": null, "timeOfDay": null}),
+            ),
+            shot("noon", serde_json::json!({"timeOfDay": 6000})),
+        ],
+        &assets,
+    );
+    let _ = std::fs::remove_file(&path);
+    let png = |i: usize| lines[i]["pngBase64"].as_str().unwrap().to_owned();
+    assert!(lines.iter().all(|l| l["ok"] == true), "{lines:?}");
+    assert_eq!(png(0), png(1));
+    assert_eq!(png(0), png(2));
+    assert_ne!(png(0), png(3), "an explicit time draws the sun");
+}
+
+#[test]
+fn night_is_darker_but_torch_light_stays_bright() {
+    let assets = fluid_assets();
+    let scene = lit_and_unlit_floors("night_floors", &assets);
+    let (unlit_cam, lit_cam) = floor_cams();
+    let shot = |name: &str, camera: Camera, time: f64, weather: Weather| {
+        luma(frame_env(name, &scene, &assets, camera, env(Some(time), weather)).center())
+    };
+
+    let noon_sky = shot("noon_unlit", unlit_cam, 6000.0, Weather::Clear);
+    let night_sky = shot("night_unlit", unlit_cam, 18000.0, Weather::Clear);
+    let noon_lit = shot("noon_lit", lit_cam, 6000.0, Weather::Clear);
+    let night_lit = shot("night_lit", lit_cam, 18000.0, Weather::Clear);
+
+    assert!(
+        night_sky < noon_sky * 0.55,
+        "sky-lit terrain must be much darker at night: noon={noon_sky:.1} night={night_sky:.1}"
+    );
+    assert!(
+        night_lit > noon_lit * 0.85 && night_lit > night_sky * 1.8,
+        "torch-lit terrain stays bright: noon={noon_lit:.1} night={night_lit:.1} unlit night={night_sky:.1}"
+    );
+
+    // Dusk lies between noon and midnight; the day wraps modulo 24000.
+    let dusk = shot("dusk_unlit", unlit_cam, 13000.0, Weather::Clear);
+    assert!(
+        night_sky < dusk && dusk < noon_sky,
+        "{night_sky} {dusk} {noon_sky}"
+    );
+    let wrapped = shot("noon_wrapped", unlit_cam, 30000.0, Weather::Clear);
+    assert!((wrapped - noon_sky).abs() < 0.01);
+}
+
+#[test]
+fn night_vision_still_lifts_dark_places_at_night() {
+    let assets = fluid_assets();
+    let scene = lit_and_unlit_floors("night_nv", &assets);
+    let cave = cam(8.5, 40.0, 8.5, 0.0, 80.0, 60.0, 96);
+    let mut night_vision = cave;
+    night_vision.night_vision = true;
+    let midnight = env(Some(18000.0), Weather::Clear);
+    let dark = luma(frame_env("cave_night", &scene, &assets, cave, midnight).center());
+    let lifted = luma(frame_env("cave_night_nv", &scene, &assets, night_vision, midnight).center());
+    assert!(lifted > dark * 2.0, "dark={dark:.1} lifted={lifted:.1}");
+}
+
+#[test]
+fn rain_and_thunder_darken_the_world_and_grey_the_sky() {
+    let assets = fluid_assets();
+    let scene = lit_and_unlit_floors("rain_floors", &assets);
+    let (unlit_cam, _) = floor_cams();
+    let sky_cam = cam(2.5, 66.0, 8.5, 200.0, -35.0, 75.0, 96);
+    let noon = |camera: Camera, weather: Weather, name: &str| {
+        frame_env(name, &scene, &assets, camera, env(Some(6000.0), weather))
+    };
+
+    let clear = luma(noon(unlit_cam, Weather::Clear, "floor_clear").center());
+    let rain = luma(noon(unlit_cam, Weather::Rain, "floor_rain").center());
+    let thunder = luma(noon(unlit_cam, Weather::Thunder, "floor_thunder").center());
+    assert!(
+        thunder < rain && rain < clear * 0.97,
+        "clear={clear:.1} rain={rain:.1} thunder={thunder:.1}"
+    );
+
+    // Upper sky: blue at noon, grey and darker in rain.
+    let top = |f: &Frame| f.mean(0, 0, f.w, f.h / 8);
+    let (c, r, t) = (
+        top(&noon(sky_cam, Weather::Clear, "sky_clear")),
+        top(&noon(sky_cam, Weather::Rain, "sky_rain")),
+        top(&noon(sky_cam, Weather::Thunder, "sky_thunder")),
+    );
+    let saturation = |p: [f64; 3]| p[2] - p[0];
+    assert!(
+        luma(r) < luma(c) * 0.8 && luma(t) < luma(r),
+        "{c:?} {r:?} {t:?}"
+    );
+    assert!(saturation(r) < saturation(c) * 0.6, "{c:?} {r:?}");
+
+    // Weather without a time keeps the noon world.
+    let implicit = frame_env(
+        "implicit",
+        &scene,
+        &assets,
+        unlit_cam,
+        env(None, Weather::Rain),
+    );
+    let explicit = noon(unlit_cam, Weather::Rain, "explicit");
+    assert!((luma(implicit.center()) - luma(explicit.center())).abs() < 0.01);
+}
+
+#[test]
+fn sun_moon_and_stars_follow_the_clock() {
+    let assets = fluid_assets();
+    let scene = lit_and_unlit_floors("sky_bodies", &assets);
+    let zenith = cam(2.5, 66.0, 8.5, 0.0, -89.9, 20.0, 64);
+    let centre = |time: Option<f64>, weather: Weather| {
+        frame_env("zenith", &scene, &assets, zenith, env(time, weather)).center()
+    };
+    let legacy = centre(None, Weather::Clear);
+    let sun = centre(Some(6000.0), Weather::Clear);
+    let moon = centre(Some(18000.0), Weather::Clear);
+    assert!(
+        sun[0] > 240.0 && sun[0] > legacy[0] + 80.0,
+        "sun overhead at noon: {sun:?}"
+    );
+    assert!(
+        moon[0] > 150.0 && moon[2] < 255.0,
+        "moon overhead at midnight: {moon:?}"
+    );
+    // Rain hides the sun behind the overcast sky.
+    let hidden = centre(Some(6000.0), Weather::Rain);
+    assert!(hidden[0] < 150.0, "{hidden:?}");
+    // The sun sits in the east at sunrise and in the west at sunset.
+    let east = cam(8.5, 66.0, 8.5, -90.0, -5.0, 60.0, 64);
+    let west = cam(8.5, 66.0, 8.5, 90.0, -5.0, 60.0, 64);
+    let at = |camera: Camera, t: f64| {
+        luma(
+            frame_env(
+                "horizon",
+                &scene,
+                &assets,
+                camera,
+                env(Some(t), Weather::Clear),
+            )
+            .center(),
+        )
+    };
+    assert!(at(east, 0.0) > at(west, 0.0) + 20.0);
+    assert!(at(west, 12000.0) > at(east, 12000.0) + 20.0);
+}
+
+#[test]
+fn worker_parses_time_and_weather_and_rejects_unknown_weather() {
+    let assets = fluid_assets();
+    let path = write_region_zip("weather_worker", &chunk_nbt(&[], None));
+    let shot = |id: &str, extra: serde_json::Value| {
+        let mut camera = serde_json::json!({"x": 8.5, "y": 66.0, "z": 8.5, "pitch": -89.9, "width": 64, "height": 64});
+        camera
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        serde_json::json!({"id": id, "packagePath": path.to_string_lossy(), "camera": camera})
+    };
+    let lines = run_worker(
+        &[
+            shot(
+                "rain",
+                serde_json::json!({"weather": "rain", "timeOfDay": 18000}),
+            ),
+            shot(
+                "rain-again",
+                serde_json::json!({"timeOfDay": 18000.0, "weather": "rain"}),
+            ),
+            shot(
+                "wrapped",
+                serde_json::json!({"weather": "rain", "timeOfDay": 18000 + 24000}),
+            ),
+            shot("clear", serde_json::json!({"timeOfDay": 18000})),
+            shot("bad", serde_json::json!({"weather": "snow"})),
+        ],
+        &assets,
+    );
+    let _ = std::fs::remove_file(&path);
+    let png = |i: usize| lines[i]["pngBase64"].as_str().unwrap().to_owned();
+    assert_eq!(png(0), png(1));
+    assert_eq!(png(0), png(2));
+    assert_ne!(png(0), png(3), "rain changes the night sky");
+    assert_eq!(lines[4]["ok"], false);
+    assert!(
+        lines[4]["error"].as_str().unwrap().contains("snow"),
+        "{:?}",
+        lines[4]
+    );
 }
