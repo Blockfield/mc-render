@@ -475,6 +475,10 @@ pub struct AssetPack {
     font_memo: RwLock<FxHashMap<String, Option<Arc<FontPack>>>>,
     pub clouds: Option<CloudPattern>,
     pub sun: Option<Arc<TexImage>>,
+    /// Vanilla `textures/colormap/grass.png` and `foliage.png` when the pack has
+    /// them; biome grass/foliage tints are looked up by temperature/downfall.
+    pub grass_map: Option<Arc<TexImage>>,
+    pub foliage_map: Option<Arc<TexImage>>,
 }
 
 impl AssetPack {
@@ -505,6 +509,8 @@ impl AssetPack {
             font_memo: RwLock::new(FxHashMap::default()),
             clouds: None,
             sun: None,
+            grass_map: None,
+            foliage_map: None,
         };
         // Preload optional Minecraft clouds.png & sun.png if packed.
         if let Some(raw) = pack.read_file("assets/minecraft/textures/environment/clouds.png")
@@ -519,6 +525,26 @@ impl AssetPack {
         }
         if let Some(raw) = pack.read_file("assets/minecraft/textures/environment/sun.png") {
             pack.sun = decode_png_raw(&raw, false).map(Arc::new);
+        }
+        // Optional vanilla colormaps for grass/foliage tints (temperature/downfall lookup).
+        for path in [
+            "assets/minecraft/textures/colormap/grass.png",
+            "assets/minecraft/textures/colormap/foliage.png",
+        ] {
+            let is_grass = path.contains("grass");
+            if let Some(raw) = pack.read_file(path)
+                && let Some(tex) = decode_png_raw(&raw, false)
+                && tex.w > 0
+                && tex.h > 0
+                && !tex.pix.is_empty()
+            {
+                let tex = Some(Arc::new(tex));
+                if is_grass {
+                    pack.grass_map = tex;
+                } else {
+                    pack.foliage_map = tex;
+                }
+            }
         }
         Ok(pack)
     }
@@ -550,10 +576,14 @@ impl AssetPack {
         let decoded = self
             .read_file(&file)
             .and_then(|raw| {
-                decode_png_raw(
-                    &raw,
-                    !path.starts_with("painting/") && !path.starts_with("entity/"),
-                )
+                let mcmeta = self.read_file(&format!("{file}.mcmeta"));
+                decode_png_raw(&raw, false).map(|tex| {
+                    select_animation_frame(
+                        tex,
+                        mcmeta.as_deref(),
+                        !path.starts_with("painting/") && !path.starts_with("entity/"),
+                    )
+                })
             })
             .map(|tex| if first_tile { first_tile_of(tex) } else { tex })
             .map(Arc::new);
@@ -2766,6 +2796,92 @@ fn elem_rotation_mat(rot: &RawElemRotation) -> Affine3x4 {
         .mul(&s)
         .mul(&r)
         .mul(&Affine3x4::translation(-px, -py, -pz))
+}
+
+/// Vanilla `GrassColor`/`FoliageColor` lookup: `x` follows temperature, `y`
+/// downfall scaled by temperature, into the 256x256 colormap (scaled to any size).
+pub fn colormap_color(map: &TexImage, temperature: f32, downfall: f32) -> [f32; 3] {
+    let t = temperature.clamp(0.0, 1.0);
+    let h = (downfall.clamp(0.0, 1.0) * t).clamp(0.0, 1.0);
+    let w = map.w.max(1);
+    let hgt = map.h.max(1);
+    let x = ((1.0 - t) * (w as f32 - 1.0)) as usize;
+    let y = ((1.0 - h) * (hgt as f32 - 1.0)) as usize;
+    map.pix
+        .get(y.min(hgt - 1) * w + x.min(w - 1))
+        .map(|p| {
+            [
+                f32::from(p.r) / 255.0,
+                f32::from(p.g) / 255.0,
+                f32::from(p.b) / 255.0,
+            ]
+        })
+        .unwrap_or([1.0, 1.0, 1.0])
+}
+
+/// Frame of an animated texture strip to sample: (frame_w, frame_h, frame_index).
+/// Vanilla stacks frames vertically; a frame is a width-sized square unless the
+/// `.mcmeta` animation sets `width`/`height`. Only the still frame matters here:
+/// frame 0, or the first listed entry of `frames` (a bare index or `{"index":N}`);
+/// `frametime` only sets animation speed and is ignored.
+fn animation_frame(mcmeta: Option<&[u8]>, img_w: usize, _img_h: usize) -> (usize, usize, usize) {
+    let fallback = (img_w.max(1), img_w.max(1), 0);
+    let Some(raw) = mcmeta else {
+        return fallback;
+    };
+    let meta: serde_json::Value = serde_json::from_slice(raw).unwrap_or_default();
+    let anim = meta.get("animation");
+    let dim = |key: &str, default: usize| {
+        anim.and_then(|a| a.get(key))
+            .and_then(serde_json::Value::as_u64)
+            .map(|v| v as usize)
+            .filter(|&v| v > 0)
+            .unwrap_or(default)
+    };
+    let fw = dim("width", img_w.max(1));
+    let fh = dim("height", fw);
+    let index = anim
+        .and_then(|a| a.get("frames"))
+        .and_then(serde_json::Value::as_array)
+        .and_then(|frames| frames.first())
+        .and_then(|entry| {
+            entry
+                .as_u64()
+                .or_else(|| entry.get("index").and_then(serde_json::Value::as_u64))
+        })
+        .unwrap_or(0) as usize;
+    (fw, fh, index)
+}
+
+/// Crops an animated strip to its still frame. Without `.mcmeta` metadata this is
+/// the legacy top square of a vertical strip; with metadata the frame the mcmeta
+/// sizes (frame 0, or the first listed frame). Anything that does not fit falls
+/// back to the legacy crop so a corrupt mcmeta can never blank a texture.
+fn select_animation_frame(tex: TexImage, mcmeta: Option<&[u8]>, legacy_crop: bool) -> TexImage {
+    let (fw, fh, fi) = animation_frame(mcmeta, tex.w, tex.h);
+    if fw > 0 && fh > 0 && fw <= tex.w && fi.saturating_mul(fh).saturating_add(fh) <= tex.h {
+        let top = fi * fh;
+        let mut pix = Vec::with_capacity(fw * fh);
+        for row in tex.pix.chunks_exact(tex.w).skip(top).take(fh) {
+            pix.extend_from_slice(&row[..fw]);
+        }
+        if pix.len() == fw * fh {
+            return TexImage {
+                w: fw,
+                h: fh,
+                has_transparent: pix.iter().any(|p| p.a < 250),
+                has_translucent: pix.iter().any(|p| p.a < 250 && p.a > 12),
+                pix,
+            };
+        }
+    }
+    if mcmeta.is_none() && legacy_crop && tex.h > tex.w && tex.h.is_multiple_of(tex.w) {
+        let mut cropped = tex;
+        cropped.h = cropped.w;
+        cropped.pix.truncate(cropped.w * cropped.h);
+        return cropped;
+    }
+    tex
 }
 
 fn decode_png_raw(raw: &[u8], crop_animated_strip: bool) -> Option<TexImage> {

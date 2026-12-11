@@ -1,12 +1,14 @@
 //! Minecraft Anvil world loader, compact section storage, block_display entities,
-//! 15-level SkyLight & BlockLight BFS solver, and bounded LRU scene cache.
+//! 15-level SkyLight & BlockLight BFS solver, and a byte-budgeted LRU scene cache
+//! with idle TTL and negative caching of failed loads.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use zip::ZipArchive;
@@ -16,7 +18,7 @@ use crate::assets::{
     FACE_UP, FACE_WEST, FluidTextures, FontPack, SignGeometry, Texel, VariantModels,
     block_light_level, is_air_or_invisible, is_leaves_name, short_block_name,
 };
-use crate::biome::{BiomeColors, PLAINS, biome_colors, redstone_color, stem_color};
+use crate::biome::{BiomeColors, PLAINS, biome_climate, biome_colors, redstone_color, stem_color};
 use crate::math::{Aabb, Affine3x4, Mat3, floor_div16};
 use crate::nbt::{
     MAX_EXTERNAL_BYTES, MAX_REGION_BYTES, MAX_REGION_NBT, NbtBudget, NbtValue,
@@ -273,6 +275,19 @@ pub struct WorldScene {
     biome_colors: Vec<BiomeColors>,
     biome_index: FxHashMap<String, u8>,
     pub overhang_index: OverhangIndex,
+    /// Vanilla-style tint blend radius in columns (`MC_RENDER_BLEND_RADIUS`, default 2).
+    blend_radius: u8,
+    /// Per-column blended tints, keyed by `(x, z, section_y)`: filled lazily on the
+    /// first ray hit so blending costs nothing per ray sample afterwards.
+    tint_cache: RwLock<FxHashMap<(i32, i32, i32), BlendedTint>>,
+}
+
+/// Grass/foliage/water tints of one column after neighbour blending.
+#[derive(Debug, Clone, Copy)]
+struct BlendedTint {
+    grass: [f32; 3],
+    foliage: [f32; 3],
+    water: [f32; 3],
 }
 
 impl WorldScene {
@@ -317,6 +332,8 @@ impl WorldScene {
             biome_colors: vec![PLAINS],
             biome_index: FxHashMap::from_iter([("minecraft:plains".to_owned(), 0)]),
             overhang_index: OverhangIndex::default(),
+            blend_radius: blend_radius(),
+            tint_cache: RwLock::new(FxHashMap::default()),
         }
     }
 
@@ -660,10 +677,11 @@ impl WorldScene {
             .unwrap_or(PLAINS)
     }
 
-    /// Dynamic face tint: biome grass/foliage/water at the block, or the
-    /// `power`/`age` state value for redstone/stem faces. `None` keeps the tint
-    /// baked into the face. The kind comes from the hit face, so water around
-    /// a waterlogged block still resolves to the water tint.
+    /// Dynamic face tint: biome grass/foliage/water at the block (blended over the
+    /// neighbour columns, like the client), or the `power`/`age` state value for
+    /// redstone/stem faces. `None` keeps the tint baked into the face. The kind
+    /// comes from the hit face, so water around a waterlogged block still resolves
+    /// to the water tint.
     #[inline]
     pub fn resolve_tint(
         &self,
@@ -675,13 +693,106 @@ impl WorldScene {
     ) -> Option<[f32; 3]> {
         use crate::assets::TintKind;
         match kind {
-            TintKind::Grass => Some(self.biome_at(x, y, z).grass),
-            TintKind::Foliage => Some(self.biome_at(x, y, z).foliage),
-            TintKind::Water => Some(self.biome_at(x, y, z).water),
+            TintKind::Grass => Some(self.blended_tint(x, y, z).grass),
+            TintKind::Foliage => Some(self.blended_tint(x, y, z).foliage),
+            TintKind::Water => Some(self.blended_tint(x, y, z).water),
             TintKind::Redstone => Some(redstone_color(tint_param)),
             TintKind::Stem => Some(stem_color(tint_param)),
             _ => None,
         }
+    }
+
+    /// Column tint averaged over the `(2 * blend_radius + 1)^2` neighbour columns
+    /// at the hit height, cached per column so the blend is computed once.
+    fn blended_tint(&self, x: i32, y: i32, z: i32) -> BlendedTint {
+        let key = (x, z, floor_div16(y));
+        if let Ok(cache) = self.tint_cache.read()
+            && let Some(&tint) = cache.get(&key)
+        {
+            return tint;
+        }
+        let tint = self.compute_blended_tint(x, y, z);
+        if let Ok(mut cache) = self.tint_cache.write() {
+            cache.insert(key, tint);
+        }
+        tint
+    }
+
+    fn compute_blended_tint(&self, x: i32, y: i32, z: i32) -> BlendedTint {
+        let r = i32::from(self.blend_radius);
+        let mut acc = [[0.0f32; 3]; 3];
+        let mut n = 0.0f32;
+        for dx in -r..=r {
+            for dz in -r..=r {
+                let b = self.biome_at(x + dx, y, z + dz);
+                for (slot, c) in acc.iter_mut().zip([b.grass, b.foliage, b.water]) {
+                    for (s, v) in slot.iter_mut().zip(c) {
+                        *s += v;
+                    }
+                }
+                n += 1.0;
+            }
+        }
+        let mut it = acc.into_iter().map(|slot| slot.map(|s| s / n));
+        BlendedTint {
+            grass: it.next().unwrap_or_default(),
+            foliage: it.next().unwrap_or_default(),
+            water: it.next().unwrap_or_default(),
+        }
+    }
+
+    /// Replaces the hardcoded grass/foliage triplets with the pack's
+    /// `textures/colormap/*.png` lookup by vanilla temperature/downfall, when the
+    /// pack has the colormaps. Water keeps its per-biome colour (it is not a
+    /// colormap in vanilla); without the PNGs the hardcoded triplets stay.
+    pub fn apply_biome_colormaps(&mut self, assets: &AssetPack) {
+        if assets.grass_map.is_none() && assets.foliage_map.is_none() {
+            return;
+        }
+        let entries: Vec<(String, u8)> = self
+            .biome_index
+            .iter()
+            .map(|(name, &id)| (name.clone(), id))
+            .collect();
+        for (name, id) in entries {
+            let Some(slot) = self.biome_colors.get_mut(usize::from(id)) else {
+                continue;
+            };
+            let (temperature, downfall) = biome_climate(&name);
+            if let Some(map) = &assets.grass_map {
+                slot.grass = crate::assets::colormap_color(map, temperature, downfall);
+            }
+            if let Some(map) = &assets.foliage_map {
+                slot.foliage = crate::assets::colormap_color(map, temperature, downfall);
+            }
+        }
+        // Blending caches per-column colours: drop any tints baked before the remap.
+        if let Ok(mut cache) = self.tint_cache.write() {
+            cache.clear();
+        }
+    }
+
+    /// Approximate in-memory size of the scene: section voxel/light/biome arrays
+    /// plus displays, used as the `SceneCache` byte-budget weight.
+    pub fn estimated_bytes(&self) -> u64 {
+        let mut bytes = self.defs.len() as u64 * 512 + self.overhang_index.len() as u64 * 64;
+        for chunk in self.chunks.values() {
+            for section in chunk.sections.values() {
+                // 4096 voxel ids plus the optional packed 4-bit light planes and cells.
+                bytes += 4096 * 2;
+                if section.sky_light.is_some() {
+                    bytes += 2048;
+                }
+                if section.block_light.is_some() {
+                    bytes += 2048;
+                }
+                if section.biomes.is_some() {
+                    bytes += 64;
+                }
+            }
+            bytes += chunk.displays.len() as u64 * 1024 + chunk.lights.len() as u64 * 16;
+        }
+        bytes.max(1)
     }
 
     fn update_bounds(&mut self, cx: i32, sy: i32, cz: i32) {
@@ -1274,6 +1385,9 @@ impl<'a> AnvilLoader<'a> {
             self.scene.warn(format!(
                 "{count} fusion:model block states have no resolvable model and are not drawn (first: {example})"
             ));
+        }
+        if let Some(assets) = self.assets {
+            self.scene.apply_biome_colormaps(assets);
         }
         self.scene.build_overhang_index();
         Ok(self.scene)
@@ -2742,6 +2856,28 @@ fn fallback_color_for(short: &str) -> Texel {
 
 // --- Bounded LRU scene cache for persistent worker mode ---
 
+/// Default scene byte budget: 1.5 GiB (`MC_RENDER_CACHE_BYTES` overrides).
+const DEFAULT_CACHE_BYTES: u64 = 1536 << 20;
+/// Idle TTL of a cached world: evicted after this long without a hit
+/// (`MC_RENDER_CACHE_TTL_SECS` overrides).
+const DEFAULT_CACHE_TTL_SECS: u64 = 600;
+/// How long a failed load stays cached so one bad map cannot hot-loop the
+/// loader (`MC_RENDER_CACHE_NEG_TTL_SECS` overrides).
+const DEFAULT_NEGATIVE_TTL_SECS: u64 = 60;
+
+fn env_u64(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+/// Tint blend radius in columns (`MC_RENDER_BLEND_RADIUS`, default 2): the client
+/// averages biome colours over the `(2 * radius + 1)^2` neighbour columns.
+fn blend_radius() -> u8 {
+    env_u64("MC_RENDER_BLEND_RADIUS", 2).min(8) as u8
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CacheKey {
     path: PathBuf,
@@ -2749,19 +2885,90 @@ struct CacheKey {
     modified: Option<SystemTime>,
 }
 
+struct CacheEntry {
+    key: CacheKey,
+    scene: Arc<WorldScene>,
+    bytes: u64,
+    last_used: Instant,
+}
+
+struct NegativeEntry {
+    key: CacheKey,
+    error: String,
+    failed_at: Instant,
+}
+
+/// Counters and fill level of the [`SceneCache`].
+#[derive(Debug, Default)]
+pub struct CacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub load_attempts: u64,
+    pub entries: usize,
+    pub cached_bytes: u64,
+}
+
+/// Scene cache for the persistent worker: worlds keyed by path+size+mtime with
+/// an approximate byte budget ([`WorldScene::estimated_bytes`]) and LRU eviction,
+/// an idle TTL refreshed on every hit, and a short negative cache so a failed
+/// load is not retried (re-read from disk) until the negative TTL lapses.
+/// A second shot of the same map is served from memory without touching the disk.
 pub struct SceneCache {
-    entries: Mutex<Vec<(CacheKey, Arc<WorldScene>)>>,
+    entries: Mutex<Vec<CacheEntry>>,
+    negative: Mutex<Vec<NegativeEntry>>,
+    max_bytes: u64,
+    ttl: Duration,
+    negative_ttl: Duration,
+    hits: AtomicU64,
+    misses: AtomicU64,
+    load_attempts: AtomicU64,
 }
 
 impl Default for SceneCache {
     fn default() -> Self {
-        Self {
-            entries: Mutex::new(Vec::new()),
-        }
+        Self::with_limits(
+            env_u64("MC_RENDER_CACHE_BYTES", DEFAULT_CACHE_BYTES),
+            Duration::from_secs(env_u64("MC_RENDER_CACHE_TTL_SECS", DEFAULT_CACHE_TTL_SECS)),
+            Duration::from_secs(env_u64(
+                "MC_RENDER_CACHE_NEG_TTL_SECS",
+                DEFAULT_NEGATIVE_TTL_SECS,
+            )),
+        )
     }
 }
 
 impl SceneCache {
+    /// Cache with explicit limits (tests and embeddings); [`SceneCache::default`]
+    /// reads the same limits from the environment.
+    pub fn with_limits(max_bytes: u64, ttl: Duration, negative_ttl: Duration) -> Self {
+        Self {
+            entries: Mutex::new(Vec::new()),
+            negative: Mutex::new(Vec::new()),
+            max_bytes,
+            ttl,
+            negative_ttl,
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            load_attempts: AtomicU64::new(0),
+        }
+    }
+
+    /// Current counters and fill level.
+    pub fn stats(&self) -> CacheStats {
+        let (entries, cached_bytes) = self
+            .entries
+            .lock()
+            .map(|guard| (guard.len(), guard.iter().map(|e| e.bytes).sum()))
+            .unwrap_or_default();
+        CacheStats {
+            hits: self.hits.load(Ordering::Relaxed),
+            misses: self.misses.load(Ordering::Relaxed),
+            load_attempts: self.load_attempts.load(Ordering::Relaxed),
+            entries,
+            cached_bytes,
+        }
+    }
+
     pub fn get(&self, path: &Path, assets: Option<&AssetPack>) -> Result<Arc<WorldScene>, String> {
         let abs = std::fs::canonicalize(path)
             .map_err(|e| format!("package path {}: {e}", path.display()))?;
@@ -2772,28 +2979,72 @@ impl SceneCache {
             size: meta.len(),
             modified: meta.modified().ok(),
         };
+        let now = Instant::now();
 
         if let Ok(mut guard) = self.entries.lock()
-            && let Some(pos) = guard.iter().position(|(k, _)| *k == key)
+            && let Some(pos) = guard.iter().position(|e| e.key == key)
         {
-            let entry = guard.remove(pos);
-            let scene = entry.1.clone();
-            guard.push(entry);
-            return Ok(scene);
+            if now.duration_since(guard[pos].last_used) <= self.ttl {
+                let mut entry = guard.remove(pos);
+                entry.last_used = now;
+                let scene = entry.scene.clone();
+                guard.push(entry);
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(scene);
+            }
+            guard.remove(pos);
         }
 
-        let scene = Arc::new(load_world(&abs, assets)?);
-
-        if let Ok(mut guard) = self.entries.lock() {
-            if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
-                guard.remove(pos);
+        if let Ok(mut guard) = self.negative.lock()
+            && let Some(pos) = guard.iter().position(|e| e.key == key)
+        {
+            if now.duration_since(guard[pos].failed_at) <= self.negative_ttl {
+                return Err(guard[pos].error.clone());
             }
-            if guard.len() >= MAX_CACHE_WORLDS {
-                guard.remove(0);
-            }
-            guard.push((key, scene.clone()));
+            guard.remove(pos);
         }
-        Ok(scene)
+        self.misses.fetch_add(1, Ordering::Relaxed);
+
+        self.load_attempts.fetch_add(1, Ordering::Relaxed);
+        match load_world(&abs, assets) {
+            Ok(scene) => {
+                let scene = Arc::new(scene);
+                if let Ok(mut guard) = self.entries.lock() {
+                    let bytes = scene.estimated_bytes();
+                    if let Some(pos) = guard.iter().position(|e| e.key == key) {
+                        guard.remove(pos);
+                    }
+                    guard.push(CacheEntry {
+                        key,
+                        scene: scene.clone(),
+                        bytes,
+                        last_used: Instant::now(),
+                    });
+                    // LRU eviction: drop the oldest while over budget or over the
+                    // world cap, always keeping the just-loaded world.
+                    while (guard.iter().map(|e| e.bytes).sum::<u64>() > self.max_bytes
+                        || guard.len() > MAX_CACHE_WORLDS)
+                        && guard.len() > 1
+                    {
+                        guard.remove(0);
+                    }
+                }
+                Ok(scene)
+            }
+            Err(err) => {
+                if let Ok(mut guard) = self.negative.lock() {
+                    if let Some(pos) = guard.iter().position(|e| e.key == key) {
+                        guard.remove(pos);
+                    }
+                    guard.push(NegativeEntry {
+                        key,
+                        error: err.clone(),
+                        failed_at: Instant::now(),
+                    });
+                }
+                Err(err)
+            }
+        }
     }
 }
 
