@@ -263,6 +263,164 @@ fn build_synthetic_world_zip(path: &PathBuf) {
     zw.finish().unwrap();
 }
 
+fn write_decorations(path: &std::path::Path, with_decor: bool) {
+    let mut nbt = Vec::new();
+    nbt_tag_header(&mut nbt, 10, "");
+    nbt_tag_header(&mut nbt, 9, "Entities");
+    nbt.push(10);
+    nbt.extend_from_slice(&(if with_decor { 5i32 } else { 1i32 }).to_be_bytes());
+    nbt_tag_string(&mut nbt, "id", "minecraft:pig");
+    nbt_doubles(&mut nbt, "Pos", &[5.0, 3.0, 8.0]);
+    nbt.push(0);
+    if with_decor {
+        for (kind, x) in [
+            ("minecraft:item_frame", 4),
+            ("minecraft:glow_item_frame", 6),
+        ] {
+            nbt_tag_string(&mut nbt, "id", kind);
+            nbt_tag_byte(&mut nbt, "Facing", 3);
+            for (name, value) in [("TileX", x), ("TileY", 2), ("TileZ", 8)] {
+                nbt_tag_int(&mut nbt, name, value);
+            }
+            nbt_tag_header(&mut nbt, 10, "Item");
+            nbt_tag_string(&mut nbt, "id", "minecraft:apple");
+            nbt.extend_from_slice(&[0, 0]);
+        }
+        nbt_tag_string(&mut nbt, "id", "minecraft:painting");
+        nbt_tag_byte(&mut nbt, "facing", 0);
+        nbt_tag_string(&mut nbt, "variant", "minecraft:graham");
+        for (name, value) in [("TileX", 8), ("TileY", 2), ("TileZ", 8)] {
+            nbt_tag_int(&mut nbt, name, value);
+        }
+        nbt.push(0);
+        nbt_tag_string(&mut nbt, "id", "minecraft:armor_stand");
+        nbt_doubles(&mut nbt, "Pos", &[10.5, 1.0, 8.0]);
+        nbt_tag_byte(&mut nbt, "ShowArms", 1);
+        nbt_tag_header(&mut nbt, 10, "Pose");
+        nbt_doubles(&mut nbt, "LeftArm", &[-45.0, 0.0, 0.0]);
+        nbt.extend_from_slice(&[0, 0]);
+    }
+    nbt.push(0);
+    std::fs::write(path, make_single_chunk_mca(&nbt)).unwrap();
+}
+
+#[test]
+fn decorations_render_in_an_entity_only_world() {
+    let assets = AssetPack::from_bytes(build_display_assets_zip()).unwrap();
+    let dir = std::env::temp_dir().join(format!("mc_render_decor_{}", std::process::id()));
+    let entities = dir.join("entities");
+    std::fs::create_dir_all(&entities).unwrap();
+    let path = entities.join("r.0.0.mca");
+    let camera = Camera {
+        x: 7.5,
+        y: 2.5,
+        z: 12.0,
+        yaw: 180.0,
+        pitch: 0.0,
+        fov: 50.0,
+        width: 320,
+        height: 200,
+        night_vision: false,
+    };
+    write_decorations(&path, false);
+    let blank = render_png(
+        &load_world(&dir, Some(&assets)).unwrap(),
+        Some(&assets),
+        camera,
+    )
+    .unwrap();
+    write_decorations(&path, true);
+    let scene = load_world(&dir, Some(&assets)).unwrap();
+    let png = render_png(&scene, Some(&assets), camera).unwrap();
+    assert!(
+        png != blank,
+        "decorative entities must change the rendered frame"
+    );
+    let displays = &scene.chunks[&(0, 0)].displays;
+    assert_eq!(displays.len(), 4);
+    let parts = |index: usize| &displays[index].model.as_ref().unwrap().elements;
+    for index in [0, 1] {
+        let item = parts(index).last().unwrap();
+        let face = &item.faces[mc_render::assets::FACE_SOUTH];
+        assert_eq!(face.tex.as_ref().unwrap().pix[0].r, 220);
+        assert_eq!(face.emissive, index == 1);
+    }
+    let painting = &displays[2];
+    assert_eq!(painting.bounds.max_y - painting.bounds.min_y, 2.0);
+    assert_eq!(
+        parts(2)[0].faces[mc_render::assets::FACE_SOUTH]
+            .tex
+            .as_ref()
+            .unwrap()
+            .pix[0]
+            .g,
+        196
+    );
+    let sample = |camera: Camera| {
+        let png = render_png(
+            &scene,
+            Some(&assets),
+            Camera {
+                width: 64,
+                height: 64,
+                ..camera
+            },
+        )
+        .unwrap();
+        let mut reader = png::Decoder::new(Cursor::new(png)).read_info().unwrap();
+        let mut pixels = vec![0; reader.output_buffer_size()];
+        reader.next_frame(&mut pixels).unwrap();
+        let center = (32 * 64 + 32) * 3;
+        [pixels[center], pixels[center + 1], pixels[center + 2]]
+    };
+    let painting_camera = Camera {
+        x: 8.5,
+        y: 3.0,
+        ..camera
+    };
+    let [r, g, b] = sample(painting_camera);
+    assert!(g > r + 60 && g > b + 60, "front must show the green canvas");
+    let [r, g, _] = sample(Camera {
+        z: 5.0,
+        yaw: 0.0,
+        ..painting_camera
+    });
+    assert!(r > g, "back must show the brown backing");
+    let [r, g, b] = sample(Camera { x: 4.5, ..camera });
+    assert!(
+        r > g + 60 && r > b + 60,
+        "frame must show the apple texture"
+    );
+    let stand = parts(3);
+    assert_eq!(stand.len(), 10);
+    assert!(
+        stand[5].bounds.max_z > 0.4,
+        "raised arm must project forwards"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn worker_reports_skipped_entities_and_missing_painting_textures() {
+    let dir =
+        std::env::temp_dir().join(format!("mc_render_entity_warnings_{}", std::process::id()));
+    let entities = dir.join("entities");
+    std::fs::create_dir_all(&entities).unwrap();
+    write_decorations(&entities.join("r.0.0.mca"), true);
+    let request = serde_json::json!({
+        "id": "decorations",
+        "packagePath": dir,
+        "camera": {"x": 7.5, "y": 2.5, "z": 12, "yaw": 180, "pitch": 0, "width": 64, "height": 64},
+    });
+    let mut response = Vec::new();
+    run_stdio_loop(Cursor::new(request.to_string()), &mut response, None).unwrap();
+    let response: serde_json::Value = serde_json::from_slice(&response).unwrap();
+    assert_eq!(response["ok"], true);
+    assert_eq!(response["entityWarnings"]["skippedEntities"], 1);
+    assert_eq!(response["entityWarnings"]["missingPaintingTextures"], 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn renders_synthetic_world_with_assets_display_water_and_light() {
     let assets = AssetPack::from_bytes(build_test_assets_zip()).unwrap();
@@ -697,6 +855,10 @@ fn build_display_assets_zip() -> Vec<u8> {
                  "chars":["A               "] }
             ]}"#
             .to_vec(),
+        ),
+        (
+            "assets/minecraft/textures/painting/graham.png",
+            make_solid_png(32, 196, 60, 255),
         ),
         ("assets/minecraft/textures/font/test.png", make_font_png()),
         // Later reference must NOT shadow the earlier bitmap glyph ('A' would

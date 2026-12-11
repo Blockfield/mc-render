@@ -396,7 +396,7 @@ impl AssetPack {
         Ok(pack)
     }
 
-    fn read_file(&self, name: &str) -> Option<Vec<u8>> {
+    pub(crate) fn read_file(&self, name: &str) -> Option<Vec<u8>> {
         let &idx = self.index.get(name)?;
         let mut arch = self.archive.lock().ok()?;
         let mut file = arch.by_index(idx).ok()?;
@@ -413,7 +413,7 @@ impl AssetPack {
         }
         let decoded = self
             .read_file(&key)
-            .and_then(|raw| decode_png_raw(&raw, true))
+            .and_then(|raw| decode_png_raw(&raw, !path.starts_with("painting/")))
             .map(Arc::new);
         if let Ok(mut w) = self.tex_cache.write() {
             return w.entry(key).or_insert(decoded).clone();
