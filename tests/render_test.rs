@@ -3657,6 +3657,165 @@ fn glow_color_override_is_counted_not_drawn() {
     std::fs::remove_dir_all(path).unwrap();
 }
 
+// ---- T-584 camera fixes ----
+
+/// Wide renderer limits are unchanged: width 64..2560, height 64..1440,
+/// FOV 25..120, pitch clamped to ±89.9 (the MCP-facing caps live in the CP).
+#[test]
+fn normalized_keeps_previous_wide_limits() {
+    let cam = Camera {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+        yaw: 0.0,
+        pitch: 90.0,
+        fov: 500.0,
+        width: 9999,
+        height: 10,
+        night_vision: false,
+    }
+    .normalized();
+    assert_eq!((cam.width, cam.height), (2560, 64));
+    assert_eq!(cam.fov, 120.0);
+    assert_eq!(cam.pitch, 89.9);
+    let cam = Camera {
+        pitch: -100.0,
+        fov: 0.0,
+        width: 0,
+        height: 0,
+        ..cam
+    }
+    .normalized();
+    assert_eq!((cam.width, cam.height), (1280, 720));
+    assert_eq!(cam.fov, 75.0);
+    assert_eq!(cam.pitch, -89.9);
+}
+
+/// A camera ~275 blocks above the floor is beyond the old 256-block ray cap:
+/// it must still see fogged terrain, not pure sky.
+#[test]
+fn far_camera_beyond_old_ray_cap_still_sees_terrain() {
+    let assets = AssetPack::from_bytes(build_test_assets_zip()).unwrap();
+    let tmp = std::env::temp_dir().join(format!("mc_render_far_{}.zip", std::process::id()));
+    build_synthetic_world_zip(&tmp);
+    let scene = load_world(&tmp, Some(&assets)).unwrap();
+    let terrain = Camera {
+        x: 8.5,
+        y: 340.0,
+        z: 8.5,
+        yaw: 0.0,
+        pitch: 89.9,
+        fov: 60.0,
+        width: 480,
+        height: 360,
+        night_vision: false,
+    };
+    // Same downward ray far from any terrain: the pure-sky reference.
+    let sky = Camera {
+        x: 800.0,
+        z: 800.0,
+        ..terrain
+    };
+    let terrain_png = render_png(&scene, Some(&assets), terrain).unwrap();
+    let sky_png = render_png(&scene, Some(&assets), sky).unwrap();
+    assert_ne!(
+        terrain_png, sky_png,
+        "a camera 275 blocks out must see terrain, not pure sky"
+    );
+    let [tr, tg, tb] = center_pixel(&terrain_png);
+    let [sr, sg, sb] = center_pixel(&sky_png);
+    let drift = (tr as i16 - sr as i16).abs()
+        + (tg as i16 - sg as i16).abs()
+        + (tb as i16 - sb as i16).abs();
+    assert!(
+        drift > 0,
+        "fogged terrain must shift the center pixel, got [{tr},{tg},{tb}] vs sky [{sr},{sg},{sb}]"
+    );
+    std::fs::remove_file(&tmp).unwrap();
+}
+
+/// Eye (8.5, 64.5, 8.5) sits inside the stone floor: looking down must show
+/// the void sky below, not the eye voxel's stone texture.
+#[test]
+fn eye_inside_stone_sees_past_the_eye_voxel() {
+    let assets = AssetPack::from_bytes(build_test_assets_zip()).unwrap();
+    let tmp = std::env::temp_dir().join(format!("mc_render_eye_{}.zip", std::process::id()));
+    build_synthetic_world_zip(&tmp);
+    let scene = load_world(&tmp, Some(&assets)).unwrap();
+    assert_eq!(scene.block_id_at(8, 64, 8), 1, "eye must sit in stone");
+    let down = Camera {
+        x: 8.5,
+        y: 64.5,
+        z: 8.5,
+        yaw: 0.0,
+        pitch: 89.9,
+        fov: 60.0,
+        width: 480,
+        height: 360,
+        night_vision: false,
+    };
+    let [r, g, b] = center_pixel(&render_png(&scene, Some(&assets), down).unwrap());
+    assert!(
+        b > r + 30 && b > g + 20,
+        "eye in stone looking down must see void sky, got [{r},{g},{b}]"
+    );
+    std::fs::remove_file(&tmp).unwrap();
+}
+
+/// The worker echoes the camera actually used (wide renderer clamps) plus the
+/// basis vectors that turn a pixel into a world-space ray.
+#[test]
+fn worker_echoes_clamped_camera_and_ray_basis() {
+    let assets = AssetPack::from_bytes(build_test_assets_zip()).unwrap();
+    let tmp = std::env::temp_dir().join(format!("mc_render_echo_{}.zip", std::process::id()));
+    build_synthetic_world_zip(&tmp);
+    let request = serde_json::json!({
+        "id": "echo",
+        "packagePath": tmp.to_string_lossy(),
+        "camera": {"x": 8.5, "y": 70.0, "z": 2.0, "yaw": 0.0, "pitch": 90.0, "fov": 500.0, "width": 9999, "height": 10},
+    });
+    let mut response = Vec::new();
+    run_stdio_loop(
+        Cursor::new(request.to_string()),
+        &mut response,
+        Some(&assets),
+    )
+    .unwrap();
+    let response: serde_json::Value = serde_json::from_slice(&response).unwrap();
+    assert_eq!(response["ok"], true);
+    let cam = &response["camera"];
+    assert_eq!(cam["width"], 2560, "width clamps to the renderer max");
+    assert_eq!(cam["height"], 64, "height clamps to the renderer min");
+    assert_eq!(cam["fov"], 120.0, "fov clamps to the renderer max");
+    assert_eq!(cam["pitch"], 89.9, "pitch 90 renders as 89.9 and echoes so");
+    let basis = &response["cameraBasis"];
+    assert_eq!(basis["width"], 2560);
+    assert_eq!(basis["height"], 64);
+    assert_eq!(basis["fov"], 120.0);
+    for key in ["eye", "forward", "right", "up"] {
+        assert_eq!(
+            basis[key].as_array().map(|a| a.len()),
+            Some(3),
+            "basis.{key} is a vec3"
+        );
+    }
+    // Pitch 90 clamps to 89.9 (straight down): forward is -Y, right stays -X.
+    let fwd = basis["forward"].as_array().unwrap();
+    assert!(
+        fwd[1].as_f64().unwrap() < -0.99,
+        "forward ≈ -Y, got {fwd:?}"
+    );
+    let png = STANDARD
+        .decode(response["pngBase64"].as_str().unwrap())
+        .unwrap();
+    let dec = png::Decoder::new(Cursor::new(&png));
+    let mut reader = dec.read_info().unwrap();
+    let mut pixels = vec![0u8; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut pixels).unwrap();
+    assert_eq!((info.width, info.height), (2560, 64));
+    std::fs::remove_file(&tmp).unwrap();
+}
+
 fn cube_model(texture: &str) -> Vec<u8> {
     format!(r#"{{"parent":"minecraft:block/cube_all","textures":{{"all":"{texture}"}}}}"#)
         .into_bytes()

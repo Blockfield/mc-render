@@ -17,6 +17,10 @@ const MAX_RAY_DIST: f64 = 256.0;
 const MAX_RAY_STEPS: usize = 450;
 const MAX_OVERLAY_LAYERS: usize = 8;
 
+/// Hard cap on one ray: above any survival-world AABB diagonal, so a camera
+/// far outside the map still reaches it while a runaway ray cannot hang.
+const MAX_RAY_DIST_HARD: f64 = 4096.0;
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct Camera {
     pub x: f64,
@@ -62,6 +66,14 @@ impl Camera {
         self.fov = self.fov.clamp(25.0, 120.0);
         self.pitch = self.pitch.clamp(-89.9, 89.9);
         self
+    }
+
+    /// Normalized camera plus the basis vectors the renderer uses, for the
+    /// pixel→ray echo in the worker response.
+    pub fn basis_echo(self) -> (Camera, CameraBasisEcho) {
+        let cam = self.normalized();
+        let basis = CamBasis::from_camera(cam).echo(cam);
+        (cam, basis)
     }
 }
 
@@ -239,6 +251,56 @@ impl CamBasis {
             (x * inv, y * inv, z * inv)
         }
     }
+
+    fn echo(&self, cam: Camera) -> CameraBasisEcho {
+        CameraBasisEcho {
+            eye: [self.ox, self.oy, self.oz],
+            forward: [self.fx, self.fy, self.fz],
+            right: [self.rx, self.ry, self.rz],
+            up: [self.ux, self.uy, self.uz],
+            half_w: self.half_w,
+            half_h: self.half_h,
+            fov: cam.fov,
+            width: cam.width,
+            height: cam.height,
+        }
+    }
+}
+
+/// Camera parameters that turn an image pixel into a world-space ray, echoed
+/// in the worker response so callers use exactly what was rendered (clamped
+/// width/height/FOV/pitch):
+/// `dir = normalize(forward + u*halfW*right + v*halfH*up)` with
+/// `u = 2*(px+0.5)/width - 1`, `v = 1 - 2*(py+0.5)/height`.
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CameraBasisEcho {
+    pub eye: [f64; 3],
+    pub forward: [f64; 3],
+    pub right: [f64; 3],
+    pub up: [f64; 3],
+    pub half_w: f64,
+    pub half_h: f64,
+    pub fov: f64,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Max ray distance for a shot: the eye-to-far-corner distance of the world
+/// AABB (the farthest any in-bounds ray can travel), capped hard so a camera
+/// far outside the map still reaches it while a runaway ray cannot hang.
+/// Never shorter than the old fixed cut for rays that stay in bounds.
+fn max_ray_dist(w: &WorldScene, ox: f64, oy: f64, oz: f64) -> f64 {
+    let mut far = 0.0f64;
+    for &cx in &[f64::from(w.min_x), f64::from(w.max_x + 1)] {
+        for &cy in &[f64::from(w.min_y), f64::from(w.max_y + 1)] {
+            for &cz in &[f64::from(w.min_z), f64::from(w.max_z + 1)] {
+                let d = ((cx - ox).powi(2) + (cy - oy).powi(2) + (cz - oz).powi(2)).sqrt();
+                far = far.max(d);
+            }
+        }
+    }
+    far.clamp(MAX_RAY_DIST, MAX_RAY_DIST_HARD)
 }
 
 /// Renders `scene` from `camera` into an encoded PNG byte buffer (legacy daytime sky).
@@ -463,7 +525,7 @@ fn trace_ray(
     let Some((t_start, t_end_raw)) = clip_world_bounds(w, ox, oy, oz, inv_x, inv_y, inv_z) else {
         return (sky, RayMeta::default());
     };
-    let t_end = t_end_raw.min(MAX_RAY_DIST);
+    let t_end = t_end_raw.min(max_ray_dist(w, ox, oy, oz));
     if t_start > t_end {
         return (sky, RayMeta::default());
     }
@@ -495,6 +557,34 @@ fn trace_ray(
     } else {
         (0, 0, 0)
     };
+
+    // Near plane: the eye voxel is never sampled, so a camera inside a
+    // solid block sees its neighbours instead of one stretched texture.
+    // (An eye voxel of air renders the same with or without the skip.)
+    if t_start <= 0.0 {
+        if t_max_x <= t_max_y && t_max_x <= t_max_z {
+            t_cur = t_max_x;
+            t_max_x += t_delta_x;
+            vx += step_x;
+            enter_nx = -step_x;
+            enter_ny = 0;
+            enter_nz = 0;
+        } else if t_max_y <= t_max_z {
+            t_cur = t_max_y;
+            t_max_y += t_delta_y;
+            vy += step_y;
+            enter_nx = 0;
+            enter_ny = -step_y;
+            enter_nz = 0;
+        } else {
+            t_cur = t_max_z;
+            t_max_z += t_delta_z;
+            vz += step_z;
+            enter_nx = 0;
+            enter_ny = 0;
+            enter_nz = -step_z;
+        }
+    }
 
     let mut accum = Rgb::default();
     let mut transmittance = 1.0f32;
