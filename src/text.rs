@@ -34,7 +34,11 @@ pub fn parse_text_color(name: &str) -> Option<[u8; 3]> {
         "yellow" => [0xFF, 0xFF, 0x00],
         "white" => [0xFF, 0xFF, 0xFF],
         s if s.starts_with('#') && s.len() == 7 => {
-            let h = |i: usize| u8::from_str_radix(&s[i..i + 2], 16).unwrap_or(255);
+            let h = |i: usize| {
+                s.get(i..i + 2)
+                    .and_then(|pair| u8::from_str_radix(pair, 16).ok())
+                    .unwrap_or(255)
+            };
             [h(1), h(3), h(5)]
         }
         _ => return None,
@@ -296,9 +300,65 @@ pub fn bake_text(
     text_opacity: u8,
     shadow: bool,
 ) -> BakedText {
+    let shaped = shape_text(font, raw_json, [255; 3]);
+    rasterize(font, shaped, line_width, alignment, text_opacity, shadow)
+}
+
+pub(crate) fn bake_sign_line(
+    font: &FontPack,
+    raw_json: &str,
+    width: f32,
+    color: [u8; 3],
+    glowing: bool,
+) -> BakedText {
+    let mut used = 0.0;
+    let shaped = shape_text(font, raw_json, color)
+        .into_iter()
+        .take_while(|glyph| {
+            used += glyph.advance;
+            glyph.ch != '\n' && used <= width
+        })
+        .collect();
+    let mut baked = rasterize(font, shaped, width, "center", 255, false);
+    if glowing && baked.width_px > 0.0 {
+        let tex = &mut baked.tex;
+        let ink = tex.pix.clone();
+        let outline = if color == [0; 3] {
+            [240, 235, 204]
+        } else {
+            color.map(|c| c / 3)
+        };
+        let offset = OVERSAMPLE / 2;
+        for y in 0..tex.h {
+            for x in 0..tex.w {
+                let idx = y * tex.w + x;
+                if ink[idx].a == 0
+                    && [
+                        (x.saturating_sub(offset), y),
+                        ((x + offset).min(tex.w - 1), y),
+                        (x, y.saturating_sub(offset)),
+                        (x, (y + offset).min(tex.h - 1)),
+                    ]
+                    .into_iter()
+                    .any(|(nx, ny)| ink[ny * tex.w + nx].a > 12)
+                {
+                    tex.pix[idx] = Texel {
+                        r: outline[0],
+                        g: outline[1],
+                        b: outline[2],
+                        a: 255,
+                    };
+                }
+            }
+        }
+    }
+    baked
+}
+
+fn shape_text(font: &FontPack, raw_json: &str, color: [u8; 3]) -> Vec<Shaped> {
     let mut runs = Vec::new();
     let base = Style {
-        color: [255, 255, 255],
+        color,
         ..Default::default()
     };
     match serde_json::from_str::<serde_json::Value>(raw_json) {
@@ -308,7 +368,17 @@ pub fn bake_text(
             style: base,
         }),
     }
-    let shaped = shape_runs(&runs, font);
+    shape_runs(&runs, font)
+}
+
+fn rasterize(
+    font: &FontPack,
+    shaped: Vec<Shaped>,
+    line_width: f32,
+    alignment: &str,
+    text_opacity: u8,
+    shadow: bool,
+) -> BakedText {
     let max_width = line_width.max(1.0);
     let mut lines: Vec<BakedLine> = Vec::new();
     let mut para: Vec<Shaped> = Vec::new();

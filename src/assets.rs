@@ -200,6 +200,128 @@ pub fn euler_xyz(rx: f64, ry: f64, rz: f64) -> Affine3x4 {
         .mul(&Affine3x4::from_axis_angle(0.0, 0.0, 1.0, rz))
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct SignGeometry {
+    pub board: Aabb,
+    pub transform: Affine3x4,
+    pub hanging: bool,
+    wall: bool,
+}
+
+impl SignGeometry {
+    pub(crate) fn from_state(name: &str, props: &BTreeMap<String, String>) -> Option<Self> {
+        let hanging = name.ends_with("_hanging_sign");
+        let wall = name.ends_with("_wall_sign") || name.ends_with("_wall_hanging_sign");
+        name.strip_suffix("_sign")?;
+        let degrees: f64 = if wall {
+            match props.get("facing").map(String::as_str) {
+                Some("east") => 90.0,
+                Some("north") => 180.0,
+                Some("west") => 270.0,
+                _ => 0.0,
+            }
+        } else {
+            let rotation: u8 = props
+                .get("rotation")
+                .and_then(|r| r.parse().ok())
+                .unwrap_or(0);
+            -22.5 * f64::from(rotation % 16)
+        };
+        let transform = Affine3x4::translation(0.5, 0.0, 0.5)
+            .mul(&Affine3x4::from_axis_angle(
+                0.0,
+                1.0,
+                0.0,
+                degrees.to_radians(),
+            ))
+            .mul(&Affine3x4::translation(-0.5, 0.0, -0.5));
+        let board = if hanging {
+            Aabb::new(
+                1.0 / 16.0,
+                0.0,
+                7.0 / 16.0,
+                15.0 / 16.0,
+                10.0 / 16.0,
+                9.0 / 16.0,
+            )
+        } else if wall {
+            Aabb::new(0.0, 4.5 / 16.0, 0.0, 1.0, 12.5 / 16.0, 2.0 / 16.0)
+        } else {
+            Aabb::new(0.0, 0.5, 7.0 / 16.0, 1.0, 1.0, 9.0 / 16.0)
+        };
+        Some(Self {
+            board,
+            transform,
+            hanging,
+            wall,
+        })
+    }
+
+    fn elements(
+        &self,
+        props: &BTreeMap<String, String>,
+        wood: Arc<TexImage>,
+        chain: Arc<TexImage>,
+    ) -> Vec<BakedElement> {
+        let mut elements = Vec::new();
+        let mut add = |bounds: Aabb, tex: &Arc<TexImage>, local: Affine3x4| {
+            let fwd = self.transform.mul(&local);
+            let inv = fwd.invert().expect("rigid sign transform");
+            elements.push(BakedElement {
+                box_aabb: bounds,
+                faces: std::array::from_fn(|_| BakedFace {
+                    present: true,
+                    tex: Some(tex.clone()),
+                    ..Default::default()
+                }),
+                has_rot: true,
+                inv_mat: inv,
+                fwd_rot: Affine3x4::normal_matrix_from_inverse(&inv),
+                bounds: bounds.transform(&fwd),
+                single_sided: false,
+            });
+        };
+        add(self.board, &wood, Affine3x4::IDENTITY);
+        if self.hanging {
+            if self.wall {
+                add(
+                    Aabb::new(0.0, 13.0 / 16.0, 6.5 / 16.0, 1.0, 1.0, 9.5 / 16.0),
+                    &wood,
+                    Affine3x4::IDENTITY,
+                );
+            }
+            let angled = !self.wall && props.get("attached").is_some_and(|p| p == "true");
+            for x in [3.5 / 16.0, 12.5 / 16.0] {
+                let y = self.board.max_y;
+                let (top, local) = if angled {
+                    let angle = if x < 0.5 { -0.67 } else { 0.67 };
+                    let local = Affine3x4::translation(x, y, 0.0)
+                        .mul(&Affine3x4::from_axis_angle(0.0, 0.0, 1.0, angle))
+                        .mul(&Affine3x4::translation(-x, -y, 0.0));
+                    (y + 7.15 / 16.0, local)
+                } else {
+                    (
+                        if self.wall { 13.0 / 16.0 } else { 1.0 },
+                        Affine3x4::IDENTITY,
+                    )
+                };
+                add(
+                    Aabb::new(x - 0.025, y, 0.477, x + 0.025, top, 0.523),
+                    &chain,
+                    local,
+                );
+            }
+        } else if !self.wall {
+            add(
+                Aabb::new(7.0 / 16.0, 0.0, 7.0 / 16.0, 9.0 / 16.0, 0.5, 9.0 / 16.0),
+                &wood,
+                Affine3x4::IDENTITY,
+            );
+        }
+        elements
+    }
+}
+
 pub struct CloudPattern {
     pub w: usize,
     pub h: usize,
@@ -787,20 +909,29 @@ impl AssetPack {
             if let Some(t) = tex {
                 return vec![make_box([1.0, 0.0, 1.0], [15.0, 14.0, 15.0], t, y_rot)];
             }
-        } else if name.ends_with("_wall_sign") {
-            if let Some(t) = particle_tex.or_else(|| self.texture("minecraft:block/oak_planks")) {
-                return vec![make_box([0.0, 4.5, 14.0], [16.0, 12.5, 16.0], t, y_rot)];
-            }
-        } else if name.ends_with("_hanging_sign") {
-            if let Some(t) = particle_tex.or_else(|| self.texture("minecraft:block/oak_planks")) {
-                return vec![make_box([1.0, 0.0, 7.0], [15.0, 10.0, 9.0], t, y_rot)];
-            }
-        } else if name.ends_with("_sign") {
-            if let Some(t) = particle_tex.or_else(|| self.texture("minecraft:block/oak_planks")) {
-                return vec![
-                    make_box([7.0, 0.0, 7.0], [9.0, 9.0, 9.0], t.clone(), 0),
-                    make_box([0.0, 9.0, 7.0], [16.0, 16.0, 9.0], t, y_rot),
-                ];
+        } else if let Some(sign) = SignGeometry::from_state(name, props) {
+            let wood_name = ["_wall_hanging_sign", "_hanging_sign", "_wall_sign", "_sign"]
+                .into_iter()
+                .find_map(|suffix| name.strip_suffix(suffix))
+                .unwrap_or("oak");
+            if let Some(wood) = self
+                .texture(&format!("minecraft:block/{wood_name}_planks"))
+                .or(particle_tex)
+                .or_else(|| self.texture("minecraft:block/oak_planks"))
+            {
+                let chain = Arc::new(TexImage {
+                    w: 1,
+                    h: 1,
+                    pix: vec![Texel {
+                        r: 68,
+                        g: 64,
+                        b: 59,
+                        a: 255,
+                    }],
+                    has_transparent: false,
+                    has_translucent: false,
+                });
+                return sign.elements(props, wood, chain);
             }
         } else if name.ends_with("_bed") {
             let color = name.strip_suffix("_bed").unwrap_or("red");

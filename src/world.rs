@@ -13,8 +13,8 @@ use zip::ZipArchive;
 
 use crate::assets::{
     AssetPack, BakedElement, BakedFace, BakedModel, FACE_DOWN, FACE_EAST, FACE_NORTH, FACE_SOUTH,
-    FACE_UP, FACE_WEST, TexImage, Texel, block_light_level, is_air_or_invisible, is_leaves_name,
-    short_block_name,
+    FACE_UP, FACE_WEST, SignGeometry, TexImage, Texel, block_light_level, is_air_or_invisible,
+    is_leaves_name, short_block_name,
 };
 use crate::math::{Aabb, Affine3x4, Mat3, floor_div16};
 use crate::nbt::{
@@ -36,6 +36,7 @@ pub struct BlockDef {
     pub is_water: bool,
     pub cull_same_neighbor: bool,
     pub light_level: u8,
+    sign: Option<SignGeometry>,
 }
 
 #[derive(Debug, Clone)]
@@ -139,6 +140,7 @@ impl WorldScene {
                 is_water: false,
                 cull_same_neighbor: false,
                 light_level: 0,
+                sign: None,
             }],
             def_index: FxHashMap::default(),
             chunks: FxHashMap::default(),
@@ -200,6 +202,7 @@ impl WorldScene {
             is_water,
             cull_same_neighbor,
             light_level,
+            sign: SignGeometry::from_state(short, props),
         });
         self.def_index.insert(key, id);
         id
@@ -858,8 +861,167 @@ fn ingest_region_chunk(
         }
         ch.lights.extend(pending_lights);
     }
+    ingest_signs(scene, root, assets);
     ingest_entity_chunk(scene, root, assets);
     added_any
+}
+
+fn ingest_signs(
+    scene: &mut WorldScene,
+    root: &FxHashMap<String, NbtValue>,
+    assets: Option<&AssetPack>,
+) {
+    let Some(entities) = root.get("block_entities").and_then(NbtValue::as_list) else {
+        return;
+    };
+    let Some(font) = assets.and_then(AssetPack::font) else {
+        return;
+    };
+    for entity in entities.iter().filter_map(NbtValue::as_compound) {
+        if !matches!(
+            entity
+                .get("id")
+                .and_then(NbtValue::as_str)
+                .map(short_block_name),
+            Some("sign" | "hanging_sign")
+        ) {
+            continue;
+        }
+        let [Some(x), Some(y), Some(z)] =
+            ["x", "y", "z"].map(|key| entity.get(key).and_then(NbtValue::as_i32))
+        else {
+            continue;
+        };
+        let block = &scene.defs[usize::from(scene.block_id_at(x, y, z))];
+        let Some(sign) = &block.sign else { continue };
+        if block.model.is_none() {
+            continue;
+        }
+        let anchor = [f64::from(x), f64::from(y), f64::from(z)];
+        let base = Affine3x4::translation(anchor[0], anchor[1], anchor[2]).mul(&sign.transform);
+        let board = sign.board;
+        let (scale, width) = if sign.hanging {
+            (0.0125, 60.0)
+        } else {
+            (0.010, 90.0)
+        };
+        let center_y = (board.min_y + board.max_y) * 0.5;
+        let mut elements = Vec::new();
+        for (key, face, z) in [
+            ("front_text", FACE_SOUTH, board.max_z + 0.0004),
+            ("back_text", FACE_NORTH, board.min_z - 0.0004),
+        ] {
+            let Some(side) = entity.get(key).and_then(NbtValue::as_compound) else {
+                continue;
+            };
+            let Some(lines) = side.get("messages").and_then(NbtValue::as_list) else {
+                continue;
+            };
+            let glowing = side
+                .get("has_glowing_text")
+                .and_then(NbtValue::as_i32)
+                .unwrap_or(0)
+                != 0;
+            let color = sign_dye(
+                side.get("color")
+                    .and_then(NbtValue::as_str)
+                    .unwrap_or("black"),
+            );
+            let color = if glowing {
+                color
+            } else {
+                color.map(|c| (f32::from(c) * 0.4) as u8)
+            };
+            for (line, message) in lines.iter().take(4).enumerate() {
+                let Some(raw) = message.as_str() else {
+                    continue;
+                };
+                let baked = text::bake_sign_line(&font, raw, width, color, glowing);
+                if !baked.tex.pix.iter().any(|t| t.a > 12) {
+                    continue;
+                }
+                let k = text::OVERSAMPLE as f64;
+                let half_width = f64::from(baked.width_px) * scale * 0.5;
+                let top = center_y + (2.0 - line as f64) * f64::from(text::LINE_ADVANCE_PX) * scale;
+                let min_x = if face == FACE_SOUTH {
+                    0.5 - half_width
+                } else {
+                    0.5 + half_width - baked.tex.w as f64 / k * scale
+                };
+                let bb = Aabb::new(
+                    min_x,
+                    top - baked.tex.h as f64 / k * scale,
+                    z - 0.0001,
+                    min_x + baked.tex.w as f64 / k * scale,
+                    top,
+                    z + 0.0001,
+                );
+                let mut faces: [BakedFace; 6] = Default::default();
+                faces[face] = BakedFace {
+                    present: true,
+                    tex: Some(Arc::new(baked.tex)),
+                    shade: false,
+                    emissive: glowing,
+                    ..Default::default()
+                };
+                elements.push(BakedElement {
+                    box_aabb: bb,
+                    faces,
+                    has_rot: false,
+                    inv_mat: Affine3x4::IDENTITY,
+                    fwd_rot: Affine3x4::IDENTITY.linear_mat3(),
+                    bounds: bb,
+                    single_sided: true,
+                });
+            }
+        }
+        if !elements.is_empty() {
+            let model = BakedModel {
+                elements,
+                full_opaque: false,
+                is_full_cube: false,
+                transparent: true,
+                is_water: false,
+                cull_same_neighbor: false,
+                light_level: 0,
+            };
+            push_display(
+                scene,
+                &base,
+                Affine3x4::IDENTITY,
+                Affine3x4::IDENTITY,
+                Some(Arc::new(model)),
+                Texel::default(),
+                None,
+                0,
+                anchor,
+                0.0,
+                0.0,
+                false,
+            );
+        }
+    }
+}
+
+fn sign_dye(name: &str) -> [u8; 3] {
+    match name {
+        "white" => [249, 255, 254],
+        "orange" => [249, 128, 29],
+        "magenta" => [199, 78, 189],
+        "light_blue" => [58, 179, 218],
+        "yellow" => [254, 216, 61],
+        "lime" => [128, 199, 31],
+        "pink" => [243, 139, 170],
+        "gray" => [71, 79, 82],
+        "light_gray" => [157, 157, 151],
+        "cyan" => [22, 156, 156],
+        "purple" => [137, 50, 184],
+        "blue" => [60, 68, 170],
+        "brown" => [131, 84, 50],
+        "green" => [94, 124, 22],
+        "red" => [176, 46, 38],
+        _ => [0; 3],
+    }
 }
 
 fn ingest_entity_chunk(
