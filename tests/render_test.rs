@@ -2114,7 +2114,7 @@ fn light_survives_per_section_and_is_rebuilt_where_missing() {
     let mut saved = TestSection::new(4, palette());
     saved.floor(0, 1);
     saved.sky = Some(7);
-    saved.block_light = Some(0);
+    saved.block_light = Some(11);
     let mut platform = TestSection::new(6, palette());
     for z in 4..12 {
         for x in 4..12 {
@@ -2133,6 +2133,8 @@ fn light_survives_per_section_and_is_rebuilt_where_missing() {
         ok && sky == 15,
         "open air above the platform is lit, got {sky}"
     );
+    assert_eq!(scene.light_at(8, 79, 8).1, 11);
+    assert_eq!(scene.light_at(8, 80, 8).1, 10);
     let (sky, _, ok) = scene.light_at(8, 85, 8);
     // Under the 8x8 platform the sky light diffracts around the edges instead
     // of staying full: clearly rebuilt (not black), but below open-air 15.
@@ -2152,6 +2154,24 @@ fn light_survives_per_section_and_is_rebuilt_where_missing() {
         c[0] > 70.0,
         "platform in a section without light data must not be black: {c:?}"
     );
+}
+
+#[test]
+fn fully_saved_scene_does_not_relight_air_gaps() {
+    let assets = fluid_assets();
+    let palette = || vec![("minecraft:air", &[] as Props), ("minecraft:stone", &[])];
+    let mut lower = TestSection::new(4, palette());
+    lower.floor(0, 1);
+    lower.sky = Some(15);
+    lower.block_light = Some(12);
+    let mut upper = TestSection::new(6, palette());
+    upper.floor(0, 1);
+
+    let scene = load_test_world("light_full_gap", &[lower, upper], Some(1), &assets);
+
+    // Whole-scene propagation would seed the absent section from the lights below it.
+    assert!(!scene.chunks[&(0, 0)].sections.contains_key(&5));
+    assert_eq!(scene.light_at(8, 80, 8), (0, 0, true));
 }
 
 #[test]

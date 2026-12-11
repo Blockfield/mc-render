@@ -33,6 +33,14 @@ const MAX_DISPLAYS_PER_CHUNK: usize = 512;
 const MAX_DISPLAY_CHUNKS: i64 = 256;
 const MAX_DISPLAY_OVERLAYS: usize = 512;
 const MAX_DISPLAY_TEXT_BYTES: usize = 32 << 20;
+const LIGHT_DIRS: [(i32, i32, i32); 6] = [
+    (1, 0, 0),
+    (-1, 0, 0),
+    (0, 1, 0),
+    (0, -1, 0),
+    (0, 0, 1),
+    (0, 0, -1),
+];
 
 #[derive(Debug, Clone)]
 pub struct BlockDef {
@@ -508,151 +516,63 @@ impl WorldScene {
             .any(|ch| ch.sections.values().any(|s| !s.sky_saved || !s.block_saved))
     }
 
-    /// Runs Minecraft's 15-level 3D SkyLight & BlockLight BFS propagation for every
-    /// section channel the map package left without data. Saved channels are kept
-    /// and feed the search across section borders.
+    /// Fills missing channels while keeping saved channels available as border sources.
     fn compute_lighting(&mut self) {
-        const DIRS: [(i32, i32, i32); 6] = [
-            (1, 0, 0),
-            (-1, 0, 0),
-            (0, 1, 0),
-            (0, -1, 0),
-            (0, 0, 1),
-            (0, 0, -1),
-        ];
+        let mut sky_sections = Vec::new();
 
-        // Pass 0: air sections between stored ones carry no data of their own; give them
-        // cells so light can fill them instead of reading as dark.
-        for ch in self.chunks.values_mut() {
+        // Only chunks with unsaved light need their interior air gaps materialized.
+        for (&(cx, cz), ch) in &mut self.chunks {
             if ch.sections.values().all(|s| s.sky_saved && s.block_saved) {
                 continue;
             }
-            let (Some(&lo), Some(&hi)) = (ch.sections.keys().min(), ch.sections.keys().max())
-            else {
-                continue;
-            };
-            for cy in lo..=hi {
+            let lo = *ch.sections.keys().min().unwrap();
+            for cy in lo..=ch.max_section_y {
                 ch.sections.entry(cy).or_default();
             }
+            let missing: Vec<_> = ch
+                .sections
+                .iter()
+                .filter_map(|(&cy, sec)| (!sec.sky_saved).then_some(cy))
+                .collect();
+            let Some(&bottom) = missing.iter().min() else {
+                continue;
+            };
+            Self::fill_sky_columns(ch, &self.defs, bottom);
+            sky_sections.extend(missing.into_iter().map(|cy| (cx, cy, cz)));
         }
 
-        let mut chunk_max_opaque: FxHashMap<(i32, i32), i32> =
-            FxHashMap::with_capacity_and_hasher(self.chunks.len(), Default::default());
-
-        // Pass 1: Vertical sky columns (15 in open sky, -1 per leaf/water, 0 below opaque).
-        for (&ck, ch) in &mut self.chunks {
-            if ch.sections.is_empty() {
+        let mut sky_q = VecDeque::new();
+        let mut opaque_tops = FxHashMap::default();
+        for pos in sky_sections {
+            let (cx, cy, cz) = pos;
+            let sec = &self.chunks[&(cx, cz)].sections[&cy];
+            if sec.sky_light.is_none() {
                 continue;
             }
-            let min_sy = *ch.sections.keys().min().unwrap_or(&0);
-            let max_sy = *ch.sections.keys().max().unwrap_or(&0);
-            ch.max_section_y = max_sy;
-            let top_y = (max_sy + 1) * 16 - 1;
-            let bot_y = min_sy * 16;
-            let mut max_op = bot_y - 1;
-
-            for lz in 0..16usize {
-                for lx in 0..16usize {
-                    let mut sky = 15u8;
-                    for y in (bot_y..=top_y).rev() {
-                        let cy = floor_div16(y);
-                        let ly = (y - cy * 16) as usize;
-                        let Some(sec) = ch.sections.get_mut(&cy) else {
+            let top = self.sky_seed_top((cx, cz), &mut opaque_tops);
+            for ly in 0..=(top - cy * 16).min(15) {
+                for lz in 0..16 {
+                    for lx in 0..16 {
+                        let lvl = sec.sky_at((ly * 256 + lz * 16 + lx) as usize);
+                        if lvl <= 1 {
                             continue;
-                        };
-                        let id = sec.block_at(lx, ly, lz);
-                        if id != 0 {
-                            let def = &self.defs[id as usize];
-                            if def.opaque {
-                                if y > max_op {
-                                    max_op = y;
-                                }
-                                break;
-                            }
-                            if def.is_water
-                                || def.fluid.as_ref().is_some_and(|f| !f.lava)
-                                || is_leaves_name(&def.name)
-                            {
-                                sky = sky.saturating_sub(1);
-                            }
                         }
-                        if sky > 0 && !sec.sky_saved {
-                            let idx = (ly << 8) | (lz << 4) | lx;
-                            sec.set_sky_at(idx, sky);
-                        }
-                    }
-                }
-            }
-            chunk_max_opaque.insert(ck, max_op);
-        }
-
-        // Seed SkyLight BFS only in the vertical band near opaque blocks.
-        let mut sky_q: VecDeque<(i32, i32, i32, u8)> = VecDeque::with_capacity(65_536);
-        for (&ck, ch) in &self.chunks {
-            let mut band_top = chunk_max_opaque.get(&ck).copied().unwrap_or(self.min_y - 1);
-            for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-                if let Some(&nt) = chunk_max_opaque.get(&(ck.0 + dx, ck.1 + dz)) {
-                    band_top = band_top.max(nt);
-                }
-            }
-            let (bx, bz) = (ck.0 * 16, ck.1 * 16);
-            for (&sy, sec) in &ch.sections {
-                if sec.sky_light.is_none() {
-                    continue;
-                }
-                let by = sy * 16;
-                if by > band_top {
-                    continue;
-                }
-                let ly_max = (band_top - by).min(15) as usize;
-                for ly in 0..=ly_max {
-                    let wy = by + ly as i32;
-                    for lz in 0..16usize {
-                        let wz = bz + lz as i32;
-                        for lx in 0..16usize {
-                            let idx = (ly << 8) | (lz << 4) | lx;
-                            let lvl = sec.sky_at(idx);
-                            if lvl <= 1 {
-                                continue;
+                        let (x, y, z) = (cx * 16 + lx, cy * 16 + ly, cz * 16 + lz);
+                        if LIGHT_DIRS.iter().any(|&(dx, dy, dz)| {
+                            let (nx, ny, nz) = (lx + dx, ly + dy, lz + dz);
+                            if ((nx | ny | nz) & !15) == 0 {
+                                self.sky_accepts(Some(sec), nx, ny, nz, lvl - 1)
+                            } else {
+                                self.can_spread_sky(x + dx, y + dy, z + dz, lvl - 1)
                             }
-                            let wx = bx + lx as i32;
-                            if lx > 0 && lx < 15 && lz > 0 && lz < 15 && ly > 0 && ly < 15 {
-                                let mut need = false;
-                                for (dx, dy, dz) in DIRS {
-                                    let nlx = (lx as i32 + dx) as usize;
-                                    let nly = (ly as i32 + dy) as usize;
-                                    let nlz = (lz as i32 + dz) as usize;
-                                    let nid = sec.block_at(nlx, nly, nlz);
-                                    if !self.defs[nid as usize].opaque {
-                                        let nidx = (nly << 8) | (nlz << 4) | nlx;
-                                        if sec.sky_at(nidx) + 1 < lvl {
-                                            need = true;
-                                            break;
-                                        }
-                                    }
-                                }
-                                if need {
-                                    sky_q.push_back((wx, wy, wz, lvl));
-                                }
-                                continue;
-                            }
-                            for (dx, dy, dz) in DIRS {
-                                let (nx, ny, nz) = (wx + dx, wy + dy, wz + dz);
-                                if ny < self.min_y || ny > self.max_y {
-                                    continue;
-                                }
-                                if !self.is_opaque(nx, ny, nz)
-                                    && self.raw_sky_light(nx, ny, nz) + 1 < lvl
-                                {
-                                    sky_q.push_back((wx, wy, wz, lvl));
-                                    break;
-                                }
-                            }
+                        }) {
+                            sky_q.push_back((x, y, z, lvl));
                         }
                     }
                 }
             }
         }
+        self.seed_saved_borders(&mut sky_q, Channel::Sky, &mut opaque_tops);
         self.propagate(sky_q, Channel::Sky);
 
         // Pass 2: BlockLight from every emissive block and invisible minecraft:light source
@@ -660,8 +580,7 @@ impl WorldScene {
         let mut blk_q: VecDeque<(i32, i32, i32, u8)> = VecDeque::with_capacity(8192);
         for (&ck, ch) in &mut self.chunks {
             let (bx, bz) = (ck.0 * 16, ck.1 * 16);
-            let lights = std::mem::take(&mut ch.lights);
-            for &(x, y, z, lvl) in &lights {
+            for &(x, y, z, lvl) in &ch.lights {
                 let cy = floor_div16(y);
                 let sec = ch.sections.entry(cy).or_default();
                 if sec.block_saved {
@@ -676,7 +595,6 @@ impl WorldScene {
                     blk_q.push_back((x, y, z, lvl));
                 }
             }
-            ch.lights = lights;
             for (&sy, sec) in &mut ch.sections {
                 if sec.block_saved || (sec.blocks.is_none() && sec.uniform == 0) {
                     continue;
@@ -696,7 +614,7 @@ impl WorldScene {
                 }
             }
         }
-        self.seed_saved_borders(&mut blk_q, Channel::Block, &DIRS);
+        self.seed_saved_borders(&mut blk_q, Channel::Block, &mut opaque_tops);
         self.propagate(blk_q, Channel::Block);
 
         for ch in self.chunks.values_mut() {
@@ -708,15 +626,115 @@ impl WorldScene {
         self.has_light = true;
     }
 
-    /// Queues the border cells of saved sections that face a section still to be filled.
+    fn fill_sky_columns(ch: &mut ChunkData, defs: &[BlockDef], bottom: i32) {
+        for lz in 0..16 {
+            for lx in 0..16 {
+                let mut sky = 15u8;
+                'column: for cy in (bottom..=ch.max_section_y).rev() {
+                    let Some(sec) = ch.sections.get_mut(&cy) else {
+                        continue;
+                    };
+                    for ly in (0..16).rev() {
+                        let id = sec.block_at(lx, ly, lz);
+                        if id != 0 {
+                            let def = &defs[id as usize];
+                            if def.opaque {
+                                break 'column;
+                            }
+                            if def.is_water
+                                || def.fluid.as_ref().is_some_and(|f| !f.lava)
+                                || is_leaves_name(&def.name)
+                            {
+                                sky = sky.saturating_sub(1);
+                            }
+                        }
+                        if sky == 0 {
+                            break 'column;
+                        }
+                        if !sec.sky_saved {
+                            sec.set_sky_at((ly << 8) | (lz << 4) | lx, sky);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Preserve the sky seed band: the highest opaque cell in this chunk or a horizontal neighbour.
+    fn sky_seed_top(
+        &self,
+        (cx, cz): (i32, i32),
+        opaque_tops: &mut FxHashMap<(i32, i32), i32>,
+    ) -> i32 {
+        [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)]
+            .into_iter()
+            .filter_map(|(dx, dz)| {
+                let key = (cx + dx, cz + dz);
+                if let Some(&top) = opaque_tops.get(&key) {
+                    return Some(top);
+                }
+                let ch = self.chunks.get(&key)?;
+                let &bottom = ch.sections.keys().min()?;
+                Some(*opaque_tops.entry(key).or_insert_with(|| {
+                    for cy in (bottom..=ch.max_section_y).rev() {
+                        let Some(sec) = ch.sections.get(&cy) else {
+                            continue;
+                        };
+                        if let Some(blocks) = &sec.blocks {
+                            if let Some(idx) =
+                                blocks.iter().rposition(|&id| self.defs[id as usize].opaque)
+                            {
+                                return cy * 16 + (idx >> 8) as i32;
+                            }
+                        } else if self.defs[sec.uniform as usize].opaque {
+                            return cy * 16 + 15;
+                        }
+                    }
+                    bottom * 16 - 1
+                }))
+            })
+            .max()
+            .unwrap_or(self.min_y - 1)
+    }
+
+    fn can_spread_sky(&self, x: i32, y: i32, z: i32, level: u8) -> bool {
+        if !(self.min_y..=self.max_y).contains(&y) {
+            return false;
+        }
+        let Some(ch) = self.chunks.get(&(floor_div16(x), floor_div16(z))) else {
+            return false;
+        };
+        self.sky_accepts(ch.sections.get(&floor_div16(y)), x, y, z, level)
+    }
+
+    #[inline]
+    fn sky_accepts(
+        &self,
+        section: Option<&SectionData>,
+        x: i32,
+        y: i32,
+        z: i32,
+        level: u8,
+    ) -> bool {
+        section.is_none_or(|sec| {
+            let (lx, ly, lz) = ((x & 15) as usize, (y & 15) as usize, (z & 15) as usize);
+            !sec.sky_saved
+                && sec.sky_at((ly << 8) | (lz << 4) | lx) < level
+                && !self.defs[sec.block_at(lx, ly, lz) as usize].opaque
+        })
+    }
+
+    /// Only saved faces adjacent to missing data can seed propagation.
     fn seed_saved_borders(
         &self,
         queue: &mut VecDeque<(i32, i32, i32, u8)>,
         channel: Channel,
-        dirs: &[(i32, i32, i32); 6],
+        opaque_tops: &mut FxHashMap<(i32, i32), i32>,
     ) {
         for (&(cx, cz), ch) in &self.chunks {
-            for (&sy, sec) in &ch.sections {
+            let neighbors = LIGHT_DIRS.map(|(dx, _, dz)| self.chunks.get(&(cx + dx, cz + dz)));
+            let mut sky_top = None;
+            for (&cy, sec) in &ch.sections {
                 let saved = match channel {
                     Channel::Sky => sec.sky_saved && sec.sky_light.is_some(),
                     Channel::Block => sec.block_saved && sec.block_light.is_some(),
@@ -724,23 +742,32 @@ impl WorldScene {
                 if !saved {
                     continue;
                 }
-                for &(dx, dy, dz) in dirs {
-                    let neighbor_open = self
-                        .chunks
-                        .get(&(cx + dx.max(0) - (-dx).max(0), cz + dz.max(0) - (-dz).max(0)))
-                        .is_some_and(|nch| {
-                            nch.sections
-                                .get(&(sy + dy))
-                                .is_none_or(|nsec| match channel {
-                                    Channel::Sky => !nsec.sky_saved,
-                                    Channel::Block => !nsec.block_saved,
-                                })
-                        });
-                    if !neighbor_open {
+                for ((dx, dy, dz), neighbor) in LIGHT_DIRS.into_iter().zip(neighbors) {
+                    let Some(neighbor) = neighbor else {
+                        continue;
+                    };
+                    let target_y = (cy + dy) * 16;
+                    if target_y > self.max_y || target_y + 15 < self.min_y {
                         continue;
                     }
-                    for a in 0..16usize {
-                        for b in 0..16usize {
+                    let target = neighbor.sections.get(&(cy + dy));
+                    if target.is_some_and(|s| match channel {
+                        Channel::Sky => s.sky_saved,
+                        Channel::Block => s.block_saved,
+                    }) {
+                        continue;
+                    }
+                    let top = match channel {
+                        Channel::Sky => {
+                            *sky_top.get_or_insert_with(|| self.sky_seed_top((cx, cz), opaque_tops))
+                        }
+                        Channel::Block => self.max_y + 1,
+                    };
+                    if cy * 16 > top {
+                        continue;
+                    }
+                    for a in 0..16 {
+                        for b in 0..16 {
                             let (lx, ly, lz) = match (dx, dy, dz) {
                                 (1, _, _) => (15, a, b),
                                 (-1, _, _) => (0, a, b),
@@ -749,18 +776,21 @@ impl WorldScene {
                                 (_, _, 1) => (a, b, 15),
                                 _ => (a, b, 0),
                             };
-                            let idx = (ly << 8) | (lz << 4) | lx;
+                            let y = cy * 16 + ly;
+                            if y > top {
+                                continue;
+                            }
+                            let idx = (ly * 256 + lz * 16 + lx) as usize;
                             let lvl = match channel {
                                 Channel::Sky => sec.sky_at(idx),
                                 Channel::Block => sec.block_light_at(idx),
                             };
-                            if lvl > 1 {
-                                queue.push_back((
-                                    cx * 16 + lx as i32,
-                                    sy * 16 + ly as i32,
-                                    cz * 16 + lz as i32,
-                                    lvl,
-                                ));
+                            let (x, z) = (cx * 16 + lx, cz * 16 + lz);
+                            if lvl > 1
+                                && (matches!(channel, Channel::Block)
+                                    || self.sky_accepts(target, lx + dx, ly + dy, lz + dz, lvl - 1))
+                            {
+                                queue.push_back((x, y, z, lvl));
                             }
                         }
                     }
@@ -772,20 +802,12 @@ impl WorldScene {
     /// Breadth-first light spread through non-opaque cells; sections whose channel is
     /// saved are never overwritten.
     fn propagate(&mut self, mut queue: VecDeque<(i32, i32, i32, u8)>, channel: Channel) {
-        const DIRS: [(i32, i32, i32); 6] = [
-            (1, 0, 0),
-            (-1, 0, 0),
-            (0, 1, 0),
-            (0, -1, 0),
-            (0, 0, 1),
-            (0, 0, -1),
-        ];
         while let Some((x, y, z, lvl)) = queue.pop_front() {
             if lvl <= 1 {
                 continue;
             }
             let next_lvl = lvl - 1;
-            for (dx, dy, dz) in DIRS {
+            for (dx, dy, dz) in LIGHT_DIRS {
                 let (nx, ny, nz) = (x + dx, y + dy, z + dz);
                 if ny < self.min_y || ny > self.max_y {
                     continue;
@@ -826,23 +848,6 @@ impl WorldScene {
                 }
             }
         }
-    }
-
-    #[inline]
-    fn raw_sky_light(&self, x: i32, y: i32, z: i32) -> u8 {
-        let cx = floor_div16(x);
-        let cz = floor_div16(z);
-        let Some(ch) = self.chunks.get(&(cx, cz)) else {
-            return 0;
-        };
-        let cy = floor_div16(y);
-        let Some(sec) = ch.sections.get(&cy) else {
-            return 0;
-        };
-        let idx = (((y - cy * 16) as usize) << 8)
-            | (((z - cz * 16) as usize) << 4)
-            | ((x - cx * 16) as usize);
-        sec.sky_at(idx)
     }
 }
 
@@ -1132,15 +1137,16 @@ fn parse_section_biomes(
         ));
         return FALLBACK;
     }
-    let mut ids = Vec::with_capacity(palette.len());
-    for entry in palette {
+    let mut ids = [0; 64];
+    let ids = &mut ids[..palette.len()];
+    for (id, entry) in ids.iter_mut().zip(palette) {
         let Some(name) = entry.as_str() else {
             scene.warn(format!(
                 "chunk ({cx}, {cz}), section Y={sy}: corrupt biomes: bad palette entry"
             ));
             return FALLBACK;
         };
-        ids.push(scene.intern_biome(name));
+        *id = scene.intern_biome(name);
     }
     if ids.len() == 1 {
         return (ids[0], None);
@@ -1198,6 +1204,8 @@ fn ingest_region_chunk(
     let mut pending_sections: Vec<(i32, SectionData)> = Vec::new();
     let mut pending_lights: Vec<(i32, i32, i32, u8)> = Vec::new();
     let mut unpacked = [0u16; 4096];
+    let mut pal_ids = Vec::new();
+    let mut invisible_lights = Vec::new();
 
     let mut seen_sections = FxHashSet::default();
     'sections: for sec_val in secs.iter_mut() {
@@ -1227,8 +1235,6 @@ fn ingest_region_chunk(
         }
         let (biome_uniform, biomes) = parse_section_biomes(scene, sm, cx, cz, sy);
 
-        let mut pal_ids: Vec<u16> = Vec::new();
-        let mut invisible_lights: Vec<u8> = Vec::new();
         let mut has_non_air = false;
         let mut has_light_block = false;
 
@@ -1242,6 +1248,8 @@ fn ingest_region_chunk(
             }
         };
         if let Some(pal_raw) = palette {
+            pal_ids.clear();
+            invisible_lights.clear();
             pal_ids.resize(pal_raw.len(), 0);
             invisible_lights.resize(pal_raw.len(), 0);
             for (i, p) in pal_raw.iter().enumerate() {
