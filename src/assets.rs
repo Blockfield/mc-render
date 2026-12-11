@@ -122,6 +122,8 @@ pub struct BakedFace {
     pub shade: bool,
     pub translucent: bool,
     pub emissive: bool,
+    /// Block-space direction (`FACE_*`) whose full opaque neighbour hides this face.
+    pub cullface: Option<u8>,
 }
 
 impl Default for BakedFace {
@@ -140,6 +142,7 @@ impl Default for BakedFace {
             shade: true,
             translucent: false,
             emissive: false,
+            cullface: None,
         }
     }
 }
@@ -240,6 +243,11 @@ pub struct BakedModel {
     pub transparent: bool,
     pub is_water: bool,
     pub cull_same_neighbor: bool,
+    /// Bit per `FACE_*` direction used by some element face's `cullface`.
+    pub cullface_dirs: u8,
+    /// A `fusion:model` whose geometry could not be resolved; drawn as nothing and
+    /// reported by the loader.
+    pub fusion_unresolved: bool,
     pub light_level: u8,
 }
 
@@ -443,7 +451,14 @@ struct ResolvedApply {
     raw_elems: Vec<RawElement>,
     obj_meshes: Vec<ObjMesh>,
     textures: FxHashMap<String, String>,
+    /// The model uses the `fusion:model` loader: its connection rules are not modelled,
+    /// only the base geometry with the first tile of each connecting texture strip.
+    fusion: bool,
 }
+
+/// Blockstate entries that apply to one block state: one group per matching
+/// variant or multipart part, plus whether the blockstate is multipart.
+type StateGroups = (bool, Vec<Vec<RawVariantApply>>);
 
 /// Thread-safe lazy asset pack backed by `render-assets.zip` kept in memory.
 pub struct AssetPack {
@@ -453,6 +468,9 @@ pub struct AssetPack {
     model_cache: RwLock<FxHashMap<String, Option<Arc<RawModel>>>>,
     bs_cache: RwLock<FxHashMap<String, Option<Arc<RawBlockstate>>>>,
     baked_memo: RwLock<FxHashMap<String, Option<Arc<BakedModel>>>>,
+    /// Blockstate entries per (block, properties): walking the JSON once serves the
+    /// first bake and the weighted-variant precompute.
+    groups_cache: RwLock<FxHashMap<String, Arc<StateGroups>>>,
     item_memo: RwLock<FxHashMap<String, Option<Arc<BakedItem>>>>,
     font_memo: RwLock<FxHashMap<String, Option<Arc<FontPack>>>>,
     pub clouds: Option<CloudPattern>,
@@ -482,6 +500,7 @@ impl AssetPack {
             model_cache: RwLock::new(FxHashMap::default()),
             bs_cache: RwLock::new(FxHashMap::default()),
             baked_memo: RwLock::new(FxHashMap::default()),
+            groups_cache: RwLock::new(FxHashMap::default()),
             item_memo: RwLock::new(FxHashMap::default()),
             font_memo: RwLock::new(FxHashMap::default()),
             clouds: None,
@@ -514,19 +533,29 @@ impl AssetPack {
     }
 
     pub fn texture(&self, reference: &str) -> Option<Arc<TexImage>> {
+        let (reference, first_tile) = match reference.strip_suffix(FIRST_TILE) {
+            Some(plain) => (plain, true),
+            None => (reference, false),
+        };
         let (ns, path) = split_ns(reference);
-        let key = format!("assets/{ns}/textures/{path}.png");
+        let file = format!("assets/{ns}/textures/{path}.png");
+        let key = if first_tile {
+            format!("{file}{FIRST_TILE}")
+        } else {
+            file.clone()
+        };
         if let Some(cached) = self.tex_cache.read().ok()?.get(&key) {
             return cached.clone();
         }
         let decoded = self
-            .read_file(&key)
+            .read_file(&file)
             .and_then(|raw| {
                 decode_png_raw(
                     &raw,
                     !path.starts_with("painting/") && !path.starts_with("entity/"),
                 )
             })
+            .map(|tex| if first_tile { first_tile_of(tex) } else { tex })
             .map(Arc::new);
         if let Ok(mut w) = self.tex_cache.write() {
             return w.entry(key).or_insert(decoded).clone();
@@ -571,10 +600,25 @@ impl AssetPack {
         props: &BTreeMap<String, String>,
         cache_key: &str,
     ) -> Option<Arc<BakedModel>> {
+        self.resolve_model_variant(full_name, props, cache_key, 0)
+    }
+
+    /// Like [`Self::resolve_model`] with the weighted variants fixed by `choices`
+    /// (one byte per [`VariantPlan`] choice point, as returned by [`VariantPlan::choose`]);
+    /// `cache_key` must differ per `choices`.
+    pub fn resolve_model_variant(
+        &self,
+        full_name: &str,
+        props: &BTreeMap<String, String>,
+        cache_key: &str,
+        choices: u64,
+    ) -> Option<Arc<BakedModel>> {
         if let Some(cached) = self.baked_memo.read().ok()?.get(cache_key) {
             return cached.clone();
         }
-        let built = self.build_baked_model(full_name, props).map(Arc::new);
+        let built = self
+            .build_baked_model(full_name, props, &choices.to_le_bytes())
+            .map(Arc::new);
         if let Ok(mut w) = self.baked_memo.write() {
             return w.entry(cache_key.to_owned()).or_insert(built).clone();
         }
@@ -661,6 +705,8 @@ impl AssetPack {
                     transparent,
                     is_water: false,
                     cull_same_neighbor: false,
+                    cullface_dirs: 0,
+                    fusion_unresolved: false,
                     light_level: 0,
                 }),
                 display,
@@ -736,6 +782,7 @@ impl AssetPack {
                                 texture: resolved.clone(),
                                 rotation: 0,
                                 tintindex: Some(layer),
+                                cullface: None,
                             },
                         )
                     })
@@ -772,14 +819,159 @@ impl AssetPack {
             transparent,
             is_water: false,
             cull_same_neighbor: false,
+            cullface_dirs: 0,
+            fusion_unresolved: false,
             light_level: 0,
         })
+    }
+
+    /// Pre-baked models of the block state's weighted-variant combinations, `None`
+    /// when the state has a single fixed model. The renderer picks the combination
+    /// for the block position; choice `0` is the state's own model.
+    pub fn variant_models(
+        &self,
+        full_name: &str,
+        props: &BTreeMap<String, String>,
+        cache_key: &str,
+    ) -> Option<VariantModels> {
+        let (ns, raw_name) = split_ns(full_name);
+        let clean_name = raw_name.strip_prefix("clip_").unwrap_or(raw_name);
+        if matches!(clean_name, "water" | "lava") {
+            return None;
+        }
+        let (multipart, groups) = self.blockstate_groups(ns, raw_name, clean_name, props);
+        let weights: Vec<Vec<u32>> = groups
+            .iter()
+            .filter(|group| group.len() > 1)
+            .take(MAX_CHOICE_POINTS)
+            .map(|group| group.iter().take(255).map(|a| a.weight.max(1)).collect())
+            .collect();
+        if weights.is_empty() {
+            return None;
+        }
+        // Bake combinations of the choice points up front: rendering then only
+        // picks the pre-baked model for the block position, with no per-block work
+        // at load. Only the first combinations are baked (fire, with hundreds, is
+        // still varied); the rest of the positions keep the first variant.
+        // Beyond the guard the state keeps its first variant everywhere.
+        let total: usize = weights
+            .iter()
+            .map(|w| w.len())
+            .fold(1usize, |a, b| a.saturating_mul(b));
+        if total > MAX_VARIANT_STATES {
+            return None;
+        }
+        let mut combos = FxHashMap::default();
+        let mut index = vec![0usize; weights.len()];
+        for _ in 0..total.min(MAX_BAKED_COMBOS) {
+            let mut packed = 0u64;
+            for (point, choice) in index.iter().enumerate() {
+                packed |= (*choice as u64) << (8 * point);
+            }
+            if packed != 0
+                && let Some(model) = self.resolve_model_variant(
+                    full_name,
+                    props,
+                    &format!("{cache_key}#v{packed:x}"),
+                    packed,
+                )
+            {
+                combos.insert(packed, model);
+            }
+            let mut carry = true;
+            for (slot, radix) in index.iter_mut().zip(weights.iter().map(|w| w.len())) {
+                if !carry {
+                    break;
+                }
+                *slot += 1;
+                if *slot >= radix {
+                    *slot = 0;
+                } else {
+                    carry = false;
+                }
+            }
+            if carry {
+                break;
+            }
+        }
+        Some(VariantModels {
+            plan: VariantPlan { multipart, weights },
+            combos,
+        })
+    }
+
+    /// Blockstate entries that apply to `props`: one group per matching variant or
+    /// multipart part. A group with several entries is a weighted random choice.
+    fn blockstate_groups(
+        &self,
+        ns: &str,
+        raw_name: &str,
+        clean_name: &str,
+        props: &BTreeMap<String, String>,
+    ) -> (bool, Vec<Vec<RawVariantApply>>) {
+        self.blockstate_groups_inner(ns, raw_name, clean_name, props)
+    }
+
+    fn blockstate_groups_inner(
+        &self,
+        ns: &str,
+        raw_name: &str,
+        clean_name: &str,
+        props: &BTreeMap<String, String>,
+    ) -> (bool, Vec<Vec<RawVariantApply>>) {
+        let cache_key = format!("{ns}\0{raw_name}\0{clean_name}\0{props:?}");
+        if let Some(cached) = self
+            .groups_cache
+            .read()
+            .ok()
+            .and_then(|cache| cache.get(&cache_key).cloned())
+        {
+            let (multipart, groups) = cached.as_ref();
+            return (*multipart, groups.clone());
+        }
+        let mut groups = Vec::new();
+        let mut multipart = false;
+        // Exact resolution by namespace and path: never fall back to another
+        // mod's blockstate (previously `minecraft:<name>` was tried here and a
+        // mod block could render with the wrong mod's model).
+        if let Some(bs) = self
+            .blockstate(ns, raw_name)
+            .or_else(|| self.blockstate(ns, clean_name))
+        {
+            if !bs.variants.is_empty() {
+                groups.extend(pick_variant(&bs.variants, props).filter(|g| !g.is_empty()));
+            } else if !bs.multipart.is_empty() {
+                multipart = true;
+                for part in &bs.multipart {
+                    if match_when(part.when.as_ref(), props) {
+                        let group = decode_applies(&part.apply);
+                        if !group.is_empty() {
+                            groups.push(group);
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(mut cache) = self.groups_cache.write() {
+            cache.insert(cache_key, Arc::new((multipart, groups.clone())));
+        }
+        (multipart, groups)
     }
 
     fn build_baked_model(
         &self,
         full_name: &str,
         props: &BTreeMap<String, String>,
+        choices: &[u8],
+    ) -> Option<BakedModel> {
+        self.build_baked_model_inner(full_name, props, choices)
+    }
+
+    fn build_baked_model_inner(
+        &self,
+        full_name: &str,
+        props: &BTreeMap<String, String>,
+        choices: &[u8],
     ) -> Option<BakedModel> {
         let (ns, raw_name) = split_ns(full_name);
         let clean_name = raw_name.strip_prefix("clip_").unwrap_or(raw_name);
@@ -790,28 +982,13 @@ impl AssetPack {
             return self.build_fluid_model(clean_name, props);
         }
 
-        let mut applies = Vec::new();
-        // Exact resolution by namespace and path: never fall back to another
-        // mod's blockstate (previously `minecraft:<name>` was tried here and a
-        // mod block could render with the wrong mod's model).
-        if let Some(bs) = self
-            .blockstate(ns, raw_name)
-            .or_else(|| self.blockstate(ns, clean_name))
-        {
-            if !bs.variants.is_empty() {
-                if let Some(a) = pick_variant(&bs.variants, props) {
-                    applies.push(a);
-                }
-            } else if !bs.multipart.is_empty() {
-                for part in &bs.multipart {
-                    if match_when(part.when.as_ref(), props)
-                        && let Some(a) = decode_apply(&part.apply)
-                    {
-                        applies.push(a);
-                    }
-                }
-            }
-        }
+        let mut point = 0;
+        let mut applies: Vec<RawVariantApply> = self
+            .blockstate_groups(ns, raw_name, clean_name, props)
+            .1
+            .into_iter()
+            .map(|group| take_choice(group, choices, &mut point))
+            .collect();
         if applies.is_empty() {
             let direct = format!("{ns}:block/{clean_name}");
             if self.model(&direct).is_some() {
@@ -820,6 +997,7 @@ impl AssetPack {
                     x: 0,
                     y: 0,
                     uvlock: false,
+                    weight: 1,
                 });
             }
         }
@@ -830,12 +1008,15 @@ impl AssetPack {
         let mut particle_tex: Option<Arc<TexImage>> = None;
         // True once any apply referenced a model file that exists in the pack.
         let mut model_file_found = false;
+        // A `fusion:model` apply that baked no geometry (missing parent or textures).
+        let mut fusion_unresolved = false;
 
         for app in &applies {
             let Some(resolved) = self.resolve_apply(&app.model, app.x, app.y) else {
                 continue;
             };
             model_file_found = true;
+            let (elements_before, tris_before) = (elements.len(), tris.len());
             if particle_tex.is_none()
                 && let Some(p_ref) = resolved.textures.get("particle")
             {
@@ -859,6 +1040,9 @@ impl AssetPack {
                 }
             }
             tris.extend(self.bake_tris(&resolved, force_translucent, is_emissive));
+            if resolved.fusion && elements.len() == elements_before && tris.len() == tris_before {
+                fusion_unresolved = true;
+            }
         }
 
         // Builtin/entity blocks (chests, signs, banners, beds, skulls, shulker boxes, pots)
@@ -882,6 +1066,8 @@ impl AssetPack {
                     transparent: false,
                     is_water: false,
                     cull_same_neighbor: false,
+                    cullface_dirs: 0,
+                    fusion_unresolved,
                     light_level,
                 });
             }
@@ -926,6 +1112,13 @@ impl AssetPack {
             full_opaque = false;
             transparent = true;
         }
+        let cullface_dirs = elements.iter().fold(0u8, |mask, e| {
+            e.faces
+                .iter()
+                .filter(|f| f.present)
+                .filter_map(|f| f.cullface)
+                .fold(mask, |mask, dir| mask | 1 << dir)
+        });
 
         Some(BakedModel {
             elements,
@@ -936,6 +1129,8 @@ impl AssetPack {
             transparent,
             is_water: false,
             cull_same_neighbor: force_translucent,
+            cullface_dirs,
+            fusion_unresolved: false,
             light_level,
         })
     }
@@ -990,6 +1185,7 @@ impl AssetPack {
             shade: is_water,
             translucent: is_water,
             emissive: !is_water,
+            cullface: None,
         };
         let box_aabb = Aabb::new(0.0, 0.0, 0.0, 1.0, top_y, 1.0);
         let elem = BakedElement {
@@ -1010,6 +1206,8 @@ impl AssetPack {
             transparent: is_water,
             is_water,
             cull_same_neighbor: true,
+            cullface_dirs: 0,
+            fusion_unresolved: false,
             light_level: if is_water { 0 } else { 15 },
         })
     }
@@ -1053,6 +1251,7 @@ impl AssetPack {
                     shade: true,
                     translucent: tex.has_translucent,
                     emissive: false,
+                    cullface: None,
                 }
             });
             if y_deg != 0 {
@@ -1151,6 +1350,7 @@ impl AssetPack {
                 raw_elems: Vec::new(),
                 obj_meshes: Vec::new(),
                 textures: leaf.textures.clone(),
+                fusion: false,
             };
             for child in leaf.children.values() {
                 let Some(child_ref) = child.model.as_deref() else {
@@ -1180,11 +1380,20 @@ impl AssetPack {
             }
             return Some(out);
         }
-        let (raw_elems, textures) = self.resolve_model_chain(model_ref);
+        let (raw_elems, mut textures) = self.resolve_model_chain(model_ref);
+        let fusion = is_fusion_loader(leaf.loader.as_deref());
+        if fusion {
+            for tex in textures.values_mut() {
+                if !tex.starts_with('#') && !tex.ends_with(FIRST_TILE) {
+                    tex.push_str(FIRST_TILE);
+                }
+            }
+        }
         Some(ResolvedApply {
             raw_elems,
             obj_meshes: Vec::new(),
             textures,
+            fusion,
         })
     }
 
@@ -1351,6 +1560,7 @@ impl AssetPack {
                 shade: elem_shade && !emissive,
                 translucent,
                 emissive,
+                cullface: rf.cullface.as_deref().and_then(face_index).map(|c| c as u8),
             };
             any_face = true;
         }
@@ -1798,6 +2008,13 @@ struct RawVariantApply {
     y: i32,
     #[serde(default)]
     uvlock: bool,
+    /// Relative chance among the entries of a variant array.
+    #[serde(default = "one_weight")]
+    weight: u32,
+}
+
+fn one_weight() -> u32 {
+    1
 }
 
 #[derive(Debug, Deserialize)]
@@ -1870,58 +2087,192 @@ struct RawElemFace {
     rotation: i32,
     #[serde(default)]
     tintindex: Option<i32>,
+    #[serde(default)]
+    cullface: Option<String>,
 }
 
-fn decode_apply(val: &serde_json::Value) -> Option<RawVariantApply> {
-    if let Some(arr) = val.as_array() {
-        arr.first()
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-    } else {
-        serde_json::from_value(val.clone()).ok()
+/// Marks a texture reference that must be reduced to its first square tile.
+const FIRST_TILE: &str = "@first_tile";
+
+/// Most random choice points of one block state that are tracked per position.
+const MAX_CHOICE_POINTS: usize = 8;
+
+/// Most pre-baked combinations of one block state's choice points; further
+/// positions keep the first variant (no real pack needs more).
+const MAX_BAKED_COMBOS: usize = 64;
+
+/// Most combinations of one block state's choice points before the state is
+/// left at its first variant everywhere (a pathological blockstate).
+const MAX_VARIANT_STATES: usize = 4096;
+
+/// Fusion connecting textures are a strip of square tiles; the first one is the
+/// unconnected base. Other aspect ratios are left as they are.
+fn first_tile_of(tex: TexImage) -> TexImage {
+    if tex.w <= tex.h || !tex.w.is_multiple_of(tex.h) {
+        return tex;
+    }
+    let side = tex.h;
+    let mut pix = Vec::with_capacity(side * side);
+    for row in tex.pix.chunks_exact(tex.w) {
+        pix.extend_from_slice(&row[..side]);
+    }
+    TexImage {
+        w: side,
+        h: side,
+        has_transparent: pix.iter().any(|p| p.a < 250),
+        has_translucent: pix.iter().any(|p| p.a < 250 && p.a > 12),
+        pix,
     }
 }
 
+/// Pre-baked models of one block state's weighted-variant combinations: every
+/// non-first combination of the choice points, keyed by [`VariantPlan::choose`].
+/// The renderer picks the entry for the block position; choice `0` (every first
+/// entry) is the block's own model and is not stored here.
+#[derive(Debug, Clone, Default)]
+pub struct VariantModels {
+    pub plan: VariantPlan,
+    pub combos: FxHashMap<u64, Arc<BakedModel>>,
+}
+
+/// Random choice points of one block state: every blockstate entry given as an
+/// array of weighted variants. The client picks the entry from the block
+/// position, so equal states at different positions can look different.
+#[derive(Debug, Clone, Default)]
+pub struct VariantPlan {
+    /// `multipart` parts draw from a re-seeded generator, `variants` do not.
+    multipart: bool,
+    /// Weights of the entries of each choice point, in blockstate order.
+    weights: Vec<Vec<u32>>,
+}
+
+impl VariantPlan {
+    /// Variant index per choice point (one byte each, little-endian) of the block at
+    /// `(x, y, z)`, using the client's position seed and weighted pick. `0` means every
+    /// choice is the first entry.
+    pub fn choose(&self, x: i32, y: i32, z: i32) -> u64 {
+        let mut random = JavaRandom::new(block_seed(x, y, z));
+        let mut roll = random.next_long();
+        if self.multipart {
+            roll = JavaRandom::new(roll).next_long();
+        }
+        let mut packed = 0u64;
+        for (point, weights) in self.weights.iter().enumerate() {
+            packed |= (weighted_index(weights, roll) as u64) << (8 * point);
+        }
+        packed
+    }
+}
+
+/// `Mth.getSeed(x, y, z)`: seed of the random source the client uses to pick the
+/// model of a block.
+fn block_seed(x: i32, y: i32, z: i32) -> i64 {
+    let mut l = i64::from(x.wrapping_mul(3_129_871))
+        ^ i64::from(z).wrapping_mul(116_129_781)
+        ^ i64::from(y);
+    l = l
+        .wrapping_mul(l)
+        .wrapping_mul(42_317_861)
+        .wrapping_add(l.wrapping_mul(11));
+    l >> 16
+}
+
+/// `WeightedRandom.getWeightedItem(list, abs((int) roll) % total)`.
+fn weighted_index(weights: &[u32], roll: i64) -> usize {
+    let total: i32 = weights.iter().map(|&w| w as i32).sum::<i32>().max(1);
+    let mut left = (roll as i32).wrapping_abs() % total;
+    for (index, &weight) in weights.iter().enumerate() {
+        left -= weight as i32;
+        if left < 0 {
+            return index;
+        }
+    }
+    0
+}
+
+/// `java.util.Random` as `LegacyRandomSource` wraps it.
+struct JavaRandom(i64);
+
+impl JavaRandom {
+    const MASK: i64 = (1 << 48) - 1;
+
+    fn new(seed: i64) -> Self {
+        Self((seed ^ 0x5_DEEC_E66D) & Self::MASK)
+    }
+
+    fn next(&mut self, bits: u32) -> i32 {
+        self.0 = self.0.wrapping_mul(0x5_DEEC_E66D).wrapping_add(0xB) & Self::MASK;
+        (self.0 >> (48 - bits)) as i32
+    }
+
+    fn next_long(&mut self) -> i64 {
+        let high = i64::from(self.next(32));
+        let low = i64::from(self.next(32));
+        (high << 32).wrapping_add(low)
+    }
+}
+
+/// Entry of a choice group: group entry `choices[point]` when the group is a
+/// weighted list (consuming one choice point), else its only entry.
+fn take_choice(
+    mut group: Vec<RawVariantApply>,
+    choices: &[u8],
+    point: &mut usize,
+) -> RawVariantApply {
+    let mut index = 0;
+    if group.len() > 1 {
+        index = choices.get(*point).copied().unwrap_or(0) as usize;
+        *point += 1;
+    }
+    group.swap_remove(index.min(group.len() - 1))
+}
+
+/// All entries of a blockstate `apply`: a single object or an array of weighted objects.
+fn decode_applies(val: &serde_json::Value) -> Vec<RawVariantApply> {
+    match val {
+        serde_json::Value::Array(arr) => arr
+            .iter()
+            .filter_map(|v| serde_json::from_value(v.clone()).ok())
+            .collect(),
+        other => serde_json::from_value(other.clone())
+            .ok()
+            .into_iter()
+            .collect(),
+    }
+}
+
+/// Entries of the variant whose key best matches `props`. A key whose pairs all
+/// match wins by pair count; when none does, the key with the most matching
+/// pairs net of mismatching ones is used. Ties go to the smallest key, so the
+/// choice never depends on map order.
 fn pick_variant(
     variants: &FxHashMap<String, serde_json::Value>,
     props: &BTreeMap<String, String>,
-) -> Option<RawVariantApply> {
-    let mut best_score = -1isize;
-    let mut best_val: Option<&serde_json::Value> = None;
-    for (k, v) in variants {
-        if k.is_empty() {
-            if best_score < 0 {
-                best_score = 0;
-                best_val = Some(v);
+) -> Option<Vec<RawVariantApply>> {
+    let mut best: Option<((bool, isize), &String, &serde_json::Value)> = None;
+    for (key, value) in variants {
+        let (mut matched, mut mismatched) = (0isize, 0isize);
+        for part in key.split(',').filter(|part| !part.is_empty()) {
+            match part.split_once('=') {
+                Some((name, want)) if props.get(name).map(String::as_str) == Some(want) => {
+                    matched += 1;
+                }
+                _ => mismatched += 1,
             }
-            continue;
         }
-        let mut matched = true;
-        let mut count = 0isize;
-        for part in k.split(',') {
-            let Some((pk, pv)) = part.split_once('=') else {
-                matched = false;
-                break;
-            };
-            if props.get(pk).map(String::as_str) != Some(pv) {
-                matched = false;
-                break;
-            }
-            count += 1;
-        }
-        if matched && count > best_score {
-            best_score = count;
-            best_val = Some(v);
+        let rank = (mismatched == 0, matched - mismatched);
+        let better = best
+            .as_ref()
+            .is_none_or(|(top, top_key, _)| rank > *top || (rank == *top && key < *top_key));
+        if better {
+            best = Some((rank, key, value));
         }
     }
-    if let Some(v) = best_val {
-        return decode_apply(v);
-    }
-    // Fallback: pick first deterministically sorted variant key.
-    let mut keys: Vec<&String> = variants.keys().collect();
-    keys.sort();
-    keys.first().and_then(|k| decode_apply(&variants[*k]))
+    best.map(|(_, _, value)| decode_applies(value))
 }
 
+/// Multipart `when`: `OR`/`AND` lists, or property conditions that must all hold. A
+/// value is `a|b` for any of, or `!a|b` for none of.
 fn match_when(when: Option<&serde_json::Value>, props: &BTreeMap<String, String>) -> bool {
     let Some(val) = when else {
         return true;
@@ -1945,8 +2296,12 @@ fn match_when(when: Option<&serde_json::Value>, props: &BTreeMap<String, String>
             serde_json::Value::Number(n) => n.to_string(),
             _ => continue,
         };
+        let (negated, alternatives) = match want.strip_prefix('!') {
+            Some(rest) => (true, rest),
+            None => (false, want.as_str()),
+        };
         let got = props.get(k).map(String::as_str).unwrap_or("");
-        if !want.split('|').any(|alt| alt == got) {
+        if alternatives.split('|').any(|alt| alt == got) == negated {
             return false;
         }
     }
@@ -1969,6 +2324,10 @@ fn resolve_tex_ref<'a>(mut reference: &'a str, textures: &'a FxHashMap<String, S
 
 fn is_custom_mesh_loader(loader: Option<&str>) -> bool {
     loader.is_some_and(|l| l.ends_with(":obj"))
+}
+
+fn is_fusion_loader(loader: Option<&str>) -> bool {
+    loader == Some("fusion:model")
 }
 
 fn is_composite_loader(loader: Option<&str>) -> bool {
@@ -2241,6 +2600,28 @@ fn permute_faces(mut faces: [BakedFace; 6], bs_x: i32, bs_y: i32, uvlock: bool) 
     faces
 }
 
+/// Direction after one blockstate `x` quarter turn, the same permutation as the faces.
+fn rotate_dir_x90(dir: usize) -> usize {
+    match dir {
+        FACE_UP => FACE_NORTH,
+        FACE_NORTH => FACE_DOWN,
+        FACE_DOWN => FACE_SOUTH,
+        FACE_SOUTH => FACE_UP,
+        other => other,
+    }
+}
+
+/// Direction after one blockstate `y` quarter turn, the same permutation as the faces.
+fn rotate_dir_y90(dir: usize) -> usize {
+    match dir {
+        FACE_NORTH => FACE_EAST,
+        FACE_EAST => FACE_SOUTH,
+        FACE_SOUTH => FACE_WEST,
+        FACE_WEST => FACE_NORTH,
+        other => other,
+    }
+}
+
 fn rotate_axis_x90(
     mut b: Aabb,
     mut f: [BakedFace; 6],
@@ -2263,6 +2644,9 @@ fn rotate_axis_x90(
         nf[FACE_UP] = f[FACE_SOUTH].clone();
         nf[FACE_WEST] = f[FACE_WEST].clone();
         nf[FACE_EAST] = f[FACE_EAST].clone();
+        for face in &mut nf {
+            face.cullface = face.cullface.map(|d| rotate_dir_x90(d as usize) as u8);
+        }
         if !uvlock {
             nf[FACE_WEST].uv_rot = (nf[FACE_WEST].uv_rot + 270) % 360;
             nf[FACE_EAST].uv_rot = (nf[FACE_EAST].uv_rot + 90) % 360;
@@ -2296,6 +2680,9 @@ fn rotate_axis_y90(
         nf[FACE_NORTH] = f[FACE_WEST].clone();
         nf[FACE_UP] = f[FACE_UP].clone();
         nf[FACE_DOWN] = f[FACE_DOWN].clone();
+        for face in &mut nf {
+            face.cullface = face.cullface.map(|d| rotate_dir_y90(d as usize) as u8);
+        }
         if !uvlock {
             nf[FACE_UP].uv_rot = (nf[FACE_UP].uv_rot + 90) % 360;
             nf[FACE_DOWN].uv_rot = (nf[FACE_DOWN].uv_rot + 270) % 360;
@@ -2572,4 +2959,138 @@ pub fn is_fullbright_material(short: &str) -> bool {
         short,
         "lava" | "magma_block" | "fire" | "soul_fire" | "end_portal" | "end_gateway"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn props(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
+    }
+
+    fn plan(multipart: bool, weights: &[u32]) -> VariantPlan {
+        VariantPlan {
+            multipart,
+            weights: vec![weights.to_vec()],
+        }
+    }
+
+    #[test]
+    fn java_random_matches_the_jdk() {
+        assert_eq!(JavaRandom::new(0).next_long(), -4_962_768_465_676_381_896);
+    }
+
+    #[test]
+    fn weighted_choice_matches_the_client_at_known_positions() {
+        // Values produced by `Mth.getSeed` + `Random.nextLong` + `WeightedRandom` on a JDK.
+        let cases: [((i32, i32, i32), u64, u64); 8] = [
+            ((0, 0, 0), 0, 1),
+            ((1, 0, 0), 1, 1),
+            ((0, 0, 1), 1, 0),
+            ((5, 64, -3), 1, 1),
+            ((-7, 70, 12), 0, 1),
+            ((100, 10, -250), 1, 0),
+            ((-455, 84, -248), 0, 1),
+            ((3, 3, 3), 1, 0),
+        ];
+        let variants = plan(false, &[1, 1]);
+        let parts = plan(true, &[1, 1]);
+        for ((x, y, z), by_variants, by_parts) in cases {
+            assert_eq!(
+                variants.choose(x, y, z),
+                by_variants,
+                "variants at {x},{y},{z}"
+            );
+            assert_eq!(parts.choose(x, y, z), by_parts, "multipart at {x},{y},{z}");
+        }
+    }
+
+    #[test]
+    fn weights_skew_the_choice() {
+        let plan = plan(false, &[1, 3]);
+        let mut first = 0;
+        for x in 0..64 {
+            for z in 0..64 {
+                first += usize::from(plan.choose(x, 64, z) == 0);
+            }
+        }
+        assert!(
+            (700..1350).contains(&first),
+            "weight 1 of 4 must win about a quarter of 4096 positions, got {first}"
+        );
+    }
+
+    #[test]
+    fn variant_without_exact_match_uses_the_closest_key() {
+        let variants: FxHashMap<String, serde_json::Value> = serde_json::from_str(
+            r#"{"facing=east,lit=true":{"model":"m:east"},"facing=north,lit=false":{"model":"m:north"}}"#,
+        )
+        .unwrap();
+        let picked = pick_variant(&variants, &props(&[("facing", "north")])).unwrap();
+        assert_eq!(picked[0].model, "m:north");
+    }
+
+    #[test]
+    fn variant_arrays_keep_every_entry_and_weight() {
+        let variants: FxHashMap<String, serde_json::Value> =
+            serde_json::from_str(r#"{"":[{"model":"m:a","weight":2},{"model":"m:b"}]}"#).unwrap();
+        let picked = pick_variant(&variants, &props(&[])).unwrap();
+        let seen: Vec<_> = picked
+            .iter()
+            .map(|a| (a.model.as_str(), a.weight))
+            .collect();
+        assert_eq!(seen, [("m:a", 2), ("m:b", 1)]);
+    }
+
+    #[test]
+    fn when_values_can_be_negated() {
+        let when = |json: &str| serde_json::from_str::<serde_json::Value>(json).unwrap();
+        let state = props(&[("north", "low"), ("south", "none")]);
+        assert!(match_when(Some(&when(r#"{"north":"!none"}"#)), &state));
+        assert!(!match_when(Some(&when(r#"{"south":"!none"}"#)), &state));
+        assert!(!match_when(Some(&when(r#"{"north":"!low|tall"}"#)), &state));
+        assert!(match_when(Some(&when(r#"{"north":"low|tall"}"#)), &state));
+        assert!(match_when(
+            Some(&when(r#"{"OR":[{"south":"!none"},{"north":"!none"}]}"#)),
+            &state
+        ));
+    }
+
+    #[test]
+    fn first_tile_keeps_only_the_leading_square() {
+        let texel = |r| Texel {
+            r,
+            g: 0,
+            b: 0,
+            a: 255,
+        };
+        let strip = TexImage {
+            w: 4,
+            h: 2,
+            pix: [1, 2, 3, 4, 5, 6, 7, 8].map(texel).to_vec(),
+            has_transparent: false,
+            has_translucent: false,
+        };
+        let tile = first_tile_of(strip);
+        assert_eq!((tile.w, tile.h), (2, 2));
+        let reds: Vec<u8> = tile.pix.iter().map(|p| p.r).collect();
+        assert_eq!(reds, [1, 2, 5, 6]);
+    }
+
+    #[test]
+    fn cullface_turns_with_the_variant_rotation() {
+        assert_eq!(rotate_dir_y90(FACE_NORTH), FACE_EAST);
+        assert_eq!(rotate_dir_x90(FACE_UP), FACE_NORTH);
+        assert_eq!(rotate_dir_y90(FACE_UP), FACE_UP);
+        let mut faces: [BakedFace; 6] = Default::default();
+        faces[FACE_NORTH].present = true;
+        faces[FACE_NORTH].cullface = Some(FACE_NORTH as u8);
+        let (_, turned) = rotate_axis_y90(Aabb::UNIT, faces, 1, false);
+        assert_eq!(turned[FACE_EAST].cullface, Some(FACE_EAST as u8));
+        assert!(turned[FACE_NORTH].cullface.is_none());
+    }
 }

@@ -13,8 +13,8 @@ use zip::ZipArchive;
 
 use crate::assets::{
     AssetPack, BakedElement, BakedFace, BakedModel, FACE_DOWN, FACE_EAST, FACE_NORTH, FACE_SOUTH,
-    FACE_UP, FACE_WEST, FluidTextures, FontPack, SignGeometry, Texel, block_light_level,
-    is_air_or_invisible, is_leaves_name, short_block_name,
+    FACE_UP, FACE_WEST, FluidTextures, FontPack, SignGeometry, Texel, VariantModels,
+    block_light_level, is_air_or_invisible, is_leaves_name, short_block_name,
 };
 use crate::biome::{BiomeColors, PLAINS, biome_colors, redstone_color, stem_color};
 use crate::math::{Aabb, Affine3x4, Mat3, floor_div16};
@@ -62,8 +62,32 @@ pub struct BlockDef {
     pub solid: bool,
     /// Block state value that drives the tint: wire `power`, stem `age`.
     pub tint_param: u8,
+    /// Pre-baked weighted-variant combinations; the renderer picks one per position.
+    pub variants: Option<VariantModels>,
+    /// The state's own (first) variant draws nothing: choice `0` is skipped, never a
+    /// fallback cube.
+    pub first_invisible: bool,
     sign: Option<SignGeometry>,
     block_entity_props: Option<BTreeMap<String, String>>,
+}
+
+impl BlockDef {
+    /// Model of the block at `(x, y, z)`: the weighted variant the client picks for
+    /// that position, or the state's own model when choice `0` (every first entry)
+    /// wins or no combination is baked for the choice. `None` means nothing is drawn
+    /// there when `first_invisible`, else the caller falls back to a cube for a
+    /// genuinely missing model.
+    pub fn model_at(&self, x: i32, y: i32, z: i32) -> Option<&Arc<BakedModel>> {
+        if let Some(v) = &self.variants {
+            let choices = v.plan.choose(x, y, z);
+            if choices != 0
+                && let Some(m) = v.combos.get(&choices)
+            {
+                return Some(m);
+            }
+        }
+        self.model.as_ref()
+    }
 }
 
 /// Fluid state of a cell.
@@ -229,6 +253,9 @@ pub struct WorldScene {
     pub entity_warnings: EntityWarnings,
     pub defs: Vec<BlockDef>,
     def_index: FxHashMap<String, u16>,
+    /// `fusion:model` block states whose geometry could not be resolved.
+    fusion_unresolved: usize,
+    fusion_example: Option<String>,
     display_references: usize,
     display_entities: usize,
     display_text_bytes: usize,
@@ -265,10 +292,14 @@ impl WorldScene {
                 fluid_only: false,
                 solid: false,
                 tint_param: 0,
+                variants: None,
+                first_invisible: false,
                 sign: None,
                 block_entity_props: None,
             }],
             def_index: FxHashMap::default(),
+            fusion_unresolved: 0,
+            fusion_example: None,
             display_references: 0,
             display_entities: 0,
             display_text_bytes: 0,
@@ -300,7 +331,12 @@ impl WorldScene {
             .defs
             .iter()
             .enumerate()
-            .filter(|(_, d)| d.model.as_ref().is_some_and(|m| m.overhang().is_some()))
+            .filter(|(_, d)| {
+                d.model.as_ref().is_some_and(|m| m.overhang().is_some())
+                    || d.variants
+                        .as_ref()
+                        .is_some_and(|v| v.combos.values().any(|m| m.overhang().is_some()))
+            })
             .map(|(i, _)| i as u16)
             .collect();
         if overhanging.is_empty() {
@@ -336,18 +372,18 @@ impl WorldScene {
                     continue;
                 }
                 for (i, id) in hits {
-                    let Some(model) = self.defs[id as usize].model.as_ref() else {
-                        continue;
-                    };
-                    let Some(local) = model.overhang() else {
-                        continue;
-                    };
                     let (lx, ly, lz) = (i & 15, (i >> 8) & 15, (i >> 4) & 15);
                     let (bx, by, bz) = (
                         ckx * 16 + lx as i32,
                         sy * 16 + ly as i32,
                         ckz * 16 + lz as i32,
                     );
+                    let Some(model) = self.defs[id as usize].model_at(bx, by, bz) else {
+                        continue;
+                    };
+                    let Some(local) = model.overhang() else {
+                        continue;
+                    };
                     let (x0, x1) = (
                         (bx as f64 + local.min_x).floor() as i32,
                         (bx as f64 + local.max_x).ceil() as i32,
@@ -430,9 +466,20 @@ impl WorldScene {
             return 0;
         }
         let model = assets.and_then(|ap| ap.resolve_model(full_name, props, &key));
+        let variants = assets.and_then(|ap| ap.variant_models(full_name, props, &key));
+        if model.as_ref().is_some_and(|m| m.fusion_unresolved)
+            || variants
+                .as_ref()
+                .is_some_and(|v| v.combos.values().any(|m| m.fusion_unresolved))
+        {
+            self.fusion_unresolved += 1;
+            self.fusion_example.get_or_insert_with(|| key.clone());
+        }
         // An intentionally empty model (air parent, blank variant) is not a
         // missing model: the block is invisible, never a fallback cube.
-        if model.as_ref().is_some_and(|m| m.invisible) {
+        // With weighted variants only choice `0` is empty, the rest still draws.
+        let first_invisible = model.as_ref().is_some_and(|m| m.invisible);
+        if first_invisible && variants.is_none() {
             self.def_index.insert(key, 0);
             return 0;
         }
@@ -505,6 +552,8 @@ impl WorldScene {
             fluid_only,
             solid,
             tint_param,
+            variants,
+            first_invisible,
             sign: SignGeometry::from_state(short, props),
             block_entity_props: (crate::assets::split_ns(full_name).0 == "minecraft"
                 && block_entity::kind(short).is_some())
@@ -533,11 +582,25 @@ impl WorldScene {
 
     #[inline]
     pub fn is_opaque(&self, x: i32, y: i32, z: i32) -> bool {
-        self.defs[self.block_id_at(x, y, z) as usize].opaque
-            && !self
-                .chunks
-                .get(&(floor_div16(x), floor_div16(z)))
-                .is_some_and(|ch| ch.replaced_blocks.contains(&(x, y, z)))
+        self.is_opaque_at(x, y, z)
+    }
+
+    /// Whether the cell is a full opaque block, with one map lookup.
+    #[inline]
+    pub(crate) fn is_opaque_at(&self, x: i32, y: i32, z: i32) -> bool {
+        let Some(ch) = self.chunks.get(&(floor_div16(x), floor_div16(z))) else {
+            return false;
+        };
+        let cy = floor_div16(y);
+        let Some(sec) = ch.sections.get(&cy) else {
+            return false;
+        };
+        let id = sec.block_at(
+            (x - floor_div16(x) * 16) as usize,
+            (y - cy * 16) as usize,
+            (z - floor_div16(z) * 16) as usize,
+        );
+        id != 0 && self.defs[id as usize].opaque && !ch.replaced_blocks.contains(&(x, y, z))
     }
 
     /// Reads 4-bit `(sky, block)` light levels `[0..15]` at `(x, y, z)`.
@@ -1206,6 +1269,12 @@ impl<'a> AnvilLoader<'a> {
             }
             self.scene.has_light = true;
         }
+        if let Some(example) = self.scene.fusion_example.take() {
+            let count = self.scene.fusion_unresolved;
+            self.scene.warn(format!(
+                "{count} fusion:model block states have no resolvable model and are not drawn (first: {example})"
+            ));
+        }
         self.scene.build_overhang_index();
         Ok(self.scene)
     }
@@ -1775,6 +1844,8 @@ fn ingest_signs(
                 transparent: true,
                 is_water: false,
                 cull_same_neighbor: false,
+                cullface_dirs: 0,
+                fusion_unresolved: false,
                 light_level: 0,
             };
             push_display(
@@ -2593,6 +2664,8 @@ fn bake_text_display(
             transparent: true,
             is_water: false,
             cull_same_neighbor: false,
+            cullface_dirs: 0,
+            fusion_unresolved: false,
             light_level: 0,
         },
         bytes,
