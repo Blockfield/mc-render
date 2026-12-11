@@ -29,6 +29,140 @@ pub(crate) fn kind(name: &str) -> Option<&str> {
     })
 }
 
+/// Geometry for a `builtin/entity` item stack (shield, trident, chest/bed/banner/
+/// head/shulker/pot items): the existing block-entity models where one exists,
+/// a static shield/trident model when the pack has its entity texture, else
+/// `None` (the caller counts the item instead of drawing a cube). `components`
+/// is the stack's `minecraft:*` component map; banner patterns, banner base
+/// color and pot sherds are translated to the block-entity tag shapes.
+pub(crate) fn bake_item(
+    assets: &AssetPack,
+    item_id: &str,
+    components: Option<&Tags>,
+) -> Option<BakedModel> {
+    let (ns, path) = crate::assets::split_ns(item_id);
+    if ns != "minecraft" {
+        return None;
+    }
+    let empty_props: Props = BTreeMap::new();
+    let empty_tags: Tags = FxHashMap::default();
+    let tags = |key: &str| {
+        components
+            .and_then(|c| c.get(key))
+            .filter(|v| !matches!(v, NbtValue::Skipped))
+    };
+    if path == "shield" {
+        return shield(assets);
+    }
+    if path == "trident" {
+        return trident(assets);
+    }
+    if path == "chest" || path == "trapped_chest" || path == "ender_chest" {
+        return bake(assets, path, &empty_props, &empty_tags).map(|(model, _)| model);
+    }
+    if path == "decorated_pot" {
+        let mut adapted: Tags = FxHashMap::default();
+        if let Some(sherds) = tags("minecraft:pot_decorations") {
+            adapted.insert("sherds".to_owned(), owned_value(sherds));
+        }
+        return bake(assets, path, &empty_props, &adapted).map(|(model, _)| model);
+    }
+    if path.strip_suffix("_bed").is_some() {
+        return bake(assets, path, &empty_props, &empty_tags).map(|(model, _)| model);
+    }
+    if path == "shulker_box" || path.ends_with("_shulker_box") {
+        return bake(assets, path, &empty_props, &empty_tags).map(|(model, _)| model);
+    }
+    if path.ends_with("_banner") {
+        let fallback = path.strip_suffix("_banner").unwrap_or("white");
+        let color = tags("minecraft:base_color")
+            .and_then(NbtValue::as_str)
+            .unwrap_or(fallback);
+        let mut adapted: Tags = FxHashMap::default();
+        if let Some(patterns) = tags("minecraft:banner_patterns") {
+            adapted.insert("patterns".to_owned(), owned_value(patterns));
+        }
+        let name = format!("{color}_banner");
+        return bake(assets, &name, &empty_props, &adapted).map(|(model, _)| model);
+    }
+    if path.ends_with("_head") || path.ends_with("_skull") {
+        return bake(assets, path, &empty_props, &empty_tags).map(|(model, _)| model);
+    }
+    None
+}
+
+/// Deep copy of one tag value: item components are borrowed from the entity
+/// NBT, but the block-entity bakers take an owned tag map.
+fn owned_value(value: &NbtValue) -> NbtValue {
+    match value {
+        NbtValue::Byte(v) => NbtValue::Byte(*v),
+        NbtValue::Short(v) => NbtValue::Short(*v),
+        NbtValue::Int(v) => NbtValue::Int(*v),
+        NbtValue::Long(v) => NbtValue::Long(*v),
+        NbtValue::Float(v) => NbtValue::Float(*v),
+        NbtValue::Double(v) => NbtValue::Double(*v),
+        NbtValue::LightArray(v) => NbtValue::LightArray(v.clone()),
+        NbtValue::Skipped => NbtValue::Skipped,
+        NbtValue::String(v) => NbtValue::String(v.clone()),
+        NbtValue::List(v) => NbtValue::List(v.iter().map(owned_value).collect()),
+        NbtValue::Compound(v) => {
+            NbtValue::Compound(v.iter().map(|(k, x)| (k.clone(), owned_value(x))).collect())
+        }
+        NbtValue::LongArray(v) => NbtValue::LongArray(v.clone()),
+    }
+}
+
+/// Static shield from the entity texture: a flat board plus grip. Box UVs are
+/// approximate (the client builds the shield from `ShieldModel` parts), but
+/// every face samples the real texture instead of a fallback cube.
+fn shield(assets: &AssetPack) -> Option<BakedModel> {
+    let atlas = Atlas::load(assets, "shield_base_nopattern", [64.0, 64.0])?;
+    let pose = Affine3x4::IDENTITY;
+    let elements = vec![
+        atlas.part([3.0, 1.0, 7.0], [10.0, 14.0, 1.5], [0.0, 0.0], pose),
+        atlas.part([6.5, 4.0, 8.5], [3.0, 8.0, 1.5], [52.0, 8.0], pose),
+    ];
+    Some(BakedModel {
+        elements,
+        tris: Vec::new(),
+        invisible: false,
+        full_opaque: false,
+        is_full_cube: false,
+        transparent: false,
+        is_water: false,
+        cull_same_neighbor: false,
+        cullface_dirs: 0,
+        fusion_unresolved: false,
+        light_level: 0,
+    })
+}
+
+/// Static trident from the entity texture: shaft, guard and three prongs.
+fn trident(assets: &AssetPack) -> Option<BakedModel> {
+    let atlas = Atlas::load(assets, "trident", [64.0, 32.0])?;
+    let pose = Affine3x4::IDENTITY;
+    let elements = vec![
+        atlas.part([7.5, 0.0, 7.5], [1.0, 22.0, 1.0], [0.0, 0.0], pose),
+        atlas.part([4.0, 22.0, 7.0], [8.0, 1.5, 2.0], [0.0, 22.0], pose),
+        atlas.part([4.25, 23.5, 7.25], [1.0, 6.0, 1.5], [8.0, 22.0], pose),
+        atlas.part([7.5, 23.5, 7.25], [1.0, 7.0, 1.5], [12.0, 22.0], pose),
+        atlas.part([10.75, 23.5, 7.25], [1.0, 6.0, 1.5], [16.0, 22.0], pose),
+    ];
+    Some(BakedModel {
+        elements,
+        tris: Vec::new(),
+        invisible: false,
+        full_opaque: false,
+        is_full_cube: false,
+        transparent: false,
+        is_water: false,
+        cull_same_neighbor: false,
+        cullface_dirs: 0,
+        fusion_unresolved: false,
+        light_level: 0,
+    })
+}
+
 /// Returns the special geometry and whether it replaces the block model.
 pub(crate) fn bake(
     assets: &AssetPack,

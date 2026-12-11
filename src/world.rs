@@ -217,6 +217,11 @@ pub struct EntityWarnings {
     pub ignored_custom_model_data: usize,
     #[serde(skip_serializing_if = "is_zero")]
     pub unsupported_item_components: usize,
+    /// `builtin/entity` item displays (shield without its entity texture,
+    /// conduit, modded entity items, ...) with no pack geometry to stand in:
+    /// skipped instead of drawn as a centered cube.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub unresolved_builtin_items: usize,
     /// Displays with `Glowing` + `glow_color_override`: the raytracer draws
     /// no outline (and vanilla ignores glowing on text displays entirely),
     /// so these are counted instead of rendered.
@@ -239,6 +244,7 @@ impl EntityWarnings {
             && self.overlay_layers_dropped == 0
             && self.ignored_custom_model_data == 0
             && self.unsupported_item_components == 0
+            && self.unresolved_builtin_items == 0
             && self.ignored_glow_color_override == 0
             && self.degenerate_displays == 0
     }
@@ -2206,9 +2212,12 @@ fn ingest_entity_chunk(
                     let components = stack.get("components").and_then(NbtValue::as_compound);
                     let component = |name| components.and_then(|tags| tags.get(name));
                     let model_id = component("minecraft:item_model").and_then(NbtValue::as_str);
-                    let requested_model = model_id.and_then(|id| assets?.resolve_item(id));
-                    let missing_model = model_id.is_some() && requested_model.is_none();
-                    let appearance = requested_model.or_else(|| assets?.resolve_item(id));
+                    // `minecraft:item_model` selects the base model; the last matching
+                    // `overrides` entry (custom_model_data, damage, ...) wins like in
+                    // the 1.21.1 client, and `builtin/entity` models resolve through
+                    // the block-entity geometry where the pack has it.
+                    let resolved = assets.map(|ap| ap.resolve_item_stack(id, model_id, stack));
+                    let appearance = resolved.as_ref().and_then(|r| r.baked.clone());
                     let state = component("minecraft:block_state")
                         .and_then(NbtValue::as_compound)
                         .map(block_state_properties);
@@ -2217,14 +2226,18 @@ fn ingest_entity_chunk(
                         ap.resolve_model(id, props, &canonical_block_key(id, props))
                     });
                     let item_tint = item_component_tint(id, components);
-                    if component("minecraft:custom_model_data").is_some()
-                        || stack
-                            .get("tag")
-                            .and_then(NbtValue::as_compound)
-                            .is_some_and(|tags| tags.contains_key("CustomModelData"))
-                    {
+                    if resolved.as_ref().is_some_and(|r| r.ignored_cmd) {
                         scene.entity_warnings.ignored_custom_model_data += 1;
                     }
+                    if resolved
+                        .as_ref()
+                        .is_some_and(|r| r.builtin_unresolved && state_model.is_none())
+                    {
+                        scene.entity_warnings.unresolved_builtin_items += 1;
+                        continue;
+                    }
+                    let missing_model =
+                        model_id.is_some() && appearance.is_none() && state_model.is_none();
                     if missing_model
                         || components.is_some_and(|tags| {
                             tags.keys().any(|key| {

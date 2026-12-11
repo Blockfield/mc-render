@@ -14,6 +14,7 @@ use serde::Deserialize;
 use zip::ZipArchive;
 
 use crate::math::{Aabb, Affine3x4, Mat3};
+use crate::nbt::NbtValue;
 
 pub const FACE_DOWN: usize = 0; // -Y
 pub const FACE_UP: usize = 1; // +Y
@@ -267,27 +268,52 @@ pub struct BakedItem {
     pub display: FxHashMap<String, RawDisplayEntry>,
 }
 
+/// What the parent chain of an item model reference baked down to.
+enum ItemBuild {
+    Baked(BakedItem),
+    /// A `builtin/entity` model: the client renders it with entity code, so
+    /// JSON geometry is absent but the merged `display` map still applies.
+    BuiltinEntity(FxHashMap<String, RawDisplayEntry>),
+}
+
+/// Appearance of one item stack for `item_display`.
+pub struct ResolvedStackItem {
+    pub baked: Option<Arc<BakedItem>>,
+    /// A `minecraft:custom_model_data` component (or legacy `CustomModelData`
+    /// tag) was present but no matching override honoured it: the caller
+    /// counts `ignoredCustomModelData`.
+    pub ignored_cmd: bool,
+    /// The model chain ended at `builtin/entity` with no pack geometry to
+    /// stand in: the caller counts the item instead of drawing a cube.
+    pub builtin_unresolved: bool,
+}
+
 impl BakedItem {
     /// Model `display` transform for an `item_display` mode (`none` and unknown
     /// modes are identity): `T(t/16) * Rx * Ry * Rz * S`, matching vanilla
     /// `display` JSON units (translation in 1/16 blocks, rotation in degrees).
+    /// An explicit left-hand entry is used verbatim; only a missing one falls
+    /// back to the mirrored right-hand entry (mirror = conjugation by
+    /// `diag(-1, 1, 1)`, so x-translation flips sign and y/z-rotations negate).
     pub fn display_matrix(&self, mode: &str) -> Affine3x4 {
         if mode == "none" {
             return Affine3x4::IDENTITY;
         }
+        if let Some(e) = self.display.get(mode) {
+            return Self::compose_entry(e, 1.0);
+        }
         let right_hand = match mode {
             "firstperson_lefthand" => "firstperson_righthand",
             "thirdperson_lefthand" => "thirdperson_righthand",
-            _ => mode,
+            _ => return Affine3x4::IDENTITY,
         };
-        let Some(e) = self
-            .display
-            .get(mode)
-            .or_else(|| self.display.get(right_hand))
-        else {
-            return Affine3x4::IDENTITY;
-        };
-        let hand = if right_hand == mode { 1.0 } else { -1.0 };
+        match self.display.get(right_hand) {
+            Some(e) => Self::compose_entry(e, -1.0),
+            None => Affine3x4::IDENTITY,
+        }
+    }
+
+    fn compose_entry(e: &RawDisplayEntry, hand: f64) -> Affine3x4 {
         Affine3x4::translation(
             hand * e.translation[0] / 16.0,
             e.translation[1] / 16.0,
@@ -659,20 +685,154 @@ impl AssetPack {
     /// entities: parent chain, `display` transforms per `item_display` mode, and either
     /// block-model elements or `builtin/generated` layer sprites extruded per vanilla
     /// `ItemModelGenerator` (one thin box per opaque span, front/back cutout faces).
+    /// `builtin/entity` models (shield, chest items, ...) have no JSON geometry and
+    /// resolve to `None`; use [`Self::resolve_item_stack`] to render those through
+    /// the block-entity models instead.
     pub fn resolve_item(&self, item_id: &str) -> Option<Arc<BakedItem>> {
-        if let Some(cached) = self.item_memo.read().ok()?.get(item_id) {
+        let model_ref = item_model_ref(item_id);
+        if let Some(cached) = self.item_memo.read().ok()?.get(&model_ref) {
             return cached.clone();
         }
-        let built = self.build_item(item_id).map(Arc::new);
+        let built = match self.build_item_from(&model_ref)? {
+            ItemBuild::Baked(baked) => Some(Arc::new(baked)),
+            ItemBuild::BuiltinEntity(_) => None,
+        };
         if let Ok(mut w) = self.item_memo.write() {
-            return w.entry(item_id.to_owned()).or_insert(built).clone();
+            return w.entry(model_ref).or_insert(built).clone();
         }
         built
     }
 
-    fn build_item(&self, item_id: &str) -> Option<BakedItem> {
-        let (ns, path) = split_ns(item_id);
-        let mut cur = format!("{ns}:item/{path}");
+    /// Resolves the appearance of an item stack for `item_display`: the
+    /// `minecraft:item_model` component (if any) selects the base model, then the
+    /// last matching `overrides` entry wins like in the 1.21.1 client (every
+    /// predicate is a `value >= threshold` test; `custom_model_data` reads
+    /// `floats[0]`, `damage` is the damage fraction, `damaged` is 0/1, `count`
+    /// is the stack size, everything else defaults to 0). Models under
+    /// `builtin/entity` fall back to the block-entity geometry in
+    /// `block_entity` (chest, bed, banner, head, shulker box, decorated pot) or a
+    /// static shield/trident model when the pack has its entity texture.
+    pub fn resolve_item_stack(
+        &self,
+        item_id: &str,
+        model_override: Option<&str>,
+        stack: &FxHashMap<String, NbtValue>,
+    ) -> ResolvedStackItem {
+        let base_ref = model_override.map_or_else(|| item_model_ref(item_id), item_model_ref);
+        let (model_ref, used_cmd) = self
+            .select_item_override(&base_ref, stack)
+            .unwrap_or((base_ref.clone(), false));
+        let built = self.build_item_from(&model_ref);
+        let baked = match built {
+            Some(ItemBuild::Baked(baked)) => Some(self.memo_item(&model_ref, baked)),
+            Some(ItemBuild::BuiltinEntity(display)) => {
+                let components = stack.get("components").and_then(NbtValue::as_compound);
+                crate::block_entity::bake_item(self, item_id, components).map(|model| {
+                    Arc::new(BakedItem {
+                        model: Arc::new(model),
+                        display,
+                    })
+                })
+            }
+            None => None,
+        };
+        let builtin_unresolved = baked.is_none() && self.item_hits_builtin(&model_ref);
+        let ignored_cmd = custom_model_data_present(stack) && !(used_cmd && baked.is_some());
+        ResolvedStackItem {
+            baked,
+            ignored_cmd,
+            builtin_unresolved,
+        }
+    }
+
+    fn memo_item(&self, model_ref: &str, baked: BakedItem) -> Arc<BakedItem> {
+        if let Some(hit) = self
+            .item_memo
+            .read()
+            .ok()
+            .and_then(|m| m.get(model_ref).cloned())
+            .flatten()
+        {
+            return hit;
+        }
+        let arc = Arc::new(baked);
+        if let Ok(mut w) = self.item_memo.write() {
+            return w
+                .entry(model_ref.to_owned())
+                .or_insert(Some(arc.clone()))
+                .clone()
+                .expect("just inserted");
+        }
+        arc
+    }
+
+    /// Last `overrides` entry of the item's own model file whose predicates all
+    /// hold, like the 1.21.1 client. Returns the target model reference and
+    /// whether the winning entry tested `custom_model_data`.
+    fn select_item_override(
+        &self,
+        base_ref: &str,
+        stack: &FxHashMap<String, NbtValue>,
+    ) -> Option<(String, bool)> {
+        let model = self.model(base_ref)?;
+        if model.overrides.is_empty() {
+            return None;
+        }
+        let count = stack
+            .get("count")
+            .or_else(|| stack.get("Count"))
+            .and_then(NbtValue::as_i32)
+            .unwrap_or(1);
+        let mut won: Option<&RawOverride> = None;
+        for candidate in &model.overrides {
+            let holds = candidate.predicate.iter().all(|(key, threshold)| {
+                threshold
+                    .as_f64()
+                    .is_some_and(|t| predicate_value(predicate_short_name(key), stack, count) >= t)
+            });
+            if holds {
+                won = Some(candidate);
+            }
+        }
+        won.map(|w| {
+            let used_cmd = w
+                .predicate
+                .keys()
+                .any(|k| predicate_short_name(k) == "custom_model_data");
+            (normalize_model_ref(&w.model), used_cmd)
+        })
+    }
+
+    /// Whether the parent chain of an item model reference ends at a
+    /// `builtin/` model (entity rendering in the client).
+    fn item_hits_builtin(&self, model_ref: &str) -> bool {
+        let mut cur = model_ref.to_owned();
+        for _ in 0..16 {
+            let Some(m) = self.model(&cur) else {
+                return false;
+            };
+            match m.parent.clone() {
+                Some(p) if p == "builtin/generated" => return false,
+                Some(p) if p.starts_with("builtin/") => return true,
+                Some(p) if p.ends_with("item/generated") => {
+                    let (pns, ppath) = split_ns(&p);
+                    cur = format!("{pns}:{ppath}");
+                }
+                Some(p) => {
+                    cur = if p.contains(':') {
+                        p
+                    } else {
+                        format!("minecraft:{p}")
+                    };
+                }
+                None => return false,
+            }
+        }
+        false
+    }
+
+    fn build_item_from(&self, model_ref: &str) -> Option<ItemBuild> {
+        let mut cur = model_ref.to_owned();
         let mut textures = FxHashMap::default();
         let mut display: FxHashMap<String, RawDisplayEntry> = FxHashMap::default();
         let mut elements: Vec<RawElement> = Vec::new();
@@ -697,7 +857,9 @@ impl AssetPack {
                     let (pns, ppath) = split_ns(&p);
                     cur = format!("{pns}:{ppath}");
                 }
-                Some(p) if p.starts_with("builtin/") => break,
+                Some(p) if p.starts_with("builtin/") => {
+                    return Some(ItemBuild::BuiltinEntity(std::mem::take(&mut display)));
+                }
                 Some(p) => {
                     cur = if p.contains(':') {
                         p
@@ -709,9 +871,10 @@ impl AssetPack {
             }
         }
         if !elements.is_empty() {
+            let short = model_ref.rsplit('/').next().unwrap_or(model_ref);
             let mut baked = Vec::new();
             for re in &elements {
-                if let Some(be) = self.bake_element(re, &textures, 0, 0, false, path, false, false)
+                if let Some(be) = self.bake_element(re, &textures, 0, 0, false, short, false, false)
                 {
                     baked.push(be);
                 }
@@ -725,7 +888,7 @@ impl AssetPack {
                         && (f.translucent || f.tex.as_ref().is_some_and(|t| t.has_transparent))
                 })
             });
-            return Some(BakedItem {
+            return Some(ItemBuild::Baked(BakedItem {
                 model: Arc::new(BakedModel {
                     elements: baked,
                     tris: Vec::new(),
@@ -740,12 +903,14 @@ impl AssetPack {
                     light_level: 0,
                 }),
                 display,
-            });
+            }));
         }
         if generated {
-            return self.build_generated_item(&textures).map(|model| BakedItem {
-                model: Arc::new(model),
-                display,
+            return self.build_generated_item(&textures).map(|model| {
+                ItemBuild::Baked(BakedItem {
+                    model: Arc::new(model),
+                    display,
+                })
             });
         }
         None
@@ -2061,6 +2226,124 @@ struct RawModel {
     elements: Vec<RawElement>,
     #[serde(default)]
     display: FxHashMap<String, RawDisplayEntry>,
+    /// 1.21.1 item-model `overrides`: the last entry whose predicates all hold
+    /// replaces the whole model. Predicate thresholds stay `Value` so one
+    /// non-numeric (post-1.21 object form) entry only vetoes its own override
+    /// instead of killing the base model.
+    #[serde(default)]
+    overrides: Vec<RawOverride>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawOverride {
+    #[serde(default)]
+    predicate: FxHashMap<String, serde_json::Value>,
+    #[serde(default)]
+    model: String,
+}
+
+/// Item id (`minecraft:stone`, `stone`) to the model reference its JSON lives
+/// at (`minecraft:item/stone`); override targets (`item/bow_pulling_0`,
+/// `minecraft:item/x`) pass through as references as well.
+fn item_model_ref(id: &str) -> String {
+    let (ns, path) = split_ns(id);
+    if path.starts_with("item/") || path.starts_with("block/") {
+        return format!("{ns}:{path}");
+    }
+    format!("{ns}:item/{path}")
+}
+
+/// An override `model` value to a full model reference.
+fn normalize_model_ref(model: &str) -> String {
+    if model.contains(':') {
+        model.to_owned()
+    } else {
+        format!("minecraft:{model}")
+    }
+}
+
+/// Predicate keys may be namespaced (`minecraft:trim_type`) or bare
+/// (`pulling`); both name the same 1.21.1 item property.
+fn predicate_short_name(key: &str) -> &str {
+    key.rsplit_once(':').map_or(key, |(_, s)| s)
+}
+
+/// Value of one 1.21.1 item-model predicate for a stack: `custom_model_data`
+/// reads `floats[0]` (0 without data), `damage` is the damage fraction (any
+/// damage reads as fully worn without a `max_damage` component to scale by),
+/// `damaged` is 0/1, `count` is the stack size, everything else (time, angle,
+/// pulling, cast, ...) has no snapshot source and defaults to 0.
+fn predicate_value(name: &str, stack: &FxHashMap<String, NbtValue>, count: i32) -> f64 {
+    match name {
+        "custom_model_data" => custom_model_data_float(stack).unwrap_or(0.0),
+        "damage" => {
+            let damage = stack
+                .get("components")
+                .and_then(NbtValue::as_compound)
+                .and_then(|c| c.get("minecraft:damage"))
+                .and_then(NbtValue::as_f64)
+                .unwrap_or(0.0);
+            if damage <= 0.0 {
+                return 0.0;
+            }
+            let max = stack
+                .get("components")
+                .and_then(NbtValue::as_compound)
+                .and_then(|c| c.get("minecraft:max_damage"))
+                .and_then(NbtValue::as_f64)
+                .unwrap_or(0.0);
+            if max > 0.0 {
+                (damage / max).clamp(0.0, 1.0)
+            } else {
+                1.0
+            }
+        }
+        "damaged" => {
+            let damage = stack
+                .get("components")
+                .and_then(NbtValue::as_compound)
+                .and_then(|c| c.get("minecraft:damage"))
+                .and_then(NbtValue::as_f64)
+                .unwrap_or(0.0);
+            f64::from(damage > 0.0)
+        }
+        "count" => f64::from(count),
+        _ => 0.0,
+    }
+}
+
+/// First float of the 1.21 `minecraft:custom_model_data` component (a bare
+/// number reads as-is), or the legacy `CustomModelData` int tag.
+fn custom_model_data_float(stack: &FxHashMap<String, NbtValue>) -> Option<f64> {
+    let components = stack.get("components").and_then(NbtValue::as_compound);
+    if let Some(value) = components.and_then(|c| c.get("minecraft:custom_model_data")) {
+        if let Some(number) = value.as_f64() {
+            return Some(number);
+        }
+        if let Some(compound) = value.as_compound() {
+            let floats = compound.get("floats").and_then(NbtValue::as_list);
+            match floats {
+                Some(list) => return list.first().and_then(NbtValue::as_f64),
+                None => return Some(0.0),
+            }
+        }
+    }
+    stack
+        .get("tag")
+        .and_then(NbtValue::as_compound)
+        .and_then(|tag| tag.get("CustomModelData"))
+        .and_then(NbtValue::as_f64)
+}
+
+fn custom_model_data_present(stack: &FxHashMap<String, NbtValue>) -> bool {
+    stack
+        .get("components")
+        .and_then(NbtValue::as_compound)
+        .is_some_and(|c| c.contains_key("minecraft:custom_model_data"))
+        || stack
+            .get("tag")
+            .and_then(NbtValue::as_compound)
+            .is_some_and(|tag| tag.contains_key("CustomModelData"))
 }
 
 #[derive(Debug, Clone, Deserialize)]
