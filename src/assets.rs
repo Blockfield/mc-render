@@ -721,7 +721,7 @@ impl AssetPack {
         let base_ref = model_override.map_or_else(|| item_model_ref(item_id), item_model_ref);
         let (model_ref, used_cmd) = self
             .select_item_override(&base_ref, stack)
-            .map_or((base_ref.clone(), false), |(target, cmd)| (target, cmd));
+            .unwrap_or((base_ref.clone(), false));
         let built = self.build_item_from(&model_ref);
         let baked = match built {
             Some(ItemBuild::Baked(baked)) => Some(self.memo_item(&model_ref, baked)),
