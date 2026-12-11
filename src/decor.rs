@@ -79,6 +79,8 @@ impl Decoration {
         Some(Self {
             model: BakedModel {
                 elements,
+                tris: Vec::new(),
+                invisible: false,
                 full_opaque: false,
                 is_full_cube: false,
                 transparent: false,

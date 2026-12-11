@@ -209,8 +209,32 @@ pub struct BakedElement {
 }
 
 #[derive(Debug, Clone)]
+pub struct BakedTri {
+    pub v0: [f64; 3],
+    pub v1: [f64; 3],
+    pub v2: [f64; 3],
+    pub uv0: [f32; 2],
+    pub uv1: [f32; 2],
+    pub uv2: [f32; 2],
+    /// World-axis-aligned geometric normal (unit length).
+    pub n: [f64; 3],
+    pub tex: Option<Arc<TexImage>>,
+    pub tint: [f32; 3],
+    pub shade: bool,
+    pub translucent: bool,
+    pub emissive: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct BakedModel {
     pub elements: Vec<BakedElement>,
+    /// Triangle soup for custom-loader meshes (Wavefront OBJ). Always baked
+    /// into block space with the variant rotation applied.
+    pub tris: Vec<BakedTri>,
+    /// The blockstate matched a real model file that carries no geometry
+    /// (e.g. an air parent or an intentionally blank model): render nothing,
+    /// not a fallback cube.
+    pub invisible: bool,
     pub full_opaque: bool,
     pub is_full_cube: bool,
     pub transparent: bool,
@@ -412,6 +436,13 @@ impl CloudPattern {
         let z = cz.rem_euclid(self.h as i32) as usize;
         self.solid[z * self.w + x]
     }
+}
+
+/// One variant/multipart apply resolved to bakeable inputs.
+struct ResolvedApply {
+    raw_elems: Vec<RawElement>,
+    obj_meshes: Vec<ObjMesh>,
+    textures: FxHashMap<String, String>,
 }
 
 /// Thread-safe lazy asset pack backed by `render-assets.zip` kept in memory.
@@ -623,6 +654,8 @@ impl AssetPack {
             return Some(BakedItem {
                 model: Arc::new(BakedModel {
                     elements: baked,
+                    tris: Vec::new(),
+                    invisible: false,
                     full_opaque: false,
                     is_full_cube: false,
                     transparent,
@@ -732,6 +765,8 @@ impl AssetPack {
         });
         Some(BakedModel {
             elements: baked,
+            tris: Vec::new(),
+            invisible: false,
             full_opaque: false,
             is_full_cube: false,
             transparent,
@@ -756,10 +791,12 @@ impl AssetPack {
         }
 
         let mut applies = Vec::new();
+        // Exact resolution by namespace and path: never fall back to another
+        // mod's blockstate (previously `minecraft:<name>` was tried here and a
+        // mod block could render with the wrong mod's model).
         if let Some(bs) = self
             .blockstate(ns, raw_name)
             .or_else(|| self.blockstate(ns, clean_name))
-            .or_else(|| self.blockstate("minecraft", clean_name))
         {
             if !bs.variants.is_empty() {
                 if let Some(a) = pick_variant(&bs.variants, props) {
@@ -789,22 +826,28 @@ impl AssetPack {
 
         let force_translucent = is_translucent_name(clean_name);
         let mut elements = Vec::new();
+        let mut tris = Vec::new();
         let mut particle_tex: Option<Arc<TexImage>> = None;
+        // True once any apply referenced a model file that exists in the pack.
+        let mut model_file_found = false;
 
         for app in &applies {
-            let (raw_elems, textures) = self.resolve_model_chain(&app.model);
+            let Some(resolved) = self.resolve_apply(&app.model, app.x, app.y) else {
+                continue;
+            };
+            model_file_found = true;
             if particle_tex.is_none()
-                && let Some(p_ref) = textures.get("particle")
+                && let Some(p_ref) = resolved.textures.get("particle")
             {
-                let resolved = resolve_tex_ref(p_ref, &textures);
-                if !resolved.is_empty() {
-                    particle_tex = self.texture(&resolved);
+                let tex_ref = resolve_tex_ref(p_ref, &resolved.textures);
+                if !tex_ref.is_empty() {
+                    particle_tex = self.texture(&tex_ref);
                 }
             }
-            for re in &raw_elems {
+            for re in &resolved.raw_elems {
                 if let Some(be) = self.bake_element(
                     re,
-                    &textures,
+                    &resolved.textures,
                     app.x,
                     app.y,
                     app.uvlock,
@@ -815,16 +858,33 @@ impl AssetPack {
                     elements.push(be);
                 }
             }
+            tris.extend(self.bake_tris(&resolved, force_translucent, is_emissive));
         }
 
         // Builtin/entity blocks (chests, signs, banners, beds, skulls, shulker boxes, pots)
         // have no JSON `elements` in vanilla Minecraft; synthesize authentic geometry using their
         // particle or real block texture so maps don't lose props.
-        if elements.is_empty() {
+        if elements.is_empty() && tris.is_empty() {
             elements = self.build_builtin_entity_elements(clean_name, props, particle_tex);
         }
 
-        if elements.is_empty() {
+        if elements.is_empty() && tris.is_empty() {
+            // A matched model file with no bakeable geometry (an `air` parent,
+            // an intentionally blank model, an empty variant) is invisible in
+            // the client too. Only a completely missing model is a fallback.
+            if model_file_found {
+                return Some(BakedModel {
+                    elements: Vec::new(),
+                    tris: Vec::new(),
+                    invisible: true,
+                    full_opaque: false,
+                    is_full_cube: false,
+                    transparent: false,
+                    is_water: false,
+                    cull_same_neighbor: false,
+                    light_level,
+                });
+            }
             return None;
         }
 
@@ -838,6 +898,11 @@ impl AssetPack {
                 {
                     transparent = true;
                 }
+            }
+        }
+        for t in &tris {
+            if t.translucent || t.tex.as_ref().is_some_and(|t| t.has_transparent) {
+                transparent = true;
             }
         }
 
@@ -864,6 +929,8 @@ impl AssetPack {
 
         Some(BakedModel {
             elements,
+            tris,
+            invisible: false,
             full_opaque,
             is_full_cube,
             transparent,
@@ -936,6 +1003,8 @@ impl AssetPack {
         };
         Some(BakedModel {
             elements: vec![elem],
+            tris: Vec::new(),
+            invisible: false,
             full_opaque: false,
             is_full_cube: false,
             transparent: is_water,
@@ -1073,6 +1142,108 @@ impl AssetPack {
             return vec![make_box([1.0, 0.0, 1.0], [15.0, 16.0, 15.0], t, 0)];
         }
         Vec::new()
+    }
+
+    fn resolve_apply(&self, model_ref: &str, bs_x: i32, bs_y: i32) -> Option<ResolvedApply> {
+        let leaf = self.model(model_ref)?;
+        if is_composite_loader(leaf.loader.as_deref()) {
+            let mut out = ResolvedApply {
+                raw_elems: Vec::new(),
+                obj_meshes: Vec::new(),
+                textures: leaf.textures.clone(),
+            };
+            for child in leaf.children.values() {
+                let Some(child_ref) = child.model.as_deref() else {
+                    continue;
+                };
+                if is_custom_mesh_loader(child.loader.as_deref()) {
+                    if let Some(mesh) = self.load_obj_mesh(child_ref) {
+                        for (k, v) in &child.textures {
+                            out.textures.entry(k.clone()).or_insert_with(|| v.clone());
+                        }
+                        out.obj_meshes.push(mesh);
+                    }
+                    continue;
+                }
+                let (elems, textures) = self.resolve_model_chain(child_ref);
+                for (k, v) in &child.textures {
+                    out.textures.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+                for (k, v) in textures {
+                    out.textures.entry(k).or_insert(v);
+                }
+                out.raw_elems.extend(elems);
+            }
+            let m_bs = blockstate_y_mat(bs_y).mul(&blockstate_x_mat(bs_x));
+            for mesh in &mut out.obj_meshes {
+                mesh.apply(&m_bs);
+            }
+            return Some(out);
+        }
+        let (raw_elems, textures) = self.resolve_model_chain(model_ref);
+        Some(ResolvedApply {
+            raw_elems,
+            obj_meshes: Vec::new(),
+            textures,
+        })
+    }
+
+    fn load_obj_mesh(&self, model_ref: &str) -> Option<ObjMesh> {
+        let (ns, path) = split_ns(model_ref);
+        // Custom mesh refs already carry their path (`models/block/foo.obj`);
+        // plain model refs resolve under `models/` with a `.json` suffix.
+        let key = if path.ends_with(".obj") {
+            format!("assets/{ns}/{path}")
+        } else {
+            format!("assets/{ns}/models/{path}.json")
+        };
+        let raw = self.read_file(&key)?;
+        parse_obj_mesh(&raw)
+    }
+
+    fn bake_tris(
+        &self,
+        resolved: &ResolvedApply,
+        force_translucent: bool,
+        emissive: bool,
+    ) -> Vec<BakedTri> {
+        let mut out = Vec::new();
+        for mesh in &resolved.obj_meshes {
+            for face in &mesh.faces {
+                // Composite children key textures by material name, with and
+                // without the `#` prefix (`usemtl m_...` vs `"#m_..."`).
+                let tex_ref = resolved
+                    .textures
+                    .get(&face.material)
+                    .or_else(|| resolved.textures.get(&format!("#{}", face.material)))
+                    .map(|r| resolve_tex_ref(r, &resolved.textures))
+                    .filter(|r| !r.is_empty())
+                    .or_else(|| face.material.contains(':').then(|| face.material.clone()));
+                let Some(tex_ref) = tex_ref else { continue };
+                let Some(tex) = self.texture(&tex_ref) else {
+                    continue;
+                };
+                let translucent = force_translucent || tex.has_translucent;
+                for tri in face.tris() {
+                    let [v0, v1, v2] = tri;
+                    out.push(BakedTri {
+                        v0: mesh.verts[v0.0],
+                        v1: mesh.verts[v1.0],
+                        v2: mesh.verts[v2.0],
+                        uv0: mesh.uvs[v0.1],
+                        uv1: mesh.uvs[v1.1],
+                        uv2: mesh.uvs[v2.1],
+                        n: face.normal,
+                        tex: Some(tex.clone()),
+                        tint: [1.0, 1.0, 1.0],
+                        shade: !emissive,
+                        translucent,
+                        emissive,
+                    });
+                }
+            }
+        }
+        out
     }
 
     fn resolve_model_chain(&self, model_ref: &str) -> (Vec<RawElement>, FxHashMap<String, String>) {
@@ -1213,9 +1384,16 @@ impl AssetPack {
         let rot = re.rotation.as_ref()?;
         let m_elem = elem_rotation_mat(rot);
         let m_bs = blockstate_y_mat(bs_y).mul(&blockstate_x_mat(bs_x));
-        let fwd = m_bs.mul(&m_elem);
-        let inv = fwd.invert()?;
+        // Variant rotation applies to whole baked quads in the client, so the
+        // blockstate permutation of facings (with the same uvlock handling as
+        // the rotation-free path above) runs first, and the element rotation
+        // is conjugated into the permuted frame: fwd = m_bs * m_elem.
         let raw_box = Aabb::new(x0, y0, z0, x1, y1, z1);
+        let faces = permute_faces(faces, bs_x, bs_y, uvlock);
+        let m_bs_inv = blockstate_x_mat(-bs_x).mul(&blockstate_y_mat(-bs_y));
+        // m_bs * m_elem * m_bs^-1 * m_bs: element rotation first, variant after.
+        let fwd = m_bs.mul(&m_elem).mul(&m_bs_inv).mul(&m_bs);
+        let inv = fwd.invert()?;
         let bounds = raw_box.transform(&fwd);
         Some(BakedElement {
             box_aabb: raw_box,
@@ -1564,11 +1742,25 @@ struct RawModel {
     #[serde(default)]
     parent: Option<String>,
     #[serde(default)]
+    loader: Option<String>,
+    #[serde(default)]
+    children: FxHashMap<String, RawChild>,
+    #[serde(default)]
     textures: FxHashMap<String, String>,
     #[serde(default)]
     elements: Vec<RawElement>,
     #[serde(default)]
     display: FxHashMap<String, RawDisplayEntry>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct RawChild {
+    #[serde(default)]
+    loader: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    textures: FxHashMap<String, String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -1712,6 +1904,208 @@ fn resolve_tex_ref<'a>(mut reference: &'a str, textures: &'a FxHashMap<String, S
     String::new()
 }
 
+fn is_custom_mesh_loader(loader: Option<&str>) -> bool {
+    loader.is_some_and(|l| l.ends_with(":obj"))
+}
+
+fn is_composite_loader(loader: Option<&str>) -> bool {
+    loader.is_some_and(|l| l.ends_with(":composite"))
+}
+
+impl BakedModel {
+    /// Block-local bounds of geometry sticking out of the 0..1 cube, if any.
+    /// The raymarcher tests each voxel's own model only, so protruding parts
+    /// must additionally be indexed in the voxels they reach into.
+    pub fn overhang(&self) -> Option<Aabb> {
+        if self.invisible {
+            return None;
+        }
+        let mut acc: Option<Aabb> = None;
+        let mut grow = |b: Aabb| {
+            acc = Some(acc.map_or(b, |a| a.union(b)));
+        };
+        for e in &self.elements {
+            let b = e.bounds;
+            if b.min_x < 0.0
+                || b.min_y < 0.0
+                || b.min_z < 0.0
+                || b.max_x > 1.0
+                || b.max_y > 1.0
+                || b.max_z > 1.0
+            {
+                grow(b);
+            }
+        }
+        for t in &self.tris {
+            let b = Aabb::new(
+                t.v0[0].min(t.v1[0]).min(t.v2[0]),
+                t.v0[1].min(t.v1[1]).min(t.v2[1]),
+                t.v0[2].min(t.v1[2]).min(t.v2[2]),
+                t.v0[0].max(t.v1[0]).max(t.v2[0]),
+                t.v0[1].max(t.v1[1]).max(t.v2[1]),
+                t.v0[2].max(t.v1[2]).max(t.v2[2]),
+            );
+            if b.min_x < 0.0
+                || b.min_y < 0.0
+                || b.min_z < 0.0
+                || b.max_x > 1.0
+                || b.max_y > 1.0
+                || b.max_z > 1.0
+            {
+                grow(b);
+            }
+        }
+        acc
+    }
+}
+
+/// One Wavefront OBJ face: (vertex, uv) corners with a flat normal.
+struct ObjFace {
+    material: String,
+    normal: [f64; 3],
+    idx: Vec<(usize, usize)>,
+}
+
+impl ObjFace {
+    /// Fan-triangulate into (corner, corner, corner) triples.
+    fn tris(&self) -> Vec<[(usize, usize); 3]> {
+        let mut out = Vec::new();
+        for k in 1..self.idx.len().saturating_sub(1) {
+            out.push([self.idx[0], self.idx[k], self.idx[k + 1]]);
+        }
+        out
+    }
+}
+
+/// Minimal Wavefront OBJ mesh in block units: positions, texture UVs and flat
+/// faces. Only what static block models need (v/vt/vn/f/usemtl); groups,
+/// smoothing and material libraries are ignored.
+struct ObjMesh {
+    verts: Vec<[f64; 3]>,
+    uvs: Vec<[f32; 2]>,
+    faces: Vec<ObjFace>,
+}
+
+impl ObjMesh {
+    fn apply(&mut self, m: &Affine3x4) {
+        for v in &mut self.verts {
+            (v[0], v[1], v[2]) = m.apply_point(v[0], v[1], v[2]);
+        }
+        for f in &mut self.faces {
+            let (mut nx, mut ny, mut nz) = m.apply_dir(f.normal[0], f.normal[1], f.normal[2]);
+            let len = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-9);
+            (nx, ny, nz) = (nx / len, ny / len, nz / len);
+            f.normal = [nx, ny, nz];
+        }
+    }
+}
+
+fn parse_obj_mesh(raw: &[u8]) -> Option<ObjMesh> {
+    let text = std::str::from_utf8(raw).ok()?;
+    let mut verts = Vec::new();
+    let mut uvs = Vec::new();
+    let mut normals = Vec::new();
+    let mut faces = Vec::new();
+    let mut material = String::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (head, tail) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+        let tail = tail.trim();
+        match head {
+            "v" => {
+                let mut p = [0.0; 3];
+                for (i, s) in tail.split_whitespace().take(3).enumerate() {
+                    p[i] = s.parse().ok()?;
+                }
+                verts.push(p);
+            }
+            "vt" => {
+                let mut uv = [0.0; 2];
+                for (i, s) in tail.split_whitespace().take(2).enumerate() {
+                    uv[i] = s.parse::<f32>().ok()?;
+                }
+                // OBJ V grows upwards, PNG rows downwards.
+                uvs.push([uv[0], 1.0 - uv[1]]);
+            }
+            "vn" => {
+                let mut n = [0.0; 3];
+                for (i, s) in tail.split_whitespace().take(3).enumerate() {
+                    n[i] = s.parse().ok()?;
+                }
+                normals.push(n);
+            }
+            "usemtl" => material = tail.to_owned(),
+            "f" => {
+                let mut idx = Vec::new();
+                let mut vn = None;
+                for corner in tail.split_whitespace() {
+                    let mut parts = corner.split('/');
+                    let vi: isize = parts.next()?.parse().ok()?;
+                    let vti: isize = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                    let vni: Option<isize> = parts.next().and_then(|s| s.parse().ok());
+                    if let Some(n) = vni {
+                        vn.get_or_insert(n);
+                    }
+                    let vi = if vi < 0 {
+                        verts.len().checked_sub((-vi) as usize)?
+                    } else {
+                        (vi as usize).checked_sub(1)?
+                    };
+                    let vti = if vti < 0 {
+                        uvs.len().checked_sub((-vti) as usize)?
+                    } else if vti > 0 {
+                        (vti as usize).checked_sub(1)?
+                    } else {
+                        continue;
+                    };
+                    if vi >= verts.len() || vti >= uvs.len() {
+                        return None;
+                    }
+                    idx.push((vi, vti));
+                }
+                if idx.len() < 3 {
+                    continue;
+                }
+                let normal = vn
+                    .and_then(|n| {
+                        let n = if n < 0 {
+                            normals.len().checked_sub((-n) as usize)?
+                        } else {
+                            (n as usize).checked_sub(1)?
+                        };
+                        normals.get(n).copied()
+                    })
+                    .unwrap_or_else(|| flat_normal(&verts, &idx));
+                faces.push(ObjFace {
+                    material: material.clone(),
+                    normal,
+                    idx,
+                });
+            }
+            _ => {}
+        }
+    }
+    if verts.is_empty() || faces.is_empty() {
+        return None;
+    }
+    Some(ObjMesh { verts, uvs, faces })
+}
+
+fn flat_normal(verts: &[[f64; 3]], idx: &[(usize, usize)]) -> [f64; 3] {
+    let (a, b, c) = (verts[idx[0].0], verts[idx[1].0], verts[idx[2].0]);
+    let (ux, uy, uz) = (b[0] - a[0], b[1] - a[1], b[2] - a[2]);
+    let (vx, vy, vz) = (c[0] - a[0], c[1] - a[1], c[2] - a[2]);
+    let mut n = [uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx];
+    let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+    if len > 1e-9 {
+        n = [n[0] / len, n[1] / len, n[2] / len];
+    }
+    n
+}
+
 pub fn split_ns(id: &str) -> (&str, &str) {
     match id.split_once(':') {
         Some((ns, path)) => (ns, path),
@@ -1766,6 +2160,22 @@ fn compute_face_uv(
         (u1 / 16.0) as f32,
         (v1 / 16.0) as f32,
     )
+}
+
+/// Blockstate facing permutation of a baked face set, shared by the
+/// rotation-free path and the element-rotation path so `uvlock` behaves the
+/// same for both. The box is threaded through only because the rotation
+/// helpers transform it alongside the faces; only the faces are kept.
+fn permute_faces(mut faces: [BakedFace; 6], bs_x: i32, bs_y: i32, uvlock: bool) -> [BakedFace; 6] {
+    let mut b = Aabb::new(0.0, 0.0, 0.0, 1.0, 1.0, 1.0);
+    if bs_x != 0 {
+        (b, faces) = rotate_axis_x90(b, faces, bs_x / 90, uvlock);
+    }
+    if bs_y != 0 {
+        (b, faces) = rotate_axis_y90(b, faces, bs_y / 90, uvlock);
+    }
+    let _ = b;
+    faces
 }
 
 fn rotate_axis_x90(
