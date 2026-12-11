@@ -13,9 +13,10 @@ use zip::ZipArchive;
 
 use crate::assets::{
     AssetPack, BakedElement, BakedFace, BakedModel, FACE_DOWN, FACE_EAST, FACE_NORTH, FACE_SOUTH,
-    FACE_UP, FACE_WEST, SignGeometry, Texel, block_light_level, is_air_or_invisible,
+    FACE_UP, FACE_WEST, FluidTextures, SignGeometry, Texel, block_light_level, is_air_or_invisible,
     is_leaves_name, short_block_name,
 };
+use crate::biome::{BiomeColors, PLAINS, biome_colors, redstone_color, stem_color};
 use crate::math::{Aabb, Affine3x4, Mat3, floor_div16};
 use crate::nbt::{
     MAX_EXTERNAL_BYTES, MAX_REGION_BYTES, MAX_REGION_NBT, NbtBudget, NbtValue,
@@ -43,8 +44,33 @@ pub struct BlockDef {
     pub is_water: bool,
     pub cull_same_neighbor: bool,
     pub light_level: u8,
+    /// Water or lava in this cell: the block itself (`fluid_only`) or a waterlogged block.
+    pub fluid: Option<FluidDef>,
+    /// The block is only a fluid; it has no model of its own.
+    pub fluid_only: bool,
+    /// Solid for fluid shaping: fluid heights ignore neighbours that block them.
+    pub solid: bool,
+    /// Block state value that drives the tint: wire `power`, stem `age`.
+    pub tint_param: u8,
     sign: Option<SignGeometry>,
     block_entity_props: Option<BTreeMap<String, String>>,
+}
+
+/// Fluid state of a cell.
+#[derive(Debug, Clone)]
+pub struct FluidDef {
+    pub lava: bool,
+    /// Vanilla `level`: 0 source, 1..=7 flowing (lower as it grows), 8.. falling.
+    pub level: u8,
+    pub textures: FluidTextures,
+}
+
+impl FluidDef {
+    /// Height of the fluid column in this cell, `amount / 9` as `FluidState.getOwnHeight`.
+    pub fn own_height(&self) -> f64 {
+        let amount = if self.level >= 8 { 8 } else { 8 - self.level };
+        f64::from(amount) / 9.0
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -64,12 +90,20 @@ pub struct DisplayEntity {
     pub(crate) item_tint: Option<(i32, [u8; 3])>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct SectionData {
     pub uniform: u16,
     pub blocks: Option<Box<[u16; 4096]>>,
     pub sky_light: Option<Box<[u8; 2048]>>,
     pub block_light: Option<Box<[u8; 2048]>>,
+    /// The sky channel holds saved or already computed values; missing data is rebuilt.
+    pub sky_saved: bool,
+    /// The block channel holds saved or already computed values; missing data is rebuilt.
+    pub block_saved: bool,
+    /// Biome of the whole section when `biomes` is `None`, else an index into the scene palette.
+    pub biome_uniform: u8,
+    /// Biomes in 4x4x4 cells, indexed `(y4 << 4) | (z4 << 2) | x4`.
+    pub biomes: Option<Box<[u8; 64]>>,
 }
 
 impl SectionData {
@@ -150,6 +184,13 @@ impl EntityWarnings {
     }
 }
 
+/// Light channel of a section.
+#[derive(Clone, Copy)]
+enum Channel {
+    Sky,
+    Block,
+}
+
 pub struct WorldScene {
     pub entity_warnings: EntityWarnings,
     pub defs: Vec<BlockDef>,
@@ -168,6 +209,8 @@ pub struct WorldScene {
     pub has_data: bool,
     pub warnings: Vec<String>,
     pub overlays: Vec<DisplayEntity>, // see-through text displays, composited over everything
+    biome_colors: Vec<BiomeColors>,
+    biome_index: FxHashMap<String, u8>,
 }
 
 impl WorldScene {
@@ -183,6 +226,10 @@ impl WorldScene {
                 is_water: false,
                 cull_same_neighbor: false,
                 light_level: 0,
+                fluid: None,
+                fluid_only: false,
+                solid: false,
+                tint_param: 0,
                 sign: None,
                 block_entity_props: None,
             }],
@@ -201,7 +248,21 @@ impl WorldScene {
             has_data: false,
             warnings: Vec::new(),
             overlays: Vec::new(),
+            biome_colors: vec![PLAINS],
+            biome_index: FxHashMap::from_iter([("minecraft:plains".to_owned(), 0)]),
         }
+    }
+
+    fn intern_biome(&mut self, name: &str) -> u8 {
+        if let Some(&id) = self.biome_index.get(name) {
+            return id;
+        }
+        let Ok(id) = u8::try_from(self.biome_colors.len()) else {
+            return 0;
+        };
+        self.biome_colors.push(biome_colors(name));
+        self.biome_index.insert(name.to_owned(), id);
+        id
     }
 
     fn warn(&mut self, message: String) {
@@ -237,20 +298,57 @@ impl WorldScene {
             .as_ref()
             .map(|m| m.light_level)
             .unwrap_or_else(|| block_light_level(short, props));
-        let (opaque, transparent, is_water, cull_same_neighbor) = match &model {
-            Some(m) => (
+        let fluid_block = matches!(short, "water" | "lava");
+        let waterlogged = props.get("waterlogged").is_some_and(|v| v == "true")
+            || matches!(
+                short,
+                "seagrass" | "tall_seagrass" | "kelp" | "kelp_plant" | "bubble_column"
+            );
+        let fluid = (fluid_block || waterlogged)
+            .then(|| {
+                let lava = short == "lava";
+                let level = if fluid_block {
+                    props.get("level").and_then(|v| v.parse().ok()).unwrap_or(0)
+                } else {
+                    0
+                };
+                assets
+                    .and_then(|ap| ap.fluid_textures(lava))
+                    .map(|textures| FluidDef {
+                        lava,
+                        level,
+                        textures,
+                    })
+            })
+            .flatten();
+        let fluid_only = fluid_block && fluid.is_some();
+        let model = if fluid_only { None } else { model };
+        let (opaque, transparent, is_water, cull_same_neighbor) = match (&model, &fluid) {
+            _ if fluid_only => {
+                let water = short == "water";
+                (false, water, water, false)
+            }
+            (Some(m), _) => (
                 m.full_opaque,
                 m.transparent,
                 m.is_water,
                 m.cull_same_neighbor,
             ),
-            None => {
+            (None, _) => {
                 let w = short == "water";
                 let g = short.contains("glass") || short == "ice";
                 let t = w || is_leaves_name(short) || g;
                 (!t, t, w, w || g)
             }
         };
+        let solid = !fluid_only && (opaque || (model.is_some() && !transparent));
+        let tint_param = match short {
+            "redstone_wire" => props.get("power"),
+            "melon_stem" | "pumpkin_stem" => props.get("age"),
+            _ => None,
+        }
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
         let id = self.defs.len() as u16;
         self.defs.push(BlockDef {
             name: short.to_owned(),
@@ -261,6 +359,10 @@ impl WorldScene {
             is_water,
             cull_same_neighbor,
             light_level,
+            fluid,
+            fluid_only,
+            solid,
+            tint_param,
             sign: SignGeometry::from_state(short, props),
             block_entity_props: (crate::assets::split_ns(full_name).0 == "minecraft"
                 && block_entity::kind(short).is_some())
@@ -315,7 +417,10 @@ impl WorldScene {
                 (0, 0, true)
             };
         };
-        if sec.sky_light.is_none() && sec.block_light.is_none() {
+        if sec.sky_light.is_none()
+            && sec.block_light.is_none()
+            && !(sec.sky_saved && sec.block_saved)
+        {
             return (0, 0, false);
         }
         let lx = (x - cx * 16) as usize;
@@ -323,6 +428,55 @@ impl WorldScene {
         let lz = (z - cz * 16) as usize;
         let idx = (ly << 8) | (lz << 4) | lx;
         (sec.sky_at(idx), sec.block_light_at(idx), true)
+    }
+
+    /// Tint colours of the biome at `(x, y, z)`; unknown chunks read as plains.
+    #[inline]
+    pub fn biome_at(&self, x: i32, y: i32, z: i32) -> BiomeColors {
+        let cx = floor_div16(x);
+        let cz = floor_div16(z);
+        let id = self
+            .chunks
+            .get(&(cx, cz))
+            .and_then(|ch| ch.sections.get(&floor_div16(y)))
+            .map(|sec| match &sec.biomes {
+                Some(cells) => {
+                    let lx = (x - cx * 16) as usize;
+                    let ly = (y - floor_div16(y) * 16) as usize;
+                    let lz = (z - cz * 16) as usize;
+                    cells[((ly >> 2) << 4) | ((lz >> 2) << 2) | (lx >> 2)]
+                }
+                None => sec.biome_uniform,
+            })
+            .unwrap_or(0);
+        self.biome_colors
+            .get(usize::from(id))
+            .copied()
+            .unwrap_or(PLAINS)
+    }
+
+    /// Dynamic face tint: biome grass/foliage/water at the block, or the
+    /// `power`/`age` state value for redstone/stem faces. `None` keeps the tint
+    /// baked into the face. The kind comes from the hit face, so water around
+    /// a waterlogged block still resolves to the water tint.
+    #[inline]
+    pub fn resolve_tint(
+        &self,
+        kind: crate::assets::TintKind,
+        tint_param: u8,
+        x: i32,
+        y: i32,
+        z: i32,
+    ) -> Option<[f32; 3]> {
+        use crate::assets::TintKind;
+        match kind {
+            TintKind::Grass => Some(self.biome_at(x, y, z).grass),
+            TintKind::Foliage => Some(self.biome_at(x, y, z).foliage),
+            TintKind::Water => Some(self.biome_at(x, y, z).water),
+            TintKind::Redstone => Some(redstone_color(tint_param)),
+            TintKind::Stem => Some(stem_color(tint_param)),
+            _ => None,
+        }
     }
 
     fn update_bounds(&mut self, cx: i32, sy: i32, cz: i32) {
@@ -347,9 +501,41 @@ impl WorldScene {
         self.max_z = self.max_z.max(z1);
     }
 
-    /// Runs Minecraft's 15-level 3D SkyLight & BlockLight BFS propagation when a map
-    /// package omits precomputed Anvil light nibble arrays.
+    /// True when some section has no saved or computed values in a light channel.
+    fn needs_light(&self) -> bool {
+        self.chunks
+            .values()
+            .any(|ch| ch.sections.values().any(|s| !s.sky_saved || !s.block_saved))
+    }
+
+    /// Runs Minecraft's 15-level 3D SkyLight & BlockLight BFS propagation for every
+    /// section channel the map package left without data. Saved channels are kept
+    /// and feed the search across section borders.
     fn compute_lighting(&mut self) {
+        const DIRS: [(i32, i32, i32); 6] = [
+            (1, 0, 0),
+            (-1, 0, 0),
+            (0, 1, 0),
+            (0, -1, 0),
+            (0, 0, 1),
+            (0, 0, -1),
+        ];
+
+        // Pass 0: air sections between stored ones carry no data of their own; give them
+        // cells so light can fill them instead of reading as dark.
+        for ch in self.chunks.values_mut() {
+            if ch.sections.values().all(|s| s.sky_saved && s.block_saved) {
+                continue;
+            }
+            let (Some(&lo), Some(&hi)) = (ch.sections.keys().min(), ch.sections.keys().max())
+            else {
+                continue;
+            };
+            for cy in lo..=hi {
+                ch.sections.entry(cy).or_default();
+            }
+        }
+
         let mut chunk_max_opaque: FxHashMap<(i32, i32), i32> =
             FxHashMap::with_capacity_and_hasher(self.chunks.len(), Default::default());
 
@@ -383,11 +569,14 @@ impl WorldScene {
                                 }
                                 break;
                             }
-                            if def.is_water || is_leaves_name(&def.name) {
+                            if def.is_water
+                                || def.fluid.as_ref().is_some_and(|f| !f.lava)
+                                || is_leaves_name(&def.name)
+                            {
                                 sky = sky.saturating_sub(1);
                             }
                         }
-                        if sky > 0 {
+                        if sky > 0 && !sec.sky_saved {
                             let idx = (ly << 8) | (lz << 4) | lx;
                             sec.set_sky_at(idx, sky);
                         }
@@ -396,15 +585,6 @@ impl WorldScene {
             }
             chunk_max_opaque.insert(ck, max_op);
         }
-
-        const DIRS: [(i32, i32, i32); 6] = [
-            (1, 0, 0),
-            (-1, 0, 0),
-            (0, 1, 0),
-            (0, -1, 0),
-            (0, 0, 1),
-            (0, 0, -1),
-        ];
 
         // Seed SkyLight BFS only in the vertical band near opaque blocks.
         let mut sky_q: VecDeque<(i32, i32, i32, u8)> = VecDeque::with_capacity(65_536);
@@ -473,76 +653,134 @@ impl WorldScene {
                 }
             }
         }
+        self.propagate(sky_q, Channel::Sky);
 
-        while let Some((x, y, z, lvl)) = sky_q.pop_front() {
-            if lvl <= 1 {
-                continue;
-            }
-            let next_lvl = lvl - 1;
-            for (dx, dy, dz) in DIRS {
-                let (nx, ny, nz) = (x + dx, y + dy, z + dz);
-                if ny < self.min_y || ny > self.max_y {
-                    continue;
-                }
-                let cx = floor_div16(nx);
-                let cz = floor_div16(nz);
-                let Some(ch) = self.chunks.get_mut(&(cx, cz)) else {
-                    continue;
-                };
-                let cy = floor_div16(ny);
-                let sec = ch.sections.entry(cy).or_insert_with(|| SectionData {
-                    uniform: 0,
-                    blocks: None,
-                    sky_light: None,
-                    block_light: None,
-                });
-                let lx = (nx - cx * 16) as usize;
-                let ly = (ny - cy * 16) as usize;
-                let lz = (nz - cz * 16) as usize;
-                let nid = sec.block_at(lx, ly, lz);
-                if self.defs[nid as usize].opaque {
-                    continue;
-                }
-                let idx = (ly << 8) | (lz << 4) | lx;
-                if sec.sky_at(idx) < next_lvl {
-                    sec.set_sky_at(idx, next_lvl);
-                    if next_lvl > 1 {
-                        sky_q.push_back((nx, ny, nz, next_lvl));
-                    }
-                }
-            }
-        }
-
-        // Pass 2: BlockLight BFS from every emissive block and invisible minecraft:light source.
+        // Pass 2: BlockLight from every emissive block and invisible minecraft:light source
+        // in sections without saved block light, plus saved light bleeding across their borders.
         let mut blk_q: VecDeque<(i32, i32, i32, u8)> = VecDeque::with_capacity(8192);
-        let seeds: Vec<(i32, i32, i32, u8)> = self
-            .chunks
-            .values()
-            .flat_map(|ch| ch.lights.iter().copied())
-            .collect();
-        for (x, y, z, lvl) in seeds {
-            let lvl = lvl.clamp(1, 15);
-            let cx = floor_div16(x);
-            let cz = floor_div16(z);
-            if let Some(ch) = self.chunks.get_mut(&(cx, cz)) {
+        for (&ck, ch) in &mut self.chunks {
+            let (bx, bz) = (ck.0 * 16, ck.1 * 16);
+            let lights = std::mem::take(&mut ch.lights);
+            for &(x, y, z, lvl) in &lights {
                 let cy = floor_div16(y);
-                let sec = ch.sections.entry(cy).or_insert_with(|| SectionData {
-                    uniform: 0,
-                    blocks: None,
-                    sky_light: None,
-                    block_light: None,
-                });
+                let sec = ch.sections.entry(cy).or_default();
+                if sec.block_saved {
+                    continue;
+                }
                 let idx = (((y - cy * 16) as usize) << 8)
-                    | (((z - cz * 16) as usize) << 4)
-                    | ((x - cx * 16) as usize);
+                    | (((z - bz) as usize) << 4)
+                    | ((x - bx) as usize);
+                let lvl = lvl.clamp(1, 15);
                 if sec.block_light_at(idx) < lvl {
                     sec.set_block_light_at(idx, lvl);
                     blk_q.push_back((x, y, z, lvl));
                 }
             }
+            ch.lights = lights;
+            for (&sy, sec) in &mut ch.sections {
+                if sec.block_saved || (sec.blocks.is_none() && sec.uniform == 0) {
+                    continue;
+                }
+                for idx in 0..4096usize {
+                    let id = sec.block_at(idx & 15, idx >> 8, (idx >> 4) & 15);
+                    let lvl = self.defs[id as usize].light_level.min(15);
+                    if lvl > 0 && sec.block_light_at(idx) < lvl {
+                        sec.set_block_light_at(idx, lvl);
+                        blk_q.push_back((
+                            bx + (idx & 15) as i32,
+                            sy * 16 + (idx >> 8) as i32,
+                            bz + ((idx >> 4) & 15) as i32,
+                            lvl,
+                        ));
+                    }
+                }
+            }
         }
+        self.seed_saved_borders(&mut blk_q, Channel::Block, &DIRS);
+        self.propagate(blk_q, Channel::Block);
 
-        while let Some((x, y, z, lvl)) = blk_q.pop_front() {
+        for ch in self.chunks.values_mut() {
+            for sec in ch.sections.values_mut() {
+                sec.sky_saved = true;
+                sec.block_saved = true;
+            }
+        }
+        self.has_light = true;
+    }
+
+    /// Queues the border cells of saved sections that face a section still to be filled.
+    fn seed_saved_borders(
+        &self,
+        queue: &mut VecDeque<(i32, i32, i32, u8)>,
+        channel: Channel,
+        dirs: &[(i32, i32, i32); 6],
+    ) {
+        for (&(cx, cz), ch) in &self.chunks {
+            for (&sy, sec) in &ch.sections {
+                let saved = match channel {
+                    Channel::Sky => sec.sky_saved && sec.sky_light.is_some(),
+                    Channel::Block => sec.block_saved && sec.block_light.is_some(),
+                };
+                if !saved {
+                    continue;
+                }
+                for &(dx, dy, dz) in dirs {
+                    let neighbor_open = self
+                        .chunks
+                        .get(&(cx + dx.max(0) - (-dx).max(0), cz + dz.max(0) - (-dz).max(0)))
+                        .is_some_and(|nch| {
+                            nch.sections
+                                .get(&(sy + dy))
+                                .is_none_or(|nsec| match channel {
+                                    Channel::Sky => !nsec.sky_saved,
+                                    Channel::Block => !nsec.block_saved,
+                                })
+                        });
+                    if !neighbor_open {
+                        continue;
+                    }
+                    for a in 0..16usize {
+                        for b in 0..16usize {
+                            let (lx, ly, lz) = match (dx, dy, dz) {
+                                (1, _, _) => (15, a, b),
+                                (-1, _, _) => (0, a, b),
+                                (_, 1, _) => (a, 15, b),
+                                (_, -1, _) => (a, 0, b),
+                                (_, _, 1) => (a, b, 15),
+                                _ => (a, b, 0),
+                            };
+                            let idx = (ly << 8) | (lz << 4) | lx;
+                            let lvl = match channel {
+                                Channel::Sky => sec.sky_at(idx),
+                                Channel::Block => sec.block_light_at(idx),
+                            };
+                            if lvl > 1 {
+                                queue.push_back((
+                                    cx * 16 + lx as i32,
+                                    sy * 16 + ly as i32,
+                                    cz * 16 + lz as i32,
+                                    lvl,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Breadth-first light spread through non-opaque cells; sections whose channel is
+    /// saved are never overwritten.
+    fn propagate(&mut self, mut queue: VecDeque<(i32, i32, i32, u8)>, channel: Channel) {
+        const DIRS: [(i32, i32, i32); 6] = [
+            (1, 0, 0),
+            (-1, 0, 0),
+            (0, 1, 0),
+            (0, -1, 0),
+            (0, 0, 1),
+            (0, 0, -1),
+        ];
+        while let Some((x, y, z, lvl)) = queue.pop_front() {
             if lvl <= 1 {
                 continue;
             }
@@ -558,29 +796,36 @@ impl WorldScene {
                     continue;
                 };
                 let cy = floor_div16(ny);
-                let sec = ch.sections.entry(cy).or_insert_with(|| SectionData {
-                    uniform: 0,
-                    blocks: None,
-                    sky_light: None,
-                    block_light: None,
-                });
+                let sec = ch.sections.entry(cy).or_default();
+                let saved = match channel {
+                    Channel::Sky => sec.sky_saved,
+                    Channel::Block => sec.block_saved,
+                };
+                if saved {
+                    continue;
+                }
                 let lx = (nx - cx * 16) as usize;
                 let ly = (ny - cy * 16) as usize;
                 let lz = (nz - cz * 16) as usize;
-                let nid = sec.block_at(lx, ly, lz);
-                if self.defs[nid as usize].opaque {
+                if self.defs[sec.block_at(lx, ly, lz) as usize].opaque {
                     continue;
                 }
                 let idx = (ly << 8) | (lz << 4) | lx;
-                if sec.block_light_at(idx) < next_lvl {
-                    sec.set_block_light_at(idx, next_lvl);
+                let current = match channel {
+                    Channel::Sky => sec.sky_at(idx),
+                    Channel::Block => sec.block_light_at(idx),
+                };
+                if current < next_lvl {
+                    match channel {
+                        Channel::Sky => sec.set_sky_at(idx, next_lvl),
+                        Channel::Block => sec.set_block_light_at(idx, next_lvl),
+                    }
                     if next_lvl > 1 {
-                        blk_q.push_back((nx, ny, nz, next_lvl));
+                        queue.push_back((nx, ny, nz, next_lvl));
                     }
                 }
             }
         }
-        self.has_light = true;
     }
 
     #[inline]
@@ -812,8 +1057,11 @@ impl<'a> AnvilLoader<'a> {
         for ch in self.scene.chunks.values_mut() {
             ch.max_section_y = ch.sections.keys().copied().max().unwrap_or(i32::MIN);
         }
-        if self.scene.has_data && !self.scene.has_light {
-            self.scene.compute_lighting();
+        if self.scene.has_data {
+            if self.scene.needs_light() {
+                self.scene.compute_lighting();
+            }
+            self.scene.has_light = true;
         }
         Ok(self.scene)
     }
@@ -858,6 +1106,79 @@ fn section_palette<'a>(
     Ok(Some(palette))
 }
 
+/// Biome palette of one section: `(uniform, cells)`. Cells are indexed
+/// `(y4 << 4) | (z4 << 2) | x4`; `None` means the whole section is `uniform`.
+/// Missing or corrupt data falls back to plains with a warning.
+fn parse_section_biomes(
+    scene: &mut WorldScene,
+    sm: &FxHashMap<String, NbtValue>,
+    cx: i32,
+    cz: i32,
+    sy: i32,
+) -> (u8, Option<Box<[u8; 64]>>) {
+    const FALLBACK: (u8, Option<Box<[u8; 64]>>) = (0, None);
+    let Some(biomes) = sm.get("biomes").and_then(NbtValue::as_compound) else {
+        return FALLBACK;
+    };
+    let Some(palette) = biomes.get("palette").and_then(NbtValue::as_list) else {
+        scene.warn(format!(
+            "chunk ({cx}, {cz}), section Y={sy}: corrupt biomes: missing palette"
+        ));
+        return FALLBACK;
+    };
+    if palette.is_empty() || palette.len() > 64 {
+        scene.warn(format!(
+            "chunk ({cx}, {cz}), section Y={sy}: corrupt biomes: bad palette length"
+        ));
+        return FALLBACK;
+    }
+    let mut ids = Vec::with_capacity(palette.len());
+    for entry in palette {
+        let Some(name) = entry.as_str() else {
+            scene.warn(format!(
+                "chunk ({cx}, {cz}), section Y={sy}: corrupt biomes: bad palette entry"
+            ));
+            return FALLBACK;
+        };
+        ids.push(scene.intern_biome(name));
+    }
+    if ids.len() == 1 {
+        return (ids[0], None);
+    }
+    let Some(data) = biomes.get("data").and_then(NbtValue::as_long_array) else {
+        scene.warn(format!(
+            "chunk ({cx}, {cz}), section Y={sy}: corrupt biomes: missing packed data"
+        ));
+        return (ids[0], None);
+    };
+    // Biome cells use 1-bit minimum packing, unlike block states (4-bit).
+    let bits = ((usize::BITS - (ids.len() - 1).leading_zeros()).max(1)) as usize;
+    let per = 64 / bits;
+    if data.len() != 64usize.div_ceil(per) {
+        scene.warn(format!(
+            "chunk ({cx}, {cz}), section Y={sy}: corrupt biomes: wrong packed data length"
+        ));
+        return (ids[0], None);
+    }
+    let mask = if bits >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << bits) - 1
+    };
+    let mut cells = Box::new([0u8; 64]);
+    for (i, cell) in cells.iter_mut().enumerate() {
+        let v = ((data[i / per] as u64 >> ((i % per) * bits)) & mask) as usize;
+        if v >= ids.len() {
+            scene.warn(format!(
+                "chunk ({cx}, {cz}), section Y={sy}: corrupt biomes: index outside palette"
+            ));
+            return (ids[0], None);
+        }
+        *cell = ids[v];
+    }
+    (0, Some(cells))
+}
+
 fn ingest_region_chunk(
     scene: &mut WorldScene,
     cx: i32,
@@ -866,6 +1187,9 @@ fn ingest_region_chunk(
     assets: Option<&AssetPack>,
 ) -> bool {
     let mut added_any = false;
+    // `isLightOn == 1` means the saved arrays are authoritative: a missing
+    // array is level 0, not "recompute me". Read before the mutable borrow below.
+    let trusted = root.get("isLightOn").and_then(NbtValue::as_i32) == Some(1);
     let Some(NbtValue::List(secs)) = root.get_mut("sections") else {
         scene.warn(format!("chunk ({cx}, {cz}): missing or invalid sections"));
         return false;
@@ -897,9 +1221,11 @@ fn ingest_region_chunk(
         let blk_l = sm
             .get_mut("BlockLight")
             .and_then(NbtValue::take_light_array);
+        let (sky_saved, block_saved) = (sky_l.is_some() || trusted, blk_l.is_some() || trusted);
         if sky_l.is_some() || blk_l.is_some() {
             scene.has_light = true;
         }
+        let (biome_uniform, biomes) = parse_section_biomes(scene, sm, cx, cz, sy);
 
         let mut pal_ids: Vec<u16> = Vec::new();
         let mut invisible_lights: Vec<u8> = Vec::new();
@@ -969,7 +1295,7 @@ fn ingest_region_chunk(
             }
 
             if !has_non_air && !has_light_block {
-                if sky_l.is_some() || blk_l.is_some() {
+                if sky_l.is_some() || blk_l.is_some() || trusted {
                     pending_sections.push((
                         sy,
                         SectionData {
@@ -977,6 +1303,10 @@ fn ingest_region_chunk(
                             blocks: None,
                             sky_light: sky_l,
                             block_light: blk_l,
+                            sky_saved,
+                            block_saved,
+                            biome_uniform,
+                            biomes,
                         },
                     ));
                 }
@@ -992,6 +1322,10 @@ fn ingest_region_chunk(
                             blocks: None,
                             sky_light: sky_l,
                             block_light: blk_l,
+                            sky_saved,
+                            block_saved,
+                            biome_uniform,
+                            biomes,
                         },
                     ));
                     added_any = true;
@@ -1039,11 +1373,15 @@ fn ingest_region_chunk(
                         blocks: Some(blocks),
                         sky_light: sky_l,
                         block_light: blk_l,
+                        sky_saved,
+                        block_saved,
+                        biome_uniform,
+                        biomes,
                     },
                 ));
                 added_any = true;
                 scene.update_bounds(cx, sy, cz);
-            } else if sky_l.is_some() || blk_l.is_some() {
+            } else if sky_l.is_some() || blk_l.is_some() || trusted {
                 pending_sections.push((
                     sy,
                     SectionData {
@@ -1051,6 +1389,10 @@ fn ingest_region_chunk(
                         blocks: None,
                         sky_light: sky_l,
                         block_light: blk_l,
+                        sky_saved,
+                        block_saved,
+                        biome_uniform,
+                        biomes,
                     },
                 ));
             }

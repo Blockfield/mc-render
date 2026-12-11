@@ -1586,3 +1586,628 @@ fn empty_region_files_load_without_warnings() {
     assert!(scene.warnings.is_empty(), "{:?}", scene.warnings);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+// ---- Light, translucency, fluids and biome tint (T-567) ----
+
+type Props = &'static [(&'static str, &'static str)];
+
+struct TestSection {
+    y: i8,
+    palette: Vec<(&'static str, Props)>,
+    /// 4096 palette indices (`(ly << 8) | (lz << 4) | lx`), empty for a uniform section.
+    blocks: Vec<u16>,
+    sky: Option<u8>,
+    block_light: Option<u8>,
+    /// Biome palette plus 64 cell indices (`(y4 << 4) | (z4 << 2) | x4`).
+    biomes: Option<(Vec<&'static str>, Vec<u8>)>,
+}
+
+impl TestSection {
+    fn new(y: i8, palette: Vec<(&'static str, Props)>) -> Self {
+        Self {
+            y,
+            palette,
+            blocks: vec![0; 4096],
+            sky: None,
+            block_light: None,
+            biomes: None,
+        }
+    }
+
+    fn set(&mut self, x: usize, ly: usize, z: usize, id: u16) {
+        self.blocks[(ly << 8) | (z << 4) | x] = id;
+    }
+
+    fn floor(&mut self, ly: usize, id: u16) {
+        for z in 0..16 {
+            for x in 0..16 {
+                self.set(x, ly, z, id);
+            }
+        }
+    }
+}
+
+fn pack_indices(indices: &[u16], palette_len: usize, min_bits: usize) -> Vec<i64> {
+    let bits = ((usize::BITS - (palette_len - 1).leading_zeros()) as usize).max(min_bits);
+    let per = 64 / bits;
+    indices
+        .chunks(per)
+        .map(|group| {
+            let mut word = 0u64;
+            for (k, &v) in group.iter().enumerate() {
+                word |= u64::from(v) << (k * bits);
+            }
+            word as i64
+        })
+        .collect()
+}
+
+fn nbt_long_array(out: &mut Vec<u8>, name: &str, words: &[i64]) {
+    nbt_tag_header(out, 12, name);
+    out.extend_from_slice(&(words.len() as i32).to_be_bytes());
+    for w in words {
+        out.extend_from_slice(&w.to_be_bytes());
+    }
+}
+
+fn nbt_light(out: &mut Vec<u8>, name: &str, level: u8) {
+    nbt_tag_header(out, 7, name);
+    out.extend_from_slice(&2048i32.to_be_bytes());
+    out.extend(std::iter::repeat_n(level | (level << 4), 2048));
+}
+
+fn chunk_nbt(sections: &[TestSection], is_light_on: Option<i8>) -> Vec<u8> {
+    let mut nbt = Vec::new();
+    nbt_tag_header(&mut nbt, 10, "");
+    nbt_tag_int(&mut nbt, "xPos", 0);
+    nbt_tag_int(&mut nbt, "zPos", 0);
+    if let Some(flag) = is_light_on {
+        nbt_tag_byte(&mut nbt, "isLightOn", flag);
+    }
+    nbt_tag_header(&mut nbt, 9, "sections");
+    nbt.push(10);
+    nbt.extend_from_slice(&(sections.len() as i32).to_be_bytes());
+    for s in sections {
+        nbt_tag_byte(&mut nbt, "Y", s.y);
+        nbt_tag_header(&mut nbt, 10, "block_states");
+        nbt_tag_header(&mut nbt, 9, "palette");
+        nbt.push(10);
+        nbt.extend_from_slice(&(s.palette.len() as i32).to_be_bytes());
+        for (name, props) in &s.palette {
+            nbt_tag_string(&mut nbt, "Name", name);
+            if !props.is_empty() {
+                nbt_tag_header(&mut nbt, 10, "Properties");
+                for (k, v) in *props {
+                    nbt_tag_string(&mut nbt, k, v);
+                }
+                nbt.push(0);
+            }
+            nbt.push(0);
+        }
+        if s.palette.len() > 1 {
+            nbt_long_array(
+                &mut nbt,
+                "data",
+                &pack_indices(&s.blocks, s.palette.len(), 4),
+            );
+        }
+        nbt.push(0);
+        if let Some((palette, cells)) = &s.biomes {
+            nbt_tag_header(&mut nbt, 10, "biomes");
+            nbt_tag_header(&mut nbt, 9, "palette");
+            nbt.push(8);
+            nbt.extend_from_slice(&(palette.len() as i32).to_be_bytes());
+            for name in palette {
+                nbt_write_str(&mut nbt, name);
+            }
+            if palette.len() > 1 {
+                let cells: Vec<u16> = cells.iter().map(|&c| u16::from(c)).collect();
+                nbt_long_array(&mut nbt, "data", &pack_indices(&cells, palette.len(), 1));
+            }
+            nbt.push(0);
+        }
+        if let Some(level) = s.sky {
+            nbt_light(&mut nbt, "SkyLight", level);
+        }
+        if let Some(level) = s.block_light {
+            nbt_light(&mut nbt, "BlockLight", level);
+        }
+        nbt.push(0);
+    }
+    nbt.push(0);
+    nbt
+}
+
+fn write_region_zip(name: &str, chunk: &[u8]) -> PathBuf {
+    let path = std::env::temp_dir().join(format!("mc_render_{name}_{}.zip", std::process::id()));
+    let mut zw = ZipWriter::new(std::fs::File::create(&path).unwrap());
+    zw.start_file("region/r.0.0.mca", SimpleFileOptions::default())
+        .unwrap();
+    zw.write_all(&make_single_chunk_mca(chunk)).unwrap();
+    zw.finish().unwrap();
+    path
+}
+
+fn load_test_world(
+    name: &str,
+    sections: &[TestSection],
+    is_light_on: Option<i8>,
+    assets: &AssetPack,
+) -> mc_render::world::WorldScene {
+    let path = write_region_zip(name, &chunk_nbt(sections, is_light_on));
+    let scene = load_world(&path, Some(assets)).unwrap();
+    let _ = std::fs::remove_file(path);
+    scene
+}
+
+struct Frame {
+    w: usize,
+    h: usize,
+    rgb: Vec<u8>,
+}
+
+impl Frame {
+    fn mean(&self, x0: usize, y0: usize, x1: usize, y1: usize) -> [f64; 3] {
+        let mut sum = [0.0; 3];
+        let mut n = 0.0;
+        for y in y0..y1.min(self.h) {
+            for x in x0..x1.min(self.w) {
+                for (c, s) in sum.iter_mut().enumerate() {
+                    *s += f64::from(self.rgb[(y * self.w + x) * 3 + c]);
+                }
+                n += 1.0;
+            }
+        }
+        sum.map(|s| s / n)
+    }
+
+    fn center(&self) -> [f64; 3] {
+        let (cx, cy) = (self.w / 2, self.h / 2);
+        self.mean(cx - 6, cy - 6, cx + 6, cy + 6)
+    }
+
+    /// Pixels in the box whose blue clearly dominates red (water over stone or wood).
+    fn blue_pixels(&self, x0: usize, y0: usize, x1: usize, y1: usize) -> usize {
+        let mut n = 0;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let o = (y * self.w + x) * 3;
+                if i32::from(self.rgb[o + 2]) > i32::from(self.rgb[o]) + 30 {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+}
+
+/// Renders a frame; `MC_RENDER_DUMP_DIR` additionally keeps the PNG for review.
+fn render_frame(
+    name: &str,
+    scene: &mc_render::world::WorldScene,
+    assets: &AssetPack,
+    camera: Camera,
+) -> Frame {
+    let png_bytes = render_png(scene, Some(assets), camera).unwrap();
+    if let Ok(dir) = std::env::var("MC_RENDER_DUMP_DIR") {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(PathBuf::from(dir).join(format!("{name}.png")), &png_bytes).unwrap();
+    }
+    let mut reader = png::Decoder::new(Cursor::new(&png_bytes))
+        .read_info()
+        .unwrap();
+    let mut rgb = vec![0u8; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut rgb).unwrap();
+    Frame {
+        w: info.width as usize,
+        h: info.height as usize,
+        rgb,
+    }
+}
+
+fn cam(x: f64, y: f64, z: f64, yaw: f64, pitch: f64, fov: f64, size: u32) -> Camera {
+    Camera {
+        x,
+        y,
+        z,
+        yaw,
+        pitch,
+        fov,
+        width: size,
+        height: size,
+        night_vision: false,
+    }
+}
+
+fn build_fluid_assets_zip() -> Vec<u8> {
+    const CUBE_FACES: &str = r##"{"down":{"texture":"#all"},"up":{"texture":"#all"},
+        "north":{"texture":"#all"},"south":{"texture":"#all"},
+        "west":{"texture":"#all"},"east":{"texture":"#all"}}"##;
+    const TINTED_FACES: &str = r##"{"down":{"texture":"#all","tintindex":0},
+        "up":{"texture":"#all","tintindex":0},"north":{"texture":"#all","tintindex":0},
+        "south":{"texture":"#all","tintindex":0},"west":{"texture":"#all","tintindex":0},
+        "east":{"texture":"#all","tintindex":0}}"##;
+    let cube = |faces: &str, tex: &str| {
+        format!(
+            r#"{{"textures":{{"all":"minecraft:block/{tex}"}},
+            "elements":[{{"from":[0,0,0],"to":[16,16,16],"faces":{faces}}}]}}"#
+        )
+        .into_bytes()
+    };
+    let state = |model: &str| {
+        format!(r#"{{"variants":{{"":{{"model":"minecraft:block/{model}"}}}}}}"#).into_bytes()
+    };
+    let stairs = format!(
+        r#"{{"textures":{{"all":"minecraft:block/oak_planks"}},"elements":[
+        {{"from":[0,0,0],"to":[16,8,16],"faces":{CUBE_FACES}}},
+        {{"from":[0,8,8],"to":[16,16,16],"faces":{CUBE_FACES}}}]}}"#
+    )
+    .into_bytes();
+    let wire = br##"{"textures":{"all":"minecraft:block/redstone_dust_dot"},
+        "elements":[{"from":[0,0.25,0],"to":[16,0.25,16],
+        "faces":{"up":{"texture":"#all","tintindex":0}}}]}"##
+        .to_vec();
+    let files: Vec<(&str, Vec<u8>)> = vec![
+        ("assets/minecraft/blockstates/stone.json", state("stone")),
+        (
+            "assets/minecraft/models/block/stone.json",
+            cube(CUBE_FACES, "stone"),
+        ),
+        (
+            "assets/minecraft/blockstates/red_concrete.json",
+            state("red_concrete"),
+        ),
+        (
+            "assets/minecraft/models/block/red_concrete.json",
+            cube(CUBE_FACES, "red_concrete"),
+        ),
+        (
+            "assets/minecraft/blockstates/grass_block.json",
+            state("grass_block"),
+        ),
+        (
+            "assets/minecraft/models/block/grass_block.json",
+            cube(TINTED_FACES, "grass_block_top"),
+        ),
+        (
+            "assets/minecraft/blockstates/green_stained_glass.json",
+            state("green_stained_glass"),
+        ),
+        (
+            "assets/minecraft/models/block/green_stained_glass.json",
+            cube(CUBE_FACES, "green_stained_glass"),
+        ),
+        (
+            "assets/minecraft/blockstates/oak_stairs.json",
+            state("oak_stairs"),
+        ),
+        ("assets/minecraft/models/block/oak_stairs.json", stairs),
+        (
+            "assets/minecraft/blockstates/redstone_wire.json",
+            state("redstone_wire"),
+        ),
+        ("assets/minecraft/models/block/redstone_wire.json", wire),
+        (
+            "assets/minecraft/textures/block/stone.png",
+            make_solid_png(128, 128, 128, 255),
+        ),
+        (
+            "assets/minecraft/textures/block/red_concrete.png",
+            make_solid_png(200, 40, 40, 255),
+        ),
+        (
+            "assets/minecraft/textures/block/oak_planks.png",
+            make_solid_png(168, 134, 80, 255),
+        ),
+        (
+            "assets/minecraft/textures/block/grass_block_top.png",
+            make_solid_png(255, 255, 255, 255),
+        ),
+        (
+            "assets/minecraft/textures/block/green_stained_glass.png",
+            make_solid_png(0, 200, 0, 40),
+        ),
+        (
+            "assets/minecraft/textures/block/redstone_dust_dot.png",
+            make_solid_png(255, 255, 255, 255),
+        ),
+        (
+            "assets/minecraft/textures/block/water_still.png",
+            make_solid_png(220, 220, 220, 170),
+        ),
+        (
+            "assets/minecraft/textures/block/water_flow.png",
+            make_solid_png(220, 220, 220, 170),
+        ),
+    ];
+    let mut buf = Cursor::new(Vec::new());
+    let mut zw = ZipWriter::new(&mut buf);
+    for (name, data) in files {
+        zw.start_file(name, SimpleFileOptions::default()).unwrap();
+        zw.write_all(&data).unwrap();
+    }
+    zw.finish().unwrap();
+    buf.into_inner()
+}
+
+fn fluid_assets() -> AssetPack {
+    AssetPack::from_bytes(build_fluid_assets_zip()).unwrap()
+}
+
+fn stairs_world(name: &str, waterlogged: &'static str, assets: &AssetPack) -> Frame {
+    let props: Props = if waterlogged == "true" {
+        &[("waterlogged", "true")]
+    } else {
+        &[("waterlogged", "false")]
+    };
+    let mut sec = TestSection::new(
+        4,
+        vec![
+            ("minecraft:air", &[]),
+            ("minecraft:stone", &[]),
+            ("minecraft:oak_stairs", props),
+        ],
+    );
+    sec.floor(0, 1);
+    sec.set(8, 1, 8, 2);
+    let scene = load_test_world(name, &[sec], None, assets);
+    render_frame(
+        name,
+        &scene,
+        assets,
+        cam(8.5, 68.5, 6.0, 0.0, 55.0, 50.0, 64),
+    )
+}
+
+#[test]
+fn waterlogged_stairs_show_water() {
+    let assets = fluid_assets();
+    let dry = stairs_world("stairs_dry", "false", &assets);
+    let wet = stairs_world("stairs_waterlogged", "true", &assets);
+    let (dry_blue, wet_blue) = (
+        dry.blue_pixels(16, 16, 48, 48),
+        wet.blue_pixels(16, 16, 48, 48),
+    );
+    assert_eq!(dry_blue, 0, "dry stairs must not look wet");
+    assert!(
+        wet_blue > 20,
+        "waterlogged stairs must show water, got {wet_blue} blue pixels"
+    );
+}
+
+fn grass_world(name: &str, biomes: (Vec<&'static str>, Vec<u8>), assets: &AssetPack) -> Frame {
+    let mut sec = TestSection::new(
+        4,
+        vec![("minecraft:air", &[]), ("minecraft:grass_block", &[])],
+    );
+    sec.floor(0, 1);
+    sec.biomes = Some(biomes);
+    let scene = load_test_world(name, &[sec], None, assets);
+    render_frame(
+        name,
+        &scene,
+        assets,
+        cam(8.0, 78.0, 8.0, 0.0, 89.0, 50.0, 64),
+    )
+}
+
+#[test]
+fn grass_tint_follows_the_chunk_biome() {
+    let assets = fluid_assets();
+    let plains = grass_world(
+        "grass_plains",
+        (vec!["minecraft:plains"], vec![0; 64]),
+        &assets,
+    );
+    let desert = grass_world(
+        "grass_desert",
+        (vec!["minecraft:desert"], vec![0; 64]),
+        &assets,
+    );
+    let (p, d) = (plains.center(), desert.center());
+    assert!(
+        (p[1] - p[0]) > (d[1] - d[0]) + 20.0,
+        "plains must be greener than desert: plains={p:?} desert={d:?}"
+    );
+    assert!(
+        p[2] < p[1] && d[2] < d[0],
+        "grass stays yellow-green: {p:?} {d:?}"
+    );
+}
+
+#[test]
+fn grass_tint_changes_across_a_biome_border_inside_one_section() {
+    let assets = fluid_assets();
+    let mut cells = vec![0u8; 64];
+    for (i, cell) in cells.iter_mut().enumerate() {
+        *cell = u8::from(i % 4 >= 2); // x4 0..1 plains, x4 2..3 desert
+    }
+    let frame = grass_world(
+        "grass_mixed_biomes",
+        (vec!["minecraft:plains", "minecraft:desert"], cells),
+        &assets,
+    );
+    let left = frame.mean(4, 24, 14, 40);
+    let right = frame.mean(50, 24, 60, 40);
+    // The top-down camera maps +X to the left of the frame: the left strip is
+    // the desert half (x4 2..3), the right strip is plains (x4 0..1).
+    assert!(
+        (right[1] - right[0]) > (left[1] - left[0]) + 20.0,
+        "right half is plains, left half is desert: left={left:?} right={right:?}"
+    );
+}
+
+#[test]
+fn redstone_wire_colour_follows_power() {
+    let assets = fluid_assets();
+    let render = |power: &'static str| {
+        let props: Props = if power == "15" {
+            &[("power", "15")]
+        } else {
+            &[("power", "0")]
+        };
+        let mut sec = TestSection::new(
+            4,
+            vec![
+                ("minecraft:air", &[]),
+                ("minecraft:stone", &[]),
+                ("minecraft:redstone_wire", props),
+            ],
+        );
+        sec.floor(0, 1);
+        for z in 0..16 {
+            for x in 0..16 {
+                sec.set(x, 1, z, 2);
+            }
+        }
+        let scene = load_test_world(&format!("wire_{power}"), &[sec], None, &assets);
+        render_frame(
+            &format!("redstone_power_{power}"),
+            &scene,
+            &assets,
+            cam(8.0, 74.0, 8.0, 0.0, 89.0, 50.0, 64),
+        )
+        .center()
+    };
+    let (off, on) = (render("0"), render("15"));
+    assert!(
+        on[0] > off[0] + 40.0 && on[0] > on[1] * 2.0,
+        "powered wire must be bright red: off={off:?} on={on:?}"
+    );
+}
+
+#[test]
+fn stacked_translucent_layers_do_not_turn_opaque() {
+    let assets = fluid_assets();
+    let mut sec = TestSection::new(
+        4,
+        vec![
+            ("minecraft:air", &[]),
+            ("minecraft:green_stained_glass", &[]),
+            ("minecraft:red_concrete", &[]),
+        ],
+    );
+    for z in (0..16).step_by(2) {
+        sec.set(8, 1, z, 1); // eight glass panes with air between them
+    }
+    sec.set(8, 1, 15, 2);
+    let scene = load_test_world("glass_stack", &[sec], None, &assets);
+    let frame = render_frame(
+        "glass_stack",
+        &scene,
+        &assets,
+        cam(8.5, 65.5, -3.0, 0.0, 0.0, 50.0, 64),
+    );
+    let (cx, cy) = (frame.w / 2, frame.h / 2);
+    let c = frame.mean(cx - 1, cy - 1, cx + 1, cy + 1);
+    assert!(
+        c[0] > 12.0 && c[1] > c[0],
+        "the red wall must show through eight green layers: {c:?}"
+    );
+}
+
+#[test]
+fn light_survives_per_section_and_is_rebuilt_where_missing() {
+    let assets = fluid_assets();
+    let palette = || vec![("minecraft:air", &[] as Props), ("minecraft:stone", &[])];
+    // Section 4: saved light (sky 7). Section 5: absent. Section 6: a platform without light data.
+    let mut saved = TestSection::new(4, palette());
+    saved.floor(0, 1);
+    saved.sky = Some(7);
+    saved.block_light = Some(0);
+    let mut platform = TestSection::new(6, palette());
+    for z in 4..12 {
+        for x in 4..12 {
+            platform.set(x, 0, z, 1);
+        }
+    }
+    let scene = load_test_world("light_partial", &[saved, platform], None, &assets);
+
+    let (sky, _, ok) = scene.light_at(8, 66, 8);
+    assert!(
+        ok && sky == 7,
+        "saved section keeps its own value, got {sky}"
+    );
+    let (sky, _, ok) = scene.light_at(8, 97, 8);
+    assert!(
+        ok && sky == 15,
+        "open air above the platform is lit, got {sky}"
+    );
+    let (sky, _, ok) = scene.light_at(8, 85, 8);
+    // Under the 8x8 platform the sky light diffracts around the edges instead
+    // of staying full: clearly rebuilt (not black), but below open-air 15.
+    assert!(
+        ok && sky >= 7,
+        "an air section between others is lit, got {sky}"
+    );
+
+    let frame = render_frame(
+        "light_partial",
+        &scene,
+        &assets,
+        cam(8.0, 108.0, 8.0, 0.0, 89.0, 50.0, 64),
+    );
+    let c = frame.center();
+    assert!(
+        c[0] > 70.0,
+        "platform in a section without light data must not be black: {c:?}"
+    );
+}
+
+#[test]
+fn trusted_chunk_light_without_arrays_stays_dark() {
+    // `isLightOn` chunks omit empty arrays: a missing array means level 0, not "recompute".
+    let assets = fluid_assets();
+    let mut sec = TestSection::new(
+        4,
+        vec![("minecraft:air", &[] as Props), ("minecraft:stone", &[])],
+    );
+    sec.floor(0, 1);
+    sec.sky = Some(15);
+    let mut cave = TestSection::new(3, vec![("minecraft:stone", &[] as Props)]);
+    cave.blocks.clear();
+    let scene = load_test_world("light_trusted", &[sec, cave], Some(1), &assets);
+    assert_eq!(scene.light_at(8, 66, 8).0, 15);
+    let (sky, blk, _) = scene.light_at(8, 56, 8);
+    assert_eq!((sky, blk), (0, 0));
+}
+
+#[test]
+fn vanilla_light_emitters_use_their_luminance() {
+    use mc_render::assets::block_light_level;
+    use std::collections::BTreeMap;
+    let lvl = |name: &str, props: &[(&str, &str)]| {
+        let props: BTreeMap<String, String> = props
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        block_light_level(name, &props)
+    };
+    assert_eq!(lvl("torch", &[]), 14);
+    assert_eq!(lvl("wall_torch", &[]), 14);
+    assert_eq!(lvl("soul_torch", &[]), 10);
+    assert_eq!(lvl("lantern", &[("hanging", "true")]), 15);
+    assert_eq!(lvl("soul_lantern", &[]), 10);
+    assert_eq!(lvl("campfire", &[("lit", "true")]), 15);
+    assert_eq!(lvl("campfire", &[("lit", "false")]), 0);
+    assert_eq!(lvl("soul_campfire", &[("lit", "true")]), 10);
+    assert_eq!(lvl("candle", &[("lit", "true"), ("candles", "3")]), 9);
+    assert_eq!(lvl("redstone_torch", &[("lit", "true")]), 7);
+    assert_eq!(lvl("redstone_torch", &[("lit", "false")]), 0);
+    assert_eq!(lvl("redstone_lamp", &[("lit", "false")]), 0);
+    assert_eq!(lvl("furnace", &[("lit", "true")]), 13);
+    assert_eq!(lvl("magma_block", &[]), 3);
+    assert_eq!(
+        lvl("sea_pickle", &[("pickles", "2"), ("waterlogged", "true")]),
+        9
+    );
+    assert_eq!(
+        lvl("sea_pickle", &[("pickles", "2"), ("waterlogged", "false")]),
+        0
+    );
+    assert_eq!(lvl("respawn_anchor", &[("charges", "2")]), 7);
+    assert_eq!(lvl("large_amethyst_bud", &[]), 4);
+    assert_eq!(lvl("copper_bulb", &[("lit", "true")]), 15);
+    assert_eq!(lvl("exposed_copper_bulb", &[("lit", "true")]), 12);
+    assert_eq!(lvl("stone", &[]), 0);
+}
