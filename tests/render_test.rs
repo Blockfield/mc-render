@@ -1170,6 +1170,112 @@ fn textures_sample_nearest_texel() {
 }
 
 #[test]
+fn block_entity_atlases_replace_fallbacks_and_banner_patterns_change_pixels() {
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, rgb) in [
+        ("chest/normal", [170, 100, 20]),
+        ("bed/blue", [40, 80, 220]),
+        ("banner_base", [240; 3]),
+        ("banner/base", [255; 3]),
+        ("banner/stripe_center", [255; 3]),
+    ] {
+        zip.start_file(
+            format!("assets/minecraft/textures/entity/{name}.png"),
+            SimpleFileOptions::default(),
+        )
+        .unwrap();
+        zip.write_all(&make_solid_png(rgb[0], rgb[1], rgb[2], 255))
+            .unwrap();
+    }
+    let assets = AssetPack::from_bytes(zip.finish().unwrap().into_inner()).unwrap();
+    let path =
+        std::env::temp_dir().join(format!("mc_render_block_entities_{}", std::process::id()));
+    let region = path.join("region");
+    std::fs::create_dir_all(&region).unwrap();
+    let fixture = |entities: bool, pattern: bool| {
+        let blocks = [
+            ("chest", "chest", 4, 15, 8, ("facing", "south")),
+            ("blue_bed", "bed", 6, 15, 8, ("part", "foot")),
+            ("white_banner", "banner", 8, 15, 8, ("rotation", "0")),
+        ];
+        let mut nbt = Vec::new();
+        nbt_tag_header(&mut nbt, 10, "");
+        nbt_tag_header(&mut nbt, 9, "sections");
+        nbt.push(10);
+        nbt.extend_from_slice(&1i32.to_be_bytes());
+        nbt_tag_byte(&mut nbt, "Y", 0);
+        nbt_tag_header(&mut nbt, 10, "block_states");
+        nbt_tag_header(&mut nbt, 9, "palette");
+        nbt.push(10);
+        nbt.extend_from_slice(&4i32.to_be_bytes());
+        nbt_tag_string(&mut nbt, "Name", "minecraft:air");
+        nbt.push(0);
+        let mut words = [0u64; 256];
+        for (i, &(name, _, x, y, z, (key, value))) in blocks.iter().enumerate() {
+            nbt_tag_string(&mut nbt, "Name", &format!("minecraft:{name}"));
+            nbt_tag_header(&mut nbt, 10, "Properties");
+            nbt_tag_string(&mut nbt, key, value);
+            nbt.extend_from_slice(&[0, 0]);
+            words[y * 16 + z] |= (i as u64 + 1) << (x * 4);
+        }
+        nbt_tag_header(&mut nbt, 12, "data");
+        nbt.extend_from_slice(&256i32.to_be_bytes());
+        for word in words {
+            nbt.extend_from_slice(&word.to_be_bytes());
+        }
+        nbt.extend_from_slice(&[0, 0]);
+        if entities {
+            nbt_tag_header(&mut nbt, 9, "block_entities");
+            nbt.push(10);
+            nbt.extend_from_slice(&3i32.to_be_bytes());
+            for (_, kind, x, y, z, _) in blocks {
+                nbt_tag_string(&mut nbt, "id", &format!("minecraft:{kind}"));
+                for (key, value) in [("x", x), ("y", y), ("z", z)] {
+                    nbt_tag_int(&mut nbt, key, value as i32);
+                }
+                if pattern && kind == "banner" {
+                    nbt_tag_header(&mut nbt, 9, "patterns");
+                    nbt.push(10);
+                    nbt.extend_from_slice(&1i32.to_be_bytes());
+                    nbt_tag_string(&mut nbt, "pattern", "minecraft:stripe_center");
+                    nbt_tag_string(&mut nbt, "color", "red");
+                    nbt.push(0);
+                }
+                nbt.push(0);
+            }
+        }
+        nbt.push(0);
+        std::fs::write(region.join("r.0.0.mca"), make_single_chunk_mca(&nbt)).unwrap();
+        load_world(&path, Some(&assets)).unwrap()
+    };
+    let camera = Camera {
+        x: 6.5,
+        y: 17.0,
+        z: 14.0,
+        yaw: 180.0,
+        pitch: 10.0,
+        fov: 55.0,
+        width: 320,
+        height: 200,
+        night_vision: false,
+    };
+    let fallback = render_png(&fixture(false, false), Some(&assets), camera).unwrap();
+    let plain = fixture(true, false);
+    assert!(
+        plain.max_y >= 16,
+        "standing banner crosses the section boundary"
+    );
+    let plain = render_png(&plain, Some(&assets), camera).unwrap();
+    let patterned = render_png(&fixture(true, true), Some(&assets), camera).unwrap();
+    assert!(
+        fallback != plain,
+        "block-entity geometry must replace the fallback"
+    );
+    assert!(plain != patterned, "banner patterns must change pixels");
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
 fn sign_faces_render_their_own_four_lines() {
     let assets = AssetPack::from_bytes(build_display_assets_zip()).unwrap();
     let path = std::env::temp_dir().join(format!("mc_render_signs_{}", std::process::id()));

@@ -1,4 +1,5 @@
 pub mod assets;
+mod block_entity;
 mod decor;
 pub mod math;
 pub mod nbt;

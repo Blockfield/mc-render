@@ -413,7 +413,12 @@ impl AssetPack {
         }
         let decoded = self
             .read_file(&key)
-            .and_then(|raw| decode_png_raw(&raw, !path.starts_with("painting/")))
+            .and_then(|raw| {
+                decode_png_raw(
+                    &raw,
+                    !path.starts_with("painting/") && !path.starts_with("entity/"),
+                )
+            })
             .map(Arc::new);
         if let Ok(mut w) = self.tex_cache.write() {
             return w.entry(key).or_insert(decoded).clone();
