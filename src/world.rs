@@ -48,6 +48,7 @@ const LIGHT_DIRS: [(i32, i32, i32); 6] = [
 
 #[derive(Debug, Clone)]
 pub struct BlockDef {
+    pub id: String,
     pub name: String,
     pub model: Option<Arc<BakedModel>>,
     pub fallback_color: Texel,
@@ -282,6 +283,7 @@ pub struct WorldScene {
     /// `fusion:model` block states whose geometry could not be resolved.
     fusion_unresolved: usize,
     fusion_example: Option<String>,
+    beacons: Vec<(i32, i32, i32)>,
     display_references: usize,
     display_entities: usize,
     display_text_bytes: usize,
@@ -319,6 +321,7 @@ impl WorldScene {
         Self {
             entity_warnings: EntityWarnings::default(),
             defs: vec![BlockDef {
+                id: "minecraft:air".to_owned(),
                 name: "air".to_owned(),
                 model: None,
                 fallback_color: Texel::default(),
@@ -339,6 +342,7 @@ impl WorldScene {
             def_index: FxHashMap::default(),
             fusion_unresolved: 0,
             fusion_example: None,
+            beacons: Vec::new(),
             display_references: 0,
             display_entities: 0,
             display_text_bytes: 0,
@@ -495,7 +499,7 @@ impl WorldScene {
         assets: Option<&AssetPack>,
     ) -> u16 {
         let short = short_block_name(full_name);
-        if is_air_or_invisible(short) {
+        if matches!(short, "" | "air" | "cave_air" | "void_air") {
             return 0;
         }
         let key = canonical_block_key(full_name, props);
@@ -505,6 +509,18 @@ impl WorldScene {
         if self.defs.len() >= 65_535 {
             self.warn("scene block definition limit exceeded".to_owned());
             return 0;
+        }
+        // Invisible cells still matter to camera diagnostics and avoidSolid.
+        if is_air_or_invisible(short) {
+            let id = self.defs.len() as u16;
+            self.defs.push(BlockDef {
+                id: full_name.to_owned(),
+                name: short.to_owned(),
+                first_invisible: true,
+                ..self.defs[0].clone()
+            });
+            self.def_index.insert(key, id);
+            return id;
         }
         let model = assets.and_then(|ap| ap.resolve_model(full_name, props, &key));
         let variants = assets.and_then(|ap| ap.variant_models(full_name, props, &key));
@@ -581,6 +597,7 @@ impl WorldScene {
         .unwrap_or(0);
         let id = self.defs.len() as u16;
         self.defs.push(BlockDef {
+            id: full_name.to_owned(),
             name: short.to_owned(),
             model,
             fallback_color: fallback_color_for(short),
@@ -606,6 +623,18 @@ impl WorldScene {
 
     #[inline]
     pub fn block_id_at(&self, x: i32, y: i32, z: i32) -> u16 {
+        let id = self.camera_cell_at(x, y, z);
+        if id != 0
+            && self.defs[id as usize].first_invisible
+            && self.defs[id as usize].variants.is_none()
+        {
+            0
+        } else {
+            id
+        }
+    }
+
+    pub(crate) fn camera_cell_at(&self, x: i32, y: i32, z: i32) -> u16 {
         let cx = floor_div16(x);
         let cz = floor_div16(z);
         let Some(ch) = self.chunks.get(&(cx, cz)) else {
@@ -1416,6 +1445,10 @@ impl<'a> AnvilLoader<'a> {
         }
         if let Some(assets) = self.assets {
             self.scene.apply_biome_colormaps(assets);
+            // A base can cross a chunk boundary. Resolve it only after all terrain is loaded.
+            for (x, y, z) in std::mem::take(&mut self.scene.beacons) {
+                add_beam(&mut self.scene, assets, x, y, z);
+            }
         }
         self.scene.build_overhang_index();
         Ok(self.scene)
@@ -1644,7 +1677,6 @@ fn ingest_region_chunk(
                         invisible_lights[i] = lvl.min(15);
                         has_light_block = true;
                     }
-                    continue;
                 }
                 let id = scene.intern_def(&full_name, &props, assets);
                 pal_ids[i] = id;
@@ -1709,7 +1741,6 @@ fn ingest_region_chunk(
                     } else {
                         dropped_lights += 1;
                     }
-                    continue;
                 }
                 let id = pal_ids[pi];
                 if id == 0 {
@@ -1824,9 +1855,10 @@ fn ingest_block_entities(
         if !seen.insert((x, y, z)) {
             continue;
         }
-        // An unpowered beacon (no saved levels or no mineral pyramid in the
-        // current world) draws no beam: skipping it is correct, not silent.
-        if name == "beacon" && !beacon_beam_active(scene, x, y, z, tags) {
+        if name == "beacon" {
+            if scene.beacons.len() < MAX_DISPLAY_ENTITIES && (-64..320).contains(&y) {
+                scene.beacons.push((x, y, z));
+            }
             continue;
         }
         let mut props = props;
@@ -1884,42 +1916,72 @@ fn ingest_block_entities(
     }
 }
 
-/// A beacon draws its beam only when the saved levels are positive and the
-/// mineral pyramid underneath is still present in the world.
-fn beacon_beam_active(
-    scene: &WorldScene,
-    x: i32,
-    y: i32,
-    z: i32,
-    tags: &FxHashMap<String, NbtValue>,
-) -> bool {
-    let levels = tags
-        .get("levels")
-        .or_else(|| tags.get("Levels"))
-        .and_then(NbtValue::as_i32)
-        .unwrap_or(0)
-        .clamp(0, 4);
-    if levels <= 0 {
-        return false;
-    }
-    for layer in 1..=levels {
-        for dz in -layer..=layer {
-            for dx in -layer..=layer {
-                let id = scene.block_id_at(x + dx, y - layer, z + dz);
-                if !matches!(
-                    scene.defs[usize::from(id)].name.as_str(),
-                    "iron_block"
-                        | "gold_block"
-                        | "diamond_block"
-                        | "emerald_block"
-                        | "netherite_block"
-                ) {
-                    return false;
-                }
+// Workshop snapshots often store Levels=0 even while the server reports 1.
+fn add_beam(scene: &mut WorldScene, assets: &AssetPack, x: i32, y: i32, z: i32) {
+    let block = |x, y, z| &scene.defs[scene.block_id_at(x, y, z) as usize];
+    for dx in -1..=1 {
+        for dz in -1..=1 {
+            if !matches!(
+                block(x + dx, y - 1, z + dz).name.as_str(),
+                "iron_block" | "gold_block" | "emerald_block" | "diamond_block" | "netherite_block"
+            ) {
+                return;
             }
         }
     }
-    true
+    let mut color = [1.0; 3];
+    let mut filtered = false;
+    let mut start = y + 1;
+    let mut parts = Vec::new();
+    for h in y + 1..320 {
+        let def = block(x, h, z);
+        if let Some(dye) = def
+            .name
+            .strip_suffix("_stained_glass")
+            .or_else(|| def.name.strip_suffix("_stained_glass_pane"))
+        {
+            let rgb = dye_rgb(dye).map(|v| f32::from(v) / 255.0);
+            if h > start {
+                parts.push((start, h, color));
+            }
+            color = if filtered {
+                std::array::from_fn(|i| (color[i] + rgb[i]) * 0.5)
+            } else {
+                rgb
+            };
+            filtered = true;
+            start = h;
+        } else if (def.opaque && def.name != "bedrock") || def.name == "tinted_glass" {
+            return;
+        }
+    }
+    parts.push((start, 1024, color));
+    let Some(model) = block_entity::beam(assets, y, &parts) else {
+        scene.entity_warnings.unresolved_special_blocks += 1;
+        return;
+    };
+    let anchor = [x as f64, y as f64, z as f64];
+    if let Some(bounds) = push_display(
+        scene,
+        &Affine3x4::translation(anchor[0], anchor[1], anchor[2]),
+        Affine3x4::IDENTITY,
+        Affine3x4::IDENTITY,
+        Some(Arc::new(model)),
+        Texel::default(),
+        None,
+        0,
+        anchor,
+        f32::INFINITY,
+        0.,
+        0.,
+        false,
+    ) {
+        scene.update_bounds(
+            floor_div16(x),
+            floor_div16(bounds.max_y as i32),
+            floor_div16(z),
+        );
+    }
 }
 
 /// Fill the `piston_head` variant props for a moving piston: facing comes from

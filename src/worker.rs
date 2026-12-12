@@ -14,7 +14,7 @@ use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 
 use crate::assets::AssetPack;
-use crate::renderer::{Camera, CameraBasisEcho, render_png_with_overlay_warnings};
+use crate::renderer::{Camera, CameraBasisEcho, raster, render_png_with_overlay_warnings};
 use crate::sky::Environment;
 use crate::world::{EntityWarnings, SceneCache};
 
@@ -28,6 +28,9 @@ pub struct WorkerRequest {
     pub map_id: String,
     pub camera: Camera,
     pub env: Environment,
+    pub avoid_solid: bool,
+    pub raster: bool,
+    pub display_cull_distance: f64,
 }
 
 #[derive(Deserialize)]
@@ -42,6 +45,12 @@ struct RawRequest {
 
 #[derive(Deserialize)]
 struct RawCamera {
+    #[serde(default, rename = "avoidSolid")]
+    avoid_solid: bool,
+    #[serde(default)]
+    raster: bool,
+    #[serde(default, rename = "displayCullDistance")]
+    display_cull_distance: f64,
     #[serde(flatten)]
     camera: Camera,
     #[serde(flatten)]
@@ -56,6 +65,9 @@ impl From<RawRequest> for WorkerRequest {
             map_id: raw.map_id,
             camera: raw.camera.camera,
             env: raw.camera.env,
+            avoid_solid: raw.camera.avoid_solid,
+            raster: raw.camera.raster,
+            display_cull_distance: raw.camera.display_cull_distance.clamp(0., 256.),
         }
     }
 }
@@ -63,6 +75,12 @@ impl From<RawRequest> for WorkerRequest {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkerResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub camera_block: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adjusted_from: Option<[f64; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub renderer: Option<&'static str>,
     #[serde(skip_serializing_if = "EntityWarnings::is_empty")]
     pub entity_warnings: EntityWarnings,
     pub id: String,
@@ -84,8 +102,20 @@ pub fn handle_request(
     cache: &SceneCache,
     assets: Option<&AssetPack>,
 ) -> WorkerResponse {
+    render_request(req, cache, assets, &mut raster::Cache::default())
+}
+
+fn render_request(
+    req: &WorkerRequest,
+    cache: &SceneCache,
+    assets: Option<&AssetPack>,
+    raster: &mut raster::Cache,
+) -> WorkerResponse {
     if req.package_path.trim().is_empty() {
         return WorkerResponse {
+            camera_block: None,
+            adjusted_from: None,
+            renderer: None,
             entity_warnings: EntityWarnings::default(),
             id: req.id.clone(),
             ok: false,
@@ -99,10 +129,37 @@ pub fn handle_request(
     let path = Path::new(&req.package_path);
     // Echo the normalized camera and basis so callers reconstruct pixel rays
     // from exactly what was rendered (clamped width/height/FOV/pitch).
-    let (cam, basis) = req.camera.basis_echo();
+    let mut cam = req.camera.normalized();
+    let mut adjusted_from = None;
+    let mut camera_block = None;
+    let mut renderer = "ray";
     match cache.get(path, assets).and_then(|scene| {
-        let (png, overlay_layers_dropped) =
-            render_png_with_overlay_warnings(&scene, assets, cam, req.env)?;
+        let cell = |y: f64| {
+            scene.camera_cell_at(cam.x.floor() as i32, y.floor() as i32, cam.z.floor() as i32)
+        };
+        if req.avoid_solid
+            && cell(cam.y) != 0
+            && let Some(y) = (1..=384).map(|i| cam.y + i as f64).find(|&y| cell(y) == 0)
+        {
+            adjusted_from = Some([cam.x, cam.y, cam.z]);
+            cam.y = y;
+        }
+        camera_block = Some(scene.defs[cell(cam.y) as usize].id.clone());
+        let (png, overlay_layers_dropped) = if req.raster
+            && let Some(result) =
+                raster.render(&scene, assets, cam, req.env, req.display_cull_distance)
+        {
+            renderer = "raster";
+            (result?, 0)
+        } else {
+            render_png_with_overlay_warnings(
+                &scene,
+                assets,
+                cam,
+                req.env,
+                req.display_cull_distance,
+            )?
+        };
         let entity_warnings = EntityWarnings {
             overlay_layers_dropped,
             ..scene.entity_warnings
@@ -116,10 +173,16 @@ pub fn handle_request(
             png_base64: Some(STANDARD.encode(png)),
             error: None,
             camera: Some(cam),
-            camera_basis: Some(basis),
+            camera_basis: Some(cam.basis_echo().1),
+            camera_block,
+            adjusted_from,
+            renderer: Some(renderer),
             warnings,
         },
         Err(err) => WorkerResponse {
+            camera_block: None,
+            adjusted_from: None,
+            renderer: None,
             entity_warnings: EntityWarnings::default(),
             id: req.id.clone(),
             ok: false,
@@ -139,6 +202,7 @@ pub fn run_stdio_loop<R: BufRead, W: Write>(
     assets: Option<&AssetPack>,
 ) -> std::io::Result<()> {
     let cache = SceneCache::default();
+    let mut raster = raster::Cache::default();
     for line in reader.lines() {
         let line = line?;
         let trimmed = line.trim();
@@ -146,8 +210,11 @@ pub fn run_stdio_loop<R: BufRead, W: Write>(
             continue;
         }
         let resp = match serde_json::from_str::<WorkerRequest>(trimmed) {
-            Ok(req) => handle_request(&req, &cache, assets),
+            Ok(req) => render_request(&req, &cache, assets, &mut raster),
             Err(err) => WorkerResponse {
+                camera_block: None,
+                adjusted_from: None,
+                renderer: None,
                 entity_warnings: EntityWarnings::default(),
                 id: String::new(),
                 ok: false,

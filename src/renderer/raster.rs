@@ -1,0 +1,454 @@
+//! Cached block faces for interactive worker shots. Keep the ray path for
+//! scenes whose geometry cannot be represented by this mesh.
+use super::*;
+use std::sync::{Arc, Weak};
+
+type Point = [f32; 3];
+struct Face {
+    corners: [Point; 4],
+    uv: [[f32; 2]; 4],
+    normal: Point,
+    color: Point,
+    tex: Arc<TexImage>,
+    translucent: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct Cache {
+    scene: Weak<WorldScene>,
+    lighting: (Environment, bool),
+    mesh: Option<Vec<Face>>,
+}
+
+const MAX_FACES: usize = 700_000;
+
+struct Builder<'a> {
+    world: &'a WorldScene,
+    lut: &'a [[Rgb; 16]; 16],
+    faces: Vec<Face>,
+}
+
+impl Builder<'_> {
+    fn terrain(mut self) -> Option<Vec<Face>> {
+        for (&(cx, cz), chunk) in &self.world.chunks {
+            for (&sy, sec) in &chunk.sections {
+                if sec.blocks.is_none() && sec.uniform == 0 {
+                    continue;
+                }
+                for i in 0..4096 {
+                    let id = sec.block_at(i & 15, i >> 8, (i >> 4) & 15);
+                    if id == 0 {
+                        continue;
+                    }
+                    let x = cx * 16 + (i & 15) as i32;
+                    let y = sy * 16 + (i >> 8) as i32;
+                    let z = cz * 16 + ((i >> 4) & 15) as i32;
+                    if chunk.replaced_blocks.contains(&(x, y, z)) {
+                        continue;
+                    }
+                    let def = &self.world.defs[id as usize];
+                    if def.fluid.is_some() {
+                        return None;
+                    }
+                    let model = def.model_at(x, y, z);
+                    if model.is_none() && def.first_invisible {
+                        continue;
+                    }
+                    let mut mask = block_cull_mask(self.world, def, model, x, y, z, id);
+                    // Cull interior leaf faces so a forest fits the mesh budget.
+                    if crate::assets::is_leaves_name(&def.name) {
+                        mask |= compute_cull_mask(self.world, x, y, z, id, false) as u16;
+                    }
+                    if mask & 63 == 63 || mask >> 6 == 63 {
+                        continue;
+                    }
+                    self.model(
+                        model?,
+                        Affine3x4::translation(x as f64, y as f64, z as f64),
+                        [x, y, z],
+                        mask,
+                        None,
+                    )?;
+                }
+            }
+        }
+        Some(self.faces)
+    }
+
+    fn display(&mut self, de: &DisplayEntity, cam: Camera, distance: f64) -> Option<()> {
+        if !in_view_range(de, cam.x, cam.y, cam.z, distance) {
+            return Some(());
+        }
+        let inv = billboard_matrices(de, (cam.yaw, cam.pitch)).map_or(de.inv_mat, |m| m.0);
+        self.model(
+            de.model.as_ref()?,
+            inv.invert()?,
+            de.anchor.map(|v| v.floor() as i32),
+            0,
+            Some(de),
+        )
+    }
+
+    fn model(
+        &mut self,
+        model: &BakedModel,
+        transform: Affine3x4,
+        [x, y, z]: [i32; 3],
+        mask: u16,
+        entity: Option<&DisplayEntity>,
+    ) -> Option<()> {
+        if !model.tris.is_empty() {
+            return None;
+        }
+        for el in &model.elements {
+            let pose = if el.has_rot {
+                transform.mul(&el.inv_mat.invert()?)
+            } else {
+                transform
+            };
+            let normals = Affine3x4::normal_matrix_from_inverse(&pose.invert()?);
+            let b = &el.box_aabb;
+            let min = [b.min_x, b.min_y, b.min_z];
+            let max = [b.max_x, b.max_y, b.max_z];
+            for (fi, f) in el.faces.iter().enumerate() {
+                if !f.present || face_culled(f, mask) || (!el.has_rot && mask & (1 << fi) != 0) {
+                    continue;
+                }
+                let Some(tex) = &f.tex else {
+                    continue;
+                };
+                if self.faces.len() >= MAX_FACES {
+                    return None;
+                }
+                let axis = [1, 2, 0][fi / 2];
+                let mut n = [0.; 3];
+                n[axis] = if fi % 2 == 0 { -1. } else { 1. };
+                let (nx, ny, nz) = normals.apply_normal(n[0], n[1], n[2]);
+                let (in_x, in_y, in_z) = dominant_axis_normal(nx, ny, nz);
+                let mut uv = [[0.; 2]; 4];
+                let corners = std::array::from_fn(|i| {
+                    let mut p = min;
+                    if fi % 2 == 1 {
+                        p[axis] = max[axis];
+                    }
+                    for a in 1..=2 {
+                        if if a == 1 { i == 1 || i == 2 } else { i >= 2 } {
+                            let j = (axis + a) % 3;
+                            p[j] = max[j];
+                        }
+                    }
+                    uv[i] = f.uv_at(fi, p[0], p[1], p[2], b);
+                    let (a, b, c) = pose.apply_point(p[0], p[1], p[2]);
+                    [a as f32, b as f32, c as f32]
+                });
+                let hit = ModelHit {
+                    nx,
+                    ny,
+                    nz,
+                    in_x,
+                    in_y,
+                    in_z,
+                    shade: f.shade,
+                    entity_light: entity.is_some() && f.shade,
+                    emissive: f.emissive,
+                    tint_kind: f.tint_kind,
+                    sample: Texel {
+                        r: 255,
+                        g: 255,
+                        b: 255,
+                        a: 255,
+                    },
+                    u: 0.5,
+                    v: 0.5,
+                    ..Default::default()
+                };
+                let center = |j: usize| f64::from(corners[0][j] + corners[2][j]) * 0.5;
+                let lit = shade_hit(
+                    self.world,
+                    self.lut,
+                    x,
+                    y,
+                    z,
+                    &hit,
+                    model.full_opaque && entity.is_none(),
+                    entity.and_then(|e| e.brightness_override),
+                    entity.map(|e| e.anchor),
+                    center(0),
+                    center(1),
+                    center(2),
+                    Rgb::default(),
+                );
+                let mut color = [lit.r, lit.g, lit.b];
+                for (i, c) in color.iter_mut().enumerate() {
+                    if !f.tint_kind.is_dynamic() {
+                        *c *= f.tint[i];
+                    }
+                    if let Some((idx, tint)) = entity.and_then(|e| e.item_tint)
+                        && f.tint_index == Some(idx)
+                    {
+                        *c *= tint[i] as f32 / 255.;
+                    }
+                }
+                self.faces.push(Face {
+                    corners,
+                    uv,
+                    normal: [nx as f32, ny as f32, nz as f32],
+                    color,
+                    tex: tex.clone(),
+                    translucent: f.translucent,
+                });
+            }
+        }
+        Some(())
+    }
+}
+
+// View space before clipping. After projection z, u and v hold 1/z, u/z and v/z.
+#[derive(Clone, Copy, Default)]
+struct Vertex {
+    x: f32,
+    y: f32,
+    z: f32,
+    u: f32,
+    v: f32,
+}
+impl Vertex {
+    fn mix(self, b: Self, t: f32) -> Self {
+        Self {
+            x: self.x + (b.x - self.x) * t,
+            y: self.y + (b.y - self.y) * t,
+            z: self.z + (b.z - self.z) * t,
+            u: self.u + (b.u - self.u) * t,
+            v: self.v + (b.v - self.v) * t,
+        }
+    }
+}
+
+struct Frame<'a> {
+    basis: CameraBasisEcho,
+    sky: &'a SkyCtx<'a>,
+    pixels: Vec<Rgb>,
+    depth: Vec<f32>,
+}
+
+impl Frame<'_> {
+    fn draw(&mut self, faces: &[Face], extra: &[Face], overlay: bool, cb: &CamBasis) {
+        let mut alpha = Vec::new();
+        for face in faces.iter().chain(extra) {
+            let v = face.corners[0];
+            let eye = self.basis.eye;
+            let diff = |i: usize| eye[i] as f32 - v[i];
+            if diff(0) * face.normal[0] + diff(1) * face.normal[1] + diff(2) * face.normal[2] <= 0.
+            {
+                continue;
+            }
+            if face.translucent || overlay {
+                alpha.push((
+                    diff(0) * diff(0) + diff(1) * diff(1) + diff(2) * diff(2),
+                    face,
+                ));
+            } else {
+                self.paint(face, false);
+            }
+        }
+        if !overlay {
+            let w = self.basis.width as usize;
+            let h = self.basis.height as usize;
+            for (y, row) in self.pixels.chunks_exact_mut(w).enumerate() {
+                for (x, c) in row.iter_mut().enumerate() {
+                    if self.depth[y * w + x] != 0. {
+                        continue;
+                    }
+                    let (dx, dy, dz) = cb.ray_dir(
+                        (x as f64 + 0.5) * 2. / w as f64 - 1.,
+                        1. - (y as f64 + 0.5) * 2. / h as f64,
+                    );
+                    *c = eval_sky(self.sky, cb.ox, cb.oy, cb.oz, dx, dy, dz);
+                }
+            }
+        }
+        alpha.sort_by(|a, b| b.0.total_cmp(&a.0));
+        for (_, face) in alpha {
+            self.paint(face, overlay);
+        }
+    }
+
+    fn paint(&mut self, f: &Face, overlay: bool) {
+        let b = &self.basis;
+        let mut points = [Vertex::default(); 7];
+        let mut len = 0;
+        let view = |i: usize| {
+            let p = f.corners[i];
+            let dot = |a: [f64; 3]| {
+                (p[0] as f64 - b.eye[0]) * a[0]
+                    + (p[1] as f64 - b.eye[1]) * a[1]
+                    + (p[2] as f64 - b.eye[2]) * a[2]
+            };
+            Vertex {
+                x: (dot(b.right) / b.half_w) as f32,
+                y: (-dot(b.up) / b.half_h) as f32,
+                z: dot(b.forward) as f32,
+                u: f.uv[i][0],
+                v: f.uv[i][1],
+            }
+        };
+        let mut prev = view(3);
+        const NEAR: f32 = 0.05;
+        for i in 0..4 {
+            let p = view(i);
+            if (prev.z < NEAR) != (p.z < NEAR) {
+                points[len] = prev.mix(p, (NEAR - prev.z) / (p.z - prev.z));
+                len += 1;
+            }
+            if p.z >= NEAR {
+                points[len] = p;
+                len += 1;
+            }
+            prev = p;
+        }
+        if len < 3 {
+            return;
+        }
+        let w = b.width as usize;
+        let h = b.height as usize;
+        let mut min_y = h;
+        let mut max_y = 0;
+        let mut outside = 3;
+        for p in &mut points[..len] {
+            p.z = 1. / p.z;
+            p.x = (1. + p.x * p.z) * (w as f32 * 0.5);
+            p.y = (1. + p.y * p.z) * (h as f32 * 0.5);
+            p.u *= p.z;
+            p.v *= p.z;
+            if p.x > 0. {
+                outside &= !1;
+            }
+            if p.x < w as f32 {
+                outside &= !2;
+            }
+            min_y = min_y.min((p.y - 0.5).ceil() as usize);
+            max_y = max_y.max((p.y - 0.5).ceil() as usize);
+        }
+        if outside != 0 {
+            return;
+        }
+        points[len] = points[0];
+        for y in min_y..max_y.min(h) {
+            let py = y as f32 + 0.5;
+            let mut left = Vertex {
+                x: f32::INFINITY,
+                ..Default::default()
+            };
+            let mut right = Vertex {
+                x: f32::NEG_INFINITY,
+                ..Default::default()
+            };
+            for edge in points[..=len].windows(2) {
+                let (a, b) = (edge[0], edge[1]);
+                if (a.y > py) == (b.y > py) {
+                    continue;
+                }
+                let p = a.mix(b, (py - a.y) / (b.y - a.y));
+                if p.x < left.x {
+                    left = p;
+                }
+                if p.x > right.x {
+                    right = p;
+                }
+            }
+            let inv = 1. / (right.x - left.x);
+            for x in (left.x - 0.5).ceil() as usize..w.min((right.x - 0.5).ceil() as usize) {
+                let idx = y * w + x;
+                let p = left.mix(right, (x as f32 + 0.5 - left.x) * inv);
+                if !overlay && p.z < self.depth[idx] {
+                    continue;
+                }
+                let d = 1. / p.z;
+                let tex = f.tex.sample(p.u * d, p.v * d);
+                if tex.a == 0 || (!f.translucent && tex.a <= 12) {
+                    continue;
+                }
+                let c = Rgb::new(
+                    f.color[0] * tex.r as f32 / 255.,
+                    f.color[1] * tex.g as f32 / 255.,
+                    f.color[2] * tex.b as f32 / 255.,
+                );
+                let c = apply_fog(c, self.sky.sky.horizon, d as f64);
+                if f.translucent && tex.a < 255 {
+                    self.pixels[idx] = self.pixels[idx].lerp(c, tex.a as f32 / 255.);
+                } else {
+                    self.pixels[idx] = c;
+                    if !overlay {
+                        self.depth[idx] = p.z;
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Cache {
+    pub(crate) fn render(
+        &mut self,
+        scene: &Arc<WorldScene>,
+        assets: Option<&AssetPack>,
+        cam: Camera,
+        env: Environment,
+        distance: f64,
+    ) -> Option<Result<Vec<u8>, String>> {
+        let sky = SkyCtx {
+            distance,
+            clouds: assets.and_then(|a| a.clouds.as_ref()),
+            sky: env.sky(),
+        };
+        let lut = if cam.night_vision {
+            minecraft_night_vision_lightmap()
+        } else {
+            &build_lightmap(&sky.sky)
+        };
+        let builder = || Builder {
+            world: scene,
+            lut,
+            faces: Vec::new(),
+        };
+        if self.scene.as_ptr() != Arc::as_ptr(scene) || self.lighting != (env, cam.night_vision) {
+            self.scene = Arc::downgrade(scene);
+            self.lighting = (env, cam.night_vision);
+            self.mesh = None;
+            self.mesh = builder().terrain();
+        }
+        let mesh = self.mesh.as_ref()?;
+        let mut entities = builder();
+        for (&key, ch) in &scene.chunks {
+            for de in &ch.displays {
+                if key
+                    == (
+                        floor_div16(de.bounds.min_x.floor() as i32),
+                        floor_div16(de.bounds.min_z.floor() as i32),
+                    )
+                {
+                    entities.display(de, cam, distance)?;
+                }
+            }
+        }
+        let mut overlays = builder();
+        for de in &scene.overlays {
+            overlays.display(de, cam, distance)?;
+        }
+        let (w, h) = (cam.width as usize, cam.height as usize);
+        let cb = CamBasis::from_camera(cam);
+        let mut frame = Frame {
+            basis: cb.echo(cam),
+            sky: &sky,
+            pixels: vec![Rgb::default(); w * h],
+            depth: vec![0.; w * h],
+        };
+        frame.draw(mesh, &entities.faces, false, &cb);
+        frame.draw(&overlays.faces, &[], true, &cb);
+        let mut buf = Vec::with_capacity(w * h * 3);
+        for c in frame.pixels {
+            buf.extend_from_slice(&[to_u8(c.r), to_u8(c.g), to_u8(c.b)]);
+        }
+        Some(encode_png(cam, &buf))
+    }
+}

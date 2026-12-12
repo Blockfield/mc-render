@@ -57,3 +57,17 @@ mc-render render \
 ## License
 
 MIT
+
+### Interactive worker shots
+
+Set `camera.raster` to true to reuse a software mesh across shots of the same
+scene and lighting. The worker returns `renderer` (`raster` or `ray`). Raster
+uses one lighting sample per face and no supersampling. Unsupported geometry
+(including fluids and OBJ meshes) and scenes over 700,000 terrain faces use
+the ray path. The default remains ray tracing.
+
+`cameraBlock` identifies the cell at the rendered eye. With `camera.avoidSolid`
+the worker searches up to 384 cells upwards for air, preserving the fractional
+eye height and angles, and reports the original xyz as `adjustedFrom` on a move.
+`camera.displayCullDistance` sets a minimum display visibility distance in
+blocks (0–256). Zero preserves the display's own range.

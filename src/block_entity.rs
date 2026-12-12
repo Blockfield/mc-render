@@ -385,12 +385,6 @@ pub(crate) fn bake(
             }
             false
         }
-        "beacon" => {
-            // The glass casing is the block model; the beam is extra geometry.
-            // The caller only bakes active beacons (saved levels plus pyramid).
-            elements = beam(assets)?;
-            false
-        }
         "conduit" => {
             elements = conduit_shell(assets)?;
             false
@@ -411,22 +405,23 @@ pub(crate) fn bake(
     if elements.is_empty() {
         return None;
     }
-    Some((
-        BakedModel {
-            elements,
-            tris: Vec::new(),
-            invisible: false,
-            full_opaque: false,
-            is_full_cube: false,
-            transparent: false,
-            is_water: false,
-            cull_same_neighbor: false,
-            cullface_dirs: 0,
-            fusion_unresolved: false,
-            light_level: 0,
-        },
-        replace,
-    ))
+    Some((special_model(elements), replace))
+}
+
+fn special_model(elements: Vec<BakedElement>) -> BakedModel {
+    BakedModel {
+        elements,
+        tris: Vec::new(),
+        invisible: false,
+        full_opaque: false,
+        is_full_cube: false,
+        transparent: false,
+        is_water: false,
+        cull_same_neighbor: false,
+        cullface_dirs: 0,
+        fusion_unresolved: false,
+        light_level: 0,
+    }
 }
 
 struct Atlas {
@@ -787,24 +782,31 @@ fn book(assets: &AssetPack, yaw: f64) -> Option<Vec<BakedElement>> {
     ])
 }
 
-/// Static beacon beam: a translucent emissive column above the block. The
-/// caller only bakes active beacons (saved levels plus pyramid), so no beam
-/// here always means a missing texture.
-fn beam(assets: &AssetPack) -> Option<Vec<BakedElement>> {
-    let atlas = Atlas::load(assets, "beacon_beam", [16.0, 16.0])?;
-    // Vanilla beams reach the sky; the snapshot caps the column at 64 blocks.
-    let mut part = atlas.part(
-        [6.5, 16.0, 6.5],
-        [3.0, 1024.0, 3.0],
-        [0.0, 0.0],
-        Affine3x4::IDENTITY,
-    );
-    for face in &mut part.faces {
-        face.translucent = true;
-        face.emissive = true;
-        face.shade = false;
-    }
-    Some(vec![part])
+pub(crate) fn beam(
+    assets: &AssetPack,
+    y: i32,
+    sections: &[(i32, i32, [f32; 3])],
+) -> Option<BakedModel> {
+    let atlas = Atlas::load(assets, "beacon_beam", [16., 16.])?;
+    let elements = sections
+        .iter()
+        .map(|&(lo, hi, tint)| {
+            let mut part = atlas.part(
+                [6.5, f64::from(lo - y) * 16., 6.5],
+                [3., f64::from(hi - lo) * 16., 3.],
+                [0., 0.],
+                Affine3x4::IDENTITY,
+            );
+            for face in &mut part.faces {
+                face.translucent = true;
+                face.emissive = true;
+                face.shade = false;
+                face.tint = tint;
+            }
+            part
+        })
+        .collect();
+    Some(special_model(elements))
 }
 
 /// Static conduit shell: the outer cage plus the core. Box UVs are approximate
