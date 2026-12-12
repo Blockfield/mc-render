@@ -5490,7 +5490,15 @@ fn panorama_covers_all_axes_and_wraps_behind_the_camera() {
     }
     let path = write_region_zip("sphere", &chunk_nbt(&[sec], None));
     let shot = |raster| serde_json::json!({"id":"sphere","packagePath":path,"camera":{"x":8.5,"y":72.5,"z":8.5,"panorama":true,"raster":raster,"width":321,"height":123,"pitch":42}});
-    let lines = run_worker(&[shot(true), shot(false)], &assets);
+    let mut night = shot(true);
+    night["camera"]["nightVision"] = serde_json::json!(true);
+    let lines = run_worker(
+        &[shot(true), shot(true), night, shot(true), shot(false)],
+        &assets,
+    );
+    assert_eq!(lines[0]["renderer"], "raster");
+    assert_eq!(lines[0]["pngBase64"], lines[1]["pngBase64"]);
+    assert_eq!(lines[0]["pngBase64"], lines[3]["pngBase64"]);
     std::fs::remove_file(path).unwrap();
     for line in lines {
         assert_eq!(line["projection"], "equirectangular");

@@ -1,14 +1,47 @@
 //! Cached block faces for interactive worker shots. Keep the ray path for
 //! scenes whose geometry cannot be represented by this mesh.
 use super::*;
+use std::cell::Cell;
 use std::sync::{Arc, Weak};
 
 type Point = [f32; 3];
+
+#[derive(Clone, Copy)]
+enum Color {
+    Lit(Point),
+    // Compute terrain AO only once a texel passes clipping, depth and alpha tests.
+    Pending {
+        block: [i32; 3],
+        normal: [i8; 3],
+        shade: bool,
+        tint: TintKind,
+    },
+}
+
+fn face_hit([in_x, in_y, in_z]: [i32; 3], shade: bool, tint_kind: TintKind) -> ModelHit {
+    ModelHit {
+        in_x,
+        in_y,
+        in_z,
+        shade,
+        tint_kind,
+        sample: Texel {
+            r: 255,
+            g: 255,
+            b: 255,
+            a: 255,
+        },
+        u: 0.5,
+        v: 0.5,
+        ..Default::default()
+    }
+}
+
 struct Face {
     corners: [Point; 4],
     uv: [[f32; 2]; 4],
     normal: Point,
-    color: Point,
+    color: Cell<Color>,
     tex: Arc<TexImage>,
     translucent: bool,
 }
@@ -54,7 +87,28 @@ impl Builder<'_> {
                     if model.is_none() && def.first_invisible {
                         continue;
                     }
-                    let mut mask = block_cull_mask(self.world, def, model, x, y, z, id);
+                    // Inside a section all six neighbours are direct array reads.
+                    let mut mask = if !def.cull_same_neighbor
+                        && chunk.replaced_blocks.is_empty()
+                        && model.is_some_and(|m| m.cullface_dirs == 63)
+                        && [i & 15, i >> 8, (i >> 4) & 15]
+                            .into_iter()
+                            .all(|v| (1..15).contains(&v))
+                    {
+                        let mut bits = 0;
+                        for (bit, j) in [i - 256, i + 256, i - 16, i + 16, i - 1, i + 1]
+                            .into_iter()
+                            .enumerate()
+                        {
+                            let neighbour = sec.block_at(j & 15, j >> 8, (j >> 4) & 15);
+                            if neighbour != 0 && self.world.defs[neighbour as usize].opaque {
+                                bits |= 1 << (bit + 6);
+                            }
+                        }
+                        bits
+                    } else {
+                        block_cull_mask(self.world, def, model, x, y, z, id)
+                    };
                     // Cull interior leaf faces so a forest fits the mesh budget.
                     if crate::assets::is_leaves_name(&def.name) {
                         mask |= compute_cull_mask(self.world, x, y, z, id, false) as u16;
@@ -141,59 +195,60 @@ impl Builder<'_> {
                     let (a, b, c) = pose.apply_point(p[0], p[1], p[2]);
                     [a as f32, b as f32, c as f32]
                 });
-                let hit = ModelHit {
-                    nx,
-                    ny,
-                    nz,
-                    in_x,
-                    in_y,
-                    in_z,
-                    shade: f.shade,
-                    entity_light: entity.is_some() && f.shade,
-                    emissive: f.emissive,
-                    tint_kind: f.tint_kind,
-                    sample: Texel {
-                        r: 255,
-                        g: 255,
-                        b: 255,
-                        a: 255,
-                    },
-                    u: 0.5,
-                    v: 0.5,
-                    ..Default::default()
+                let color = if model.full_opaque
+                    && entity.is_none()
+                    && !f.emissive
+                    && (f.tint_kind.is_dynamic() || f.tint == [1.; 3])
+                {
+                    Color::Pending {
+                        block: [x, y, z],
+                        normal: [in_x as i8, in_y as i8, in_z as i8],
+                        shade: f.shade,
+                        tint: f.tint_kind,
+                    }
+                } else {
+                    let hit = ModelHit {
+                        nx,
+                        ny,
+                        nz,
+                        entity_light: entity.is_some() && f.shade,
+                        emissive: f.emissive,
+                        ..face_hit([in_x, in_y, in_z], f.shade, f.tint_kind)
+                    };
+                    let center = |j: usize| f64::from(corners[0][j] + corners[2][j]) * 0.5;
+                    let lit = shade_hit(
+                        self.world,
+                        self.lut,
+                        x,
+                        y,
+                        z,
+                        &hit,
+                        model.full_opaque && entity.is_none(),
+                        entity.and_then(|e| e.brightness_override),
+                        entity.map(|e| e.anchor),
+                        center(0),
+                        center(1),
+                        center(2),
+                        Rgb::default(),
+                    );
+                    let mut color = [lit.r, lit.g, lit.b];
+                    for (i, c) in color.iter_mut().enumerate() {
+                        if !f.tint_kind.is_dynamic() {
+                            *c *= f.tint[i];
+                        }
+                        if let Some((idx, tint)) = entity.and_then(|e| e.item_tint)
+                            && f.tint_index == Some(idx)
+                        {
+                            *c *= tint[i] as f32 / 255.;
+                        }
+                    }
+                    Color::Lit(color)
                 };
-                let center = |j: usize| f64::from(corners[0][j] + corners[2][j]) * 0.5;
-                let lit = shade_hit(
-                    self.world,
-                    self.lut,
-                    x,
-                    y,
-                    z,
-                    &hit,
-                    model.full_opaque && entity.is_none(),
-                    entity.and_then(|e| e.brightness_override),
-                    entity.map(|e| e.anchor),
-                    center(0),
-                    center(1),
-                    center(2),
-                    Rgb::default(),
-                );
-                let mut color = [lit.r, lit.g, lit.b];
-                for (i, c) in color.iter_mut().enumerate() {
-                    if !f.tint_kind.is_dynamic() {
-                        *c *= f.tint[i];
-                    }
-                    if let Some((idx, tint)) = entity.and_then(|e| e.item_tint)
-                        && f.tint_index == Some(idx)
-                    {
-                        *c *= tint[i] as f32 / 255.;
-                    }
-                }
                 self.faces.push(Face {
                     corners,
                     uv,
                     normal: [nx as f32, ny as f32, nz as f32],
-                    color,
+                    color: Cell::new(color),
                     tex: tex.clone(),
                     translucent: f.translucent,
                 });
@@ -225,6 +280,8 @@ impl Vertex {
 }
 
 struct Frame<'a> {
+    world: &'a WorldScene,
+    lut: &'a [[Rgb; 16]; 16],
     basis: CameraBasisEcho,
     sky: &'a SkyCtx<'a>,
     pixels: Vec<Rgb>,
@@ -232,6 +289,38 @@ struct Frame<'a> {
 }
 
 impl Frame<'_> {
+    fn color(&self, face: &Face) -> Point {
+        match face.color.get() {
+            Color::Lit(color) => color,
+            Color::Pending {
+                block: [x, y, z],
+                normal: [nx, ny, nz],
+                shade,
+                tint,
+            } => {
+                let hit = face_hit([nx.into(), ny.into(), nz.into()], shade, tint);
+                let lit = shade_hit(
+                    self.world,
+                    self.lut,
+                    x,
+                    y,
+                    z,
+                    &hit,
+                    true,
+                    None,
+                    None,
+                    0.,
+                    0.,
+                    0.,
+                    Rgb::default(),
+                );
+                let c = [lit.r, lit.g, lit.b];
+                face.color.set(Color::Lit(c));
+                c
+            }
+        }
+    }
+
     fn draw(&mut self, faces: &[Face], extra: &[Face], overlay: bool, cb: &CamBasis) {
         let mut alpha = Vec::new();
         for face in faces.iter().chain(extra) {
@@ -368,10 +457,11 @@ impl Frame<'_> {
                 if tex.a == 0 || (!f.translucent && tex.a <= 12) {
                     continue;
                 }
+                let color = self.color(f);
                 let c = Rgb::new(
-                    f.color[0] * tex.r as f32 / 255.,
-                    f.color[1] * tex.g as f32 / 255.,
-                    f.color[2] * tex.b as f32 / 255.,
+                    color[0] * tex.r as f32 / 255.,
+                    color[1] * tex.g as f32 / 255.,
+                    color[2] * tex.b as f32 / 255.,
                 );
                 let c = apply_fog(c, self.sky.sky.horizon, d as f64);
                 if f.translucent && tex.a < 255 {
@@ -440,6 +530,8 @@ impl Cache {
             let (w, h) = (cam.width as usize, cam.height as usize);
             let cb = CamBasis::from_camera(cam);
             let mut frame = Frame {
+                world: scene,
+                lut,
                 basis: cb.echo(cam),
                 sky: &sky,
                 pixels: vec![Rgb::default(); w * h],
