@@ -1673,6 +1673,14 @@ fn intersect_baked_model(
         };
     }
 
+    // DDA accumulates cell crossings by addition. A model face on the same
+    // boundary is computed by multiplication and can fall a few ulps before
+    // the cell entry. Keep the tolerance below the cutout advance (1e-4).
+    let t_min = if fast_cube {
+        (t_min - 1e-8).max(0.0)
+    } else {
+        t_min
+    };
     let mut best = ModelHit {
         t: t_max + 1.0,
         ..Default::default()

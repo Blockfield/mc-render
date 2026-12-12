@@ -78,7 +78,7 @@ fn build_test_assets_zip() -> Vec<u8> {
                     "from":[0,0,0],"to":[16,8,16],
                     "faces":{
                         "down":{"texture":"#all"},"up":{"texture":"#all"},
-                        "north":{"texture":"#all"},"south":{"texture":"#all"},
+                        "north":{"texture":"#all"},"south":{"texture":"#all","cullface":"south"},
                         "west":{"texture":"#all"},"east":{"texture":"#all"}
                     }
                 }]
@@ -2538,6 +2538,39 @@ fn water_beside_a_stacked_column_reaches_the_full_shared_edge() {
     // Just inside the shallow cell, the slope starts at y=66 and descends east.
     assert_eq!(frame.blue_pixels(74, 55, 78, 60), 20);
     assert_eq!(frame.blue_pixels(110, 55, 114, 60), 0);
+}
+
+#[test]
+fn ray_slab_front_hides_the_backdrop_after_crossing_air_cells() {
+    let assets = AssetPack::from_bytes(build_test_assets_zip()).unwrap();
+    let mut sec = TestSection::new(
+        4,
+        vec![
+            ("minecraft:air", &[]),
+            ("minecraft:oak_slab", &[("type", "bottom")]),
+            ("minecraft:red_concrete", &[]),
+        ],
+    );
+    for x in 0..16 {
+        sec.set(x, 2, 13, 1);
+        sec.set(x, 2, 14, 2);
+    }
+    let scene = load_test_world("slab_front", &[sec], None, &assets);
+    let frame = render_frame(
+        "slab_front",
+        &scene,
+        &assets,
+        cam(8.5, 66.25, 0.5, 0.0, 0.0, 20.0, 192),
+    );
+    // The center strip lies entirely inside the front face of the oak slabs.
+    let red = frame
+        .rgb
+        .chunks_exact(3)
+        .skip(90 * frame.w)
+        .take(12 * frame.w)
+        .filter(|p| u16::from(p[0]) > 2 * u16::from(p[1]))
+        .count();
+    assert_eq!(red, 0, "red backdrop visible through solid oak");
 }
 
 fn stairs_world(name: &str, waterlogged: &'static str, assets: &AssetPack) -> Frame {
