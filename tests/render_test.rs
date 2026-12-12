@@ -5514,3 +5514,25 @@ fn panorama_covers_all_axes_and_wraps_behind_the_camera() {
         }
     }
 }
+
+#[test]
+fn webp_delivery_preserves_panorama_dimensions_and_png_opt_in() {
+    let assets = AssetPack::from_bytes(build_test_assets_zip()).unwrap();
+    let path = write_region_zip("webp", &chunk_nbt(&[], None));
+    let req = |format| serde_json::json!({"id":"format","packagePath":path,"camera":{"x":0,"y":70,"z":0,"panorama":true,"width":320,"format":format}});
+    let lines = run_worker(&[req("webp"), req("png")], &assets);
+    std::fs::remove_file(path).unwrap();
+    let webp = STANDARD
+        .decode(lines[0]["webpBase64"].as_str().unwrap())
+        .unwrap();
+    let decoded = webp::Decoder::new(&webp).decode().unwrap();
+    assert_eq!((decoded.width(), decoded.height()), (320, 160));
+    assert!(lines[0].get("pngBase64").is_none());
+    assert!(lines[1].get("webpBase64").is_none());
+    assert!(
+        STANDARD
+            .decode(lines[1]["pngBase64"].as_str().unwrap())
+            .unwrap()
+            .starts_with(b"\x89PNG")
+    );
+}

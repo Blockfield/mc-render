@@ -487,23 +487,45 @@ fn panorama_pixels(cam: Camera, draw: impl Fn(Camera) -> Vec<Rgb>) -> Vec<Rgb> {
             height: n as u32,
             ..cam
         };
-        (CamBasis::from_camera(face).echo(face), draw(face))
+        draw(face)
     });
+    // In camera-local space the cube axes are fixed. Factor the spherical
+    // angles by column and row instead of evaluating trig for every pixel.
+    let columns: Vec<_> = (0..w)
+        .map(|x| {
+            let longitude = (2. * (x as f64 + 0.5) / w as f64 - 1.) * std::f64::consts::PI;
+            longitude.sin_cos()
+        })
+        .collect();
     let mut pixels = Vec::with_capacity(w * h);
+    let mid = 0.5 * (n - 1) as f64;
     for y in 0..h {
-        let v = 1. - 2. * (y as f64 + 0.5) / h as f64;
-        for x in 0..w {
-            let u = 2. * (x as f64 + 0.5) / w as f64 - 1.;
-            let (dx, dy, dz) = sphere_direction(cam.yaw, u, v);
-            let dot = |a: [f64; 3]| dx * a[0] + dy * a[1] + dz * a[2];
-            let (b, face) = faces
-                .iter()
-                .max_by(|a, b| dot(a.0.forward).total_cmp(&dot(b.0.forward)))
-                .unwrap();
-            let scale = 0.5 * (n - 2) as f64 / dot(b.forward);
-            let mid = 0.5 * (n - 1) as f64;
-            let fx = mid + scale * dot(b.right);
-            let fy = mid - scale * dot(b.up);
+        let latitude = (0.5 - (y as f64 + 0.5) / h as f64) * std::f64::consts::PI;
+        let (up, horizontal) = latitude.sin_cos();
+        for &(sin, cos) in &columns {
+            let x = sin * horizontal;
+            let z = cos * horizontal;
+            let (side, right, vertical, depth) = if up.abs() > x.abs().max(z.abs()) {
+                if up > 0. {
+                    (4, x, -z, up)
+                } else {
+                    (5, x, z, -up)
+                }
+            } else if x.abs() > z.abs() {
+                if x > 0. {
+                    (1, -z, up, x)
+                } else {
+                    (3, z, up, -x)
+                }
+            } else if z > 0. {
+                (0, x, up, z)
+            } else {
+                (2, -x, up, -z)
+            };
+            let face = &faces[side];
+            let scale = 0.5 * (n - 2) as f64 / depth;
+            let fx = mid + scale * right;
+            let fy = mid - scale * vertical;
             let index = fy as usize * n + fx as usize;
             let row = |i: usize| face[i].lerp(face[i + 1], fx.fract() as f32);
             pixels.push(row(index).lerp(row(index + n), fy.fract() as f32));

@@ -31,6 +31,7 @@ pub struct WorkerRequest {
     pub avoid_solid: bool,
     pub raster: bool,
     pub panorama: bool,
+    pub webp: bool,
     pub display_cull_distance: f64,
 }
 
@@ -52,12 +53,22 @@ struct RawCamera {
     raster: Option<bool>,
     #[serde(default)]
     panorama: bool,
+    #[serde(default)]
+    format: Format,
     #[serde(default, rename = "displayCullDistance")]
     display_cull_distance: f64,
     #[serde(flatten)]
     camera: Camera,
     #[serde(flatten)]
     env: Environment,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Format {
+    #[default]
+    Png,
+    Webp,
 }
 
 impl From<RawRequest> for WorkerRequest {
@@ -71,6 +82,7 @@ impl From<RawRequest> for WorkerRequest {
             avoid_solid: raw.camera.avoid_solid,
             raster: raw.camera.raster.unwrap_or(raw.camera.panorama),
             panorama: raw.camera.panorama,
+            webp: matches!(raw.camera.format, Format::Webp),
             display_cull_distance: raw.camera.display_cull_distance.clamp(0., 256.),
         }
     }
@@ -93,6 +105,8 @@ pub struct WorkerResponse {
     pub ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub png_base64: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub webp_base64: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -127,6 +141,7 @@ fn render_request(
             id: req.id.clone(),
             ok: false,
             png_base64: None,
+            webp_base64: None,
             error: Some("packagePath is required".to_owned()),
             camera: None,
             camera_basis: None,
@@ -181,13 +196,19 @@ fn render_request(
             overlay_layers_dropped,
             ..scene.entity_warnings
         };
-        Ok((png, scene.warnings.clone(), entity_warnings))
+        let image = if req.webp {
+            crate::webp::encode(&png, 90)?
+        } else {
+            png
+        };
+        Ok((image, scene.warnings.clone(), entity_warnings))
     }) {
-        Ok((png, warnings, entity_warnings)) => WorkerResponse {
+        Ok((image, warnings, entity_warnings)) => WorkerResponse {
             entity_warnings,
             id: req.id.clone(),
             ok: true,
-            png_base64: Some(STANDARD.encode(png)),
+            png_base64: (!req.webp).then(|| STANDARD.encode(&image)),
+            webp_base64: req.webp.then(|| STANDARD.encode(&image)),
             error: None,
             camera: Some(cam),
             projection: req.panorama.then_some("equirectangular"),
@@ -206,6 +227,7 @@ fn render_request(
             id: req.id.clone(),
             ok: false,
             png_base64: None,
+            webp_base64: None,
             error: Some(err),
             camera: None,
             camera_basis: None,
@@ -239,6 +261,7 @@ pub fn run_stdio_loop<R: BufRead, W: Write>(
                 id: String::new(),
                 ok: false,
                 png_base64: None,
+                webp_base64: None,
                 error: Some(format!("bad request json: {err}")),
                 camera: None,
                 camera_basis: None,
