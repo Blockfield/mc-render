@@ -395,6 +395,7 @@ impl Cache {
         cam: Camera,
         env: Environment,
         distance: f64,
+        panorama: bool,
     ) -> Option<Result<Vec<u8>, String>> {
         let sky = SkyCtx {
             distance,
@@ -435,20 +436,100 @@ impl Cache {
         for de in &scene.overlays {
             overlays.display(de, cam, distance)?;
         }
-        let (w, h) = (cam.width as usize, cam.height as usize);
-        let cb = CamBasis::from_camera(cam);
-        let mut frame = Frame {
-            basis: cb.echo(cam),
-            sky: &sky,
-            pixels: vec![Rgb::default(); w * h],
-            depth: vec![0.; w * h],
+        let draw = |cam: Camera| {
+            let (w, h) = (cam.width as usize, cam.height as usize);
+            let cb = CamBasis::from_camera(cam);
+            let mut frame = Frame {
+                basis: cb.echo(cam),
+                sky: &sky,
+                pixels: vec![Rgb::default(); w * h],
+                depth: vec![0.; w * h],
+            };
+            frame.draw(mesh, &entities.faces, false, &cb);
+            frame.draw(&overlays.faces, &[], true, &cb);
+            frame.pixels
         };
-        frame.draw(mesh, &entities.faces, false, &cb);
-        frame.draw(&overlays.faces, &[], true, &cb);
+        let (w, h) = (cam.width as usize, cam.height as usize);
+        let pixels = if panorama {
+            panorama_pixels(cam, draw)
+        } else {
+            draw(cam)
+        };
         let mut buf = Vec::with_capacity(w * h * 3);
-        for c in frame.pixels {
+        for c in pixels {
             buf.extend_from_slice(&[to_u8(c.r), to_u8(c.g), to_u8(c.b)]);
         }
         Some(encode_png(cam, &buf))
     }
+}
+
+// Keep one display orientation and one mesh across all six faces. A one-pixel
+// guard band lets bilinear samples straddle cube edges without clamping to them.
+fn panorama_pixels(cam: Camera, draw: impl Fn(Camera) -> Vec<Rgb>) -> Vec<Rgb> {
+    let w = cam.width as usize;
+    let h = cam.height as usize;
+    let n = w / 4 + 2;
+    let fov = 2. * (n as f64 / (n - 2) as f64).atan().to_degrees();
+    let faces = [
+        (0., 0.),
+        (90., 0.),
+        (180., 0.),
+        (-90., 0.),
+        (0., -90.),
+        (0., 90.),
+    ]
+    .map(|(yaw, pitch)| {
+        let face = Camera {
+            yaw: cam.yaw + yaw,
+            pitch,
+            fov,
+            width: n as u32,
+            height: n as u32,
+            ..cam
+        };
+        draw(face)
+    });
+    // In camera-local space the cube axes are fixed. Factor the spherical
+    // angles by column and row instead of evaluating trig for every pixel.
+    let columns: Vec<_> = (0..w)
+        .map(|x| {
+            let longitude = (2. * (x as f64 + 0.5) / w as f64 - 1.) * std::f64::consts::PI;
+            longitude.sin_cos()
+        })
+        .collect();
+    let mut pixels = Vec::with_capacity(w * h);
+    let mid = 0.5 * (n - 1) as f64;
+    for y in 0..h {
+        let latitude = (0.5 - (y as f64 + 0.5) / h as f64) * std::f64::consts::PI;
+        let (up, horizontal) = latitude.sin_cos();
+        for &(sin, cos) in &columns {
+            let x = sin * horizontal;
+            let z = cos * horizontal;
+            let (side, right, vertical, depth) = if up.abs() > x.abs().max(z.abs()) {
+                if up > 0. {
+                    (4, x, -z, up)
+                } else {
+                    (5, x, z, -up)
+                }
+            } else if x.abs() > z.abs() {
+                if x > 0. {
+                    (1, -z, up, x)
+                } else {
+                    (3, z, up, -x)
+                }
+            } else if z > 0. {
+                (0, x, up, z)
+            } else {
+                (2, -x, up, -z)
+            };
+            let face = &faces[side];
+            let scale = 0.5 * (n - 2) as f64 / depth;
+            let fx = mid + scale * right;
+            let fy = mid - scale * vertical;
+            let index = fy as usize * n + fx as usize;
+            let row = |i: usize| face[i].lerp(face[i + 1], fx.fract() as f32);
+            pixels.push(row(index).lerp(row(index + n), fy.fract() as f32));
+        }
+    }
+    pixels
 }

@@ -5472,3 +5472,67 @@ fn worker_raster_reports_and_escapes_a_buried_camera() {
     assert_eq!(lines[1]["pngBase64"], lines[2]["pngBase64"]);
     assert_ne!(lines[0]["pngBase64"], lines[1]["pngBase64"]);
 }
+
+#[test]
+fn panorama_covers_all_axes_and_wraps_behind_the_camera() {
+    let assets = AssetPack::from_bytes(build_test_assets_zip()).unwrap();
+    let mut sec = TestSection::new(4, vec![("minecraft:air", &[]), ("minecraft:stone", &[])]);
+    // Six isolated landmarks, with sky in between. The rear one crosses the seam.
+    for (x, y, z) in [
+        (8, 8, 11),
+        (8, 8, 5),
+        (5, 8, 8),
+        (11, 8, 8),
+        (8, 11, 8),
+        (8, 5, 8),
+    ] {
+        sec.set(x, y, z, 1);
+    }
+    let path = write_region_zip("sphere", &chunk_nbt(&[sec], None));
+    let shot = |raster| serde_json::json!({"id":"sphere","packagePath":path,"camera":{"x":8.5,"y":72.5,"z":8.5,"panorama":true,"raster":raster,"width":321,"height":123,"pitch":42}});
+    let lines = run_worker(&[shot(true), shot(false)], &assets);
+    std::fs::remove_file(path).unwrap();
+    for line in lines {
+        assert_eq!(line["projection"], "equirectangular");
+        assert!(line.get("cameraBasis").is_none());
+        let png = STANDARD
+            .decode(line["pngBase64"].as_str().unwrap())
+            .unwrap();
+        let (w, h, pixels) = decode_rgb(&png);
+        assert_eq!((w, h), (320, 160));
+        let pixel = |x: usize, y: usize| &pixels[(y * w + x) * 3..(y * w + x) * 3 + 3];
+        assert_eq!(pixel(0, 80), pixel(319, 80));
+        for (x, y) in [
+            (0, 80),
+            (80, 80),
+            (160, 80),
+            (240, 80),
+            (160, 0),
+            (160, 159),
+        ] {
+            assert_ne!(pixel(x, y), pixel(120, 80), "missing landmark at {x},{y}");
+        }
+    }
+}
+
+#[test]
+fn webp_delivery_preserves_panorama_dimensions_and_png_opt_in() {
+    let assets = AssetPack::from_bytes(build_test_assets_zip()).unwrap();
+    let path = write_region_zip("webp", &chunk_nbt(&[], None));
+    let req = |format| serde_json::json!({"id":"format","packagePath":path,"camera":{"x":0,"y":70,"z":0,"panorama":true,"width":320,"format":format}});
+    let lines = run_worker(&[req("webp"), req("png")], &assets);
+    std::fs::remove_file(path).unwrap();
+    let webp = STANDARD
+        .decode(lines[0]["webpBase64"].as_str().unwrap())
+        .unwrap();
+    let decoded = webp::Decoder::new(&webp).decode().unwrap();
+    assert_eq!((decoded.width(), decoded.height()), (320, 160));
+    assert!(lines[0].get("pngBase64").is_none());
+    assert!(lines[1].get("webpBase64").is_none());
+    assert!(
+        STANDARD
+            .decode(lines[1]["pngBase64"].as_str().unwrap())
+            .unwrap()
+            .starts_with(b"\x89PNG")
+    );
+}

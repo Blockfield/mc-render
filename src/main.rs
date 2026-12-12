@@ -1,9 +1,9 @@
-use std::io::{self, BufReader};
+use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use mc_render::assets::AssetPack;
-use mc_render::renderer::{Camera, render_png_env};
+use mc_render::renderer::{Camera, render_panorama, render_png_env};
 use mc_render::sky::{Environment, Weather};
 use mc_render::worker::run_stdio_loop;
 use mc_render::world::load_world;
@@ -22,6 +22,23 @@ fn main() -> ExitCode {
     }
 
     match args.first().map(String::as_str) {
+        Some("encode-webp") => {
+            let mut input = Vec::new();
+            let quality = args.get(1).map_or(90, |v| parse_or_exit("quality", v));
+            let result = io::stdin()
+                .take(48 << 20)
+                .read_to_end(&mut input)
+                .map_err(|e| e.to_string())
+                .and_then(|_| mc_render::webp::encode(&input, quality))
+                .and_then(|data| io::stdout().write_all(&data).map_err(|e| e.to_string()));
+            match result {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("mc-render: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Some("render") => run_oneshot(&args[1..]),
         Some("worker") => run_worker(&args[1..]),
         _ => run_worker(&args),
@@ -106,10 +123,16 @@ fn run_oneshot(args: &[String]) -> ExitCode {
         night_vision: false,
     };
     let mut env = Environment::default();
+    let mut panorama = false;
 
     let mut i = 0;
     while i < args.len() {
         let key = args[i].as_str();
+        if key == "--panorama" {
+            panorama = true;
+            i += 1;
+            continue;
+        }
         if key == "--night-vision" {
             cam.night_vision = true;
             i += 1;
@@ -149,7 +172,7 @@ fn run_oneshot(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
     let Some(out) = out_path else {
-        eprintln!("mc-render render: --out <file.png> is required");
+        eprintln!("mc-render render: --out <file.webp|file.png> is required");
         return ExitCode::from(2);
     };
 
@@ -184,7 +207,26 @@ fn run_oneshot(args: &[String]) -> ExitCode {
     for warning in &scene.warnings {
         eprintln!("mc-render: {warning}");
     }
-    let png = match render_png_env(&scene, assets.as_ref(), cam, env) {
+    let result = if panorama {
+        cam = cam.panorama();
+        render_panorama(&std::sync::Arc::new(scene), assets.as_ref(), cam, env)
+    } else {
+        render_png_env(&scene, assets.as_ref(), cam, env)
+    };
+    let result = if out
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+    {
+        result
+    } else if out
+        .extension()
+        .is_none_or(|ext| ext.eq_ignore_ascii_case("webp"))
+    {
+        result.and_then(|png| mc_render::webp::encode(&png, 90))
+    } else {
+        Err("use a .webp or .png output path".into())
+    };
+    let output = match result {
         Ok(b) => b,
         Err(err) => {
             eprintln!("mc-render: {err}");
@@ -192,7 +234,7 @@ fn run_oneshot(args: &[String]) -> ExitCode {
         }
     };
     let t_render = t0.elapsed() - t_load;
-    if let Err(err) = std::fs::write(&out, &png) {
+    if let Err(err) = std::fs::write(&out, &output) {
         eprintln!("mc-render: write {}: {err}", out.display());
         return ExitCode::FAILURE;
     }
@@ -201,7 +243,7 @@ fn run_oneshot(args: &[String]) -> ExitCode {
         out.display(),
         cam.width,
         cam.height,
-        png.len(),
+        output.len(),
         t_load.as_millis(),
         t_render.as_millis()
     );
@@ -225,8 +267,8 @@ fn print_usage() {
          Usage:\n\
            mc-render [worker] [--assets <render-assets.zip>]\n\
                Persistent JSON-lines stdio worker (reads MC_RENDER_ASSETS / CP_RENDER_ASSETS / /assets/render-assets.zip).\n\
-           mc-render render --world <map.zip|dir> --out <out.png> [--assets <render-assets.zip>]\n\
-               [--x 0 --y 72 --z 0 --yaw 0 --pitch 0 --fov 75 --width 1280 --height 720 --night-vision\n\
+           mc-render render --world <map.zip|dir> --out <out.webp|out.png> [--assets <render-assets.zip>]\n\
+               [--x 0 --y 72 --z 0 --yaw 0 --pitch 0 --fov 75 --width 1280 --height 720 --night-vision --panorama\n\
                --time-of-day 6000 --weather clear|rain|thunder]",
         env!("CARGO_PKG_VERSION")
     );
