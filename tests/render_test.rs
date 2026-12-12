@@ -476,6 +476,48 @@ fn renders_synthetic_world_with_assets_display_water_and_light() {
 }
 
 #[test]
+fn file_backed_assets_render_the_same_frame_after_trim() {
+    let pack = std::env::temp_dir().join(format!("mc_render_trim_{}.zip", std::process::id()));
+    std::fs::write(&pack, build_test_assets_zip()).unwrap();
+    let assets = AssetPack::open(&pack).unwrap();
+    std::fs::remove_file(&pack).unwrap();
+    let mut sec = TestSection::new(4, vec![("minecraft:air", &[]), ("minecraft:stone", &[])]);
+    for (x, z) in [(8, 11), (5, 8), (11, 8)] {
+        sec.set(x, 8, z, 1);
+    }
+    let path = write_region_zip("trim", &chunk_nbt(&[sec], None));
+    let shot = serde_json::json!({"id":"s","packagePath":path,"camera":{"x":8.5,"y":72.5,"z":8.5,"panorama":true,"raster":true,"pitch":42}});
+    let lines = run_worker(
+        &[
+            shot.clone(),
+            serde_json::json!({"id":"t","trim":true}),
+            shot,
+        ],
+        &assets,
+    );
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(lines[0]["renderer"], "raster");
+    assert_eq!(
+        (lines[1]["id"].as_str(), lines[1]["ok"].as_bool()),
+        (Some("t"), Some(true))
+    );
+    assert_eq!(
+        lines[0]["pngBase64"], lines[2]["pngBase64"],
+        "trim must only drop caches"
+    );
+    let (_, _, rgb) = decode_rgb(
+        &STANDARD
+            .decode(lines[0]["pngBase64"].as_str().unwrap())
+            .unwrap(),
+    );
+    let colors: std::collections::HashSet<&[u8]> = rgb.chunks(3).collect();
+    assert!(
+        colors.len() > 8,
+        "textured frame expected from the file-backed pack"
+    );
+}
+
+#[test]
 fn stdio_worker_protocol_roundtrip_and_error_recovery() {
     let assets = AssetPack::from_bytes(build_test_assets_zip()).unwrap();
     let tmp =

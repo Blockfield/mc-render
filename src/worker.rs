@@ -151,6 +151,49 @@ pub struct WorkerResponse {
     pub warnings: Vec<String>,
 }
 
+/// Hands freed heap pages back to the OS: glibc keeps them after a mesh or a
+/// scene load, so an idle worker would hold its peak RSS.
+fn release_free_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        // SAFETY: malloc_trim only returns unused pages of glibc's own heap.
+        unsafe { malloc_trim(0) };
+    }
+}
+
+/// `{"id":…,"trim":true}` frees the cached terrain mesh while the worker
+/// idles; loaded scenes stay, and the next shot rebuilds the mesh.
+#[derive(Deserialize)]
+struct Trim {
+    id: String,
+    trim: bool,
+}
+
+impl WorkerResponse {
+    /// A response without a frame: ok when `error` is None.
+    fn bare(id: String, error: Option<String>) -> Self {
+        Self {
+            projection: None,
+            camera_block: None,
+            adjusted_from: None,
+            renderer: None,
+            entity_warnings: EntityWarnings::default(),
+            id,
+            ok: error.is_none(),
+            png_base64: None,
+            webp_base64: None,
+            preview: None,
+            error,
+            camera: None,
+            camera_basis: None,
+            warnings: Vec::new(),
+        }
+    }
+}
+
 pub fn handle_request(
     req: &WorkerRequest,
     cache: &SceneCache,
@@ -166,22 +209,7 @@ fn render_request(
     raster: &mut raster::Cache,
 ) -> WorkerResponse {
     if req.package_path.trim().is_empty() {
-        return WorkerResponse {
-            projection: None,
-            camera_block: None,
-            adjusted_from: None,
-            renderer: None,
-            entity_warnings: EntityWarnings::default(),
-            id: req.id.clone(),
-            ok: false,
-            png_base64: None,
-            webp_base64: None,
-            preview: None,
-            error: Some("packagePath is required".to_owned()),
-            camera: None,
-            camera_basis: None,
-            warnings: Vec::new(),
-        };
+        return WorkerResponse::bare(req.id.clone(), Some("packagePath is required".to_owned()));
     }
     let path = Path::new(&req.package_path);
     // Echo the normalized camera and basis so callers reconstruct pixel rays
@@ -261,22 +289,7 @@ fn render_request(
             renderer: Some(renderer),
             warnings,
         },
-        Err(err) => WorkerResponse {
-            projection: None,
-            camera_block: None,
-            adjusted_from: None,
-            renderer: None,
-            entity_warnings: EntityWarnings::default(),
-            id: req.id.clone(),
-            ok: false,
-            png_base64: None,
-            webp_base64: None,
-            preview: None,
-            error: Some(err),
-            camera: None,
-            camera_basis: None,
-            warnings: Vec::new(),
-        },
+        Err(err) => WorkerResponse::bare(req.id.clone(), Some(err)),
     }
 }
 
@@ -316,24 +329,17 @@ pub fn run_stdio_loop<R: BufRead, W: Write>(
         if trimmed.is_empty() {
             continue;
         }
-        let resp = match serde_json::from_str::<WorkerRequest>(trimmed) {
-            Ok(req) => render_request(&req, &cache, assets, &mut raster),
-            Err(err) => WorkerResponse {
-                projection: None,
-                camera_block: None,
-                adjusted_from: None,
-                renderer: None,
-                entity_warnings: EntityWarnings::default(),
-                id: String::new(),
-                ok: false,
-                png_base64: None,
-                webp_base64: None,
-                preview: None,
-                error: Some(format!("bad request json: {err}")),
-                camera: None,
-                camera_basis: None,
-                warnings: Vec::new(),
-            },
+        let resp = if let Ok(Trim { id, trim: true }) = serde_json::from_str::<Trim>(trimmed) {
+            raster = raster::Cache::default();
+            release_free_heap();
+            WorkerResponse::bare(id, None)
+        } else {
+            match serde_json::from_str::<WorkerRequest>(trimmed) {
+                Ok(req) => render_request(&req, &cache, assets, &mut raster),
+                Err(err) => {
+                    WorkerResponse::bare(String::new(), Some(format!("bad request json: {err}")))
+                }
+            }
         };
         serde_json::to_writer(&mut writer, &resp)?;
         writer.write_all(b"\n")?;

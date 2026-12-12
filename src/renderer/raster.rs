@@ -126,6 +126,8 @@ impl Builder<'_> {
                 }
             }
         }
+        // The kept mesh is the worker's largest allocation; drop doubling slack.
+        self.faces.shrink_to_fit();
         Some(self.faces)
     }
 
