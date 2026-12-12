@@ -5,13 +5,14 @@
 //! animated PNG strips, biome tints, fluids, and `builtin/entity` fallbacks.
 
 use std::collections::BTreeMap;
-use std::io::{Cursor, Read};
+use std::fs::File;
+use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
 
 use rustc_hash::FxHashMap;
 use serde::Deserialize;
-use zip::ZipArchive;
+use zip::{CompressionMethod, ZipArchive};
 
 use crate::math::{Aabb, Affine3x4, Mat3};
 use crate::nbt::NbtValue;
@@ -492,9 +493,26 @@ struct ResolvedApply {
 type StateGroups = (bool, Vec<Vec<RawVariantApply>>);
 
 /// Thread-safe lazy asset pack backed by `render-assets.zip` kept in memory.
+/// Where an asset's bytes sit in the pack: stored or raw-deflate.
+#[derive(Clone, Copy)]
+struct Entry {
+    start: u64,
+    compressed: u32,
+    size: u32,
+    deflated: bool,
+}
+
+/// The pack's bytes: read from disk on demand (page cache, not worker heap) or held in memory.
+enum Source {
+    File(Mutex<File>),
+    Bytes(Vec<u8>),
+}
+
 pub struct AssetPack {
-    archive: Mutex<ZipArchive<Cursor<Vec<u8>>>>,
-    index: FxHashMap<String, usize>,
+    // The zip crate's per-entry metadata costs ~600 B per file (60k files in
+    // the CI pack); this index keeps only what a read needs.
+    source: Source,
+    index: FxHashMap<Box<str>, Entry>,
     tex_cache: RwLock<FxHashMap<String, Option<Arc<TexImage>>>>,
     model_cache: RwLock<FxHashMap<String, Option<Arc<RawModel>>>>,
     bs_cache: RwLock<FxHashMap<String, Option<Arc<RawBlockstate>>>>,
@@ -512,24 +530,55 @@ pub struct AssetPack {
     pub foliage_map: Option<Arc<TexImage>>,
 }
 
+/// Reads the central directory once; entries the worker cannot read raw
+/// (encrypted, oversized or not stored/deflated) are skipped like missing files.
+fn zip_index<R: Read + Seek>(reader: &mut R) -> Result<FxHashMap<Box<str>, Entry>, String> {
+    let mut archive = ZipArchive::new(reader).map_err(|e| format!("invalid assets zip: {e}"))?;
+    let mut index = FxHashMap::default();
+    for i in 0..archive.len() {
+        let Ok(f) = archive.by_index_raw(i) else {
+            continue;
+        };
+        let deflated = match f.compression() {
+            CompressionMethod::Stored => false,
+            CompressionMethod::Deflated => true,
+            _ => continue,
+        };
+        let (Ok(compressed), Ok(size)) =
+            (u32::try_from(f.compressed_size()), u32::try_from(f.size()))
+        else {
+            continue;
+        };
+        if f.encrypted() || f.is_dir() {
+            continue;
+        }
+        let entry = Entry {
+            start: f.data_start(),
+            compressed,
+            size,
+            deflated,
+        };
+        index.insert(f.name().into(), entry);
+    }
+    Ok(index)
+}
+
 impl AssetPack {
     pub fn open(path: &Path) -> Result<Self, String> {
-        let bytes =
-            std::fs::read(path).map_err(|e| format!("open assets {}: {e}", path.display()))?;
-        Self::from_bytes(bytes)
+        let mut file =
+            File::open(path).map_err(|e| format!("open assets {}: {e}", path.display()))?;
+        let index = zip_index(&mut file)?;
+        Ok(Self::with_source(Source::File(Mutex::new(file)), index))
     }
 
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, String> {
-        let archive =
-            ZipArchive::new(Cursor::new(bytes)).map_err(|e| format!("invalid assets zip: {e}"))?;
-        let mut index = FxHashMap::default();
-        for i in 0..archive.len() {
-            if let Ok(name) = archive.name_for_index(i).ok_or(()) {
-                index.insert(name.to_owned(), i);
-            }
-        }
+        let index = zip_index(&mut Cursor::new(&bytes))?;
+        Ok(Self::with_source(Source::Bytes(bytes), index))
+    }
+
+    fn with_source(source: Source, index: FxHashMap<Box<str>, Entry>) -> Self {
         let mut pack = Self {
-            archive: Mutex::new(archive),
+            source,
             index,
             tex_cache: RwLock::new(FxHashMap::default()),
             model_cache: RwLock::new(FxHashMap::default()),
@@ -577,16 +626,32 @@ impl AssetPack {
                 }
             }
         }
-        Ok(pack)
+        pack
     }
 
     pub(crate) fn read_file(&self, name: &str) -> Option<Vec<u8>> {
-        let &idx = self.index.get(name)?;
-        let mut arch = self.archive.lock().ok()?;
-        let mut file = arch.by_index(idx).ok()?;
-        let mut buf = Vec::with_capacity(file.size().min(16 << 20) as usize);
-        file.read_to_end(&mut buf).ok()?;
-        Some(buf)
+        let e = *self.index.get(name)?;
+        let mut raw;
+        let compressed = match &self.source {
+            Source::Bytes(bytes) => bytes
+                .get(e.start as usize..(e.start as usize).checked_add(e.compressed as usize)?)?,
+            Source::File(file) => {
+                raw = vec![0; e.compressed as usize];
+                let mut f = file.lock().ok()?;
+                f.seek(SeekFrom::Start(e.start)).ok()?;
+                f.read_exact(&mut raw).ok()?;
+                &raw[..]
+            }
+        };
+        if !e.deflated {
+            return Some(compressed.to_vec());
+        }
+        let mut buf = Vec::with_capacity(e.size as usize);
+        flate2::read::DeflateDecoder::new(compressed)
+            .take(e.size as u64)
+            .read_to_end(&mut buf)
+            .ok()?;
+        (buf.len() == e.size as usize).then_some(buf)
     }
 
     pub fn texture(&self, reference: &str) -> Option<Arc<TexImage>> {
