@@ -2565,7 +2565,9 @@ fn ray_slab_front_hides_the_backdrop_after_crossing_air_cells() {
     // The center strip lies entirely inside the front face of the oak slabs.
     let red = frame
         .rgb
-        .chunks_exact(3)
+        .as_chunks::<3>()
+        .0
+        .iter()
         .skip(90 * frame.w)
         .take(12 * frame.w)
         .filter(|p| u16::from(p[0]) > 2 * u16::from(p[1]))
