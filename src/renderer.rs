@@ -2384,6 +2384,7 @@ mod tests {
             uv2: [0.0, 1.0],
             n: [0.0, 0.0, -1.0],
             tex: Some(Arc::new(TexImage {
+                mips: Default::default(),
                 w: 1,
                 h: 1,
                 pix: vec![opaque],

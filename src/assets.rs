@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use rustc_hash::FxHashMap;
 use serde::Deserialize;
@@ -39,9 +39,77 @@ pub struct TexImage {
     pub pix: Vec<Texel>,
     pub has_transparent: bool,
     pub has_translucent: bool,
+    /// Half-size levels for minified sampling, built on the first minified sample.
+    pub mips: Mips,
 }
 
+/// Up to [`MAX_MIP_LEVELS`] box-filtered levels below the base image, as the
+/// client's block atlas mipmaps: without them a texture smaller than its
+/// texels on screen samples one arbitrary texel per pixel and turns to noise.
+#[derive(Debug, Clone, Default)]
+pub struct Mips(OnceLock<Vec<MipLevel>>);
+
+#[derive(Debug, Clone)]
+pub struct MipLevel {
+    w: usize,
+    h: usize,
+    pix: Vec<Texel>,
+}
+
+/// The client's default mipmap level count.
+const MAX_MIP_LEVELS: usize = 4;
+
 impl TexImage {
+    /// Mip level, 0 being the base, whose texels best match a pixel that
+    /// covers `footprint_sq` squared texels.
+    #[inline]
+    pub fn mip_level(footprint_sq: f32) -> usize {
+        // round(log2(sqrt(x))) == (floor(log2(x)) + 1) / 2, read from the exponent bits.
+        if footprint_sq <= 2.0 {
+            0
+        } else {
+            (((footprint_sq.to_bits() >> 23) & 0xff) as usize - 126) / 2
+        }
+    }
+
+    /// Nearest texel of mip `level`, or of the smallest level this texture has.
+    #[inline]
+    pub fn sample_level(&self, u: f32, v: f32, level: usize) -> Texel {
+        if level == 0 {
+            return self.sample(u, v);
+        }
+        let levels = self.mips.0.get_or_init(|| self.build_mips());
+        let Some(m) = levels.get(level.min(levels.len()).wrapping_sub(1)) else {
+            return self.sample(u, v);
+        };
+        let x = ((u.clamp(0.0, 1.0) * m.w as f32) as usize).min(m.w - 1);
+        let y = ((v.clamp(0.0, 1.0) * m.h as f32) as usize).min(m.h - 1);
+        m.pix[y * m.w + x]
+    }
+
+    fn build_mips(&self) -> Vec<MipLevel> {
+        let mut levels: Vec<MipLevel> = Vec::new();
+        let (mut w, mut h) = (self.w, self.h);
+        while levels.len() < MAX_MIP_LEVELS && w % 2 == 0 && h % 2 == 0 && w >= 2 && h >= 2 {
+            let src = levels.last().map_or(&self.pix[..], |l| &l.pix[..]);
+            let (nw, nh) = (w / 2, h / 2);
+            let mut pix = Vec::with_capacity(nw * nh);
+            for y in 0..nh {
+                for x in 0..nw {
+                    let q = [
+                        src[2 * y * w + 2 * x],
+                        src[2 * y * w + 2 * x + 1],
+                        src[(2 * y + 1) * w + 2 * x],
+                        src[(2 * y + 1) * w + 2 * x + 1],
+                    ];
+                    pix.push(average_texels(&q));
+                }
+            }
+            levels.push(MipLevel { w: nw, h: nh, pix });
+            (w, h) = (nw, nh);
+        }
+        levels
+    }
     /// Nearest texel, as the client samples block, item and font atlases.
     #[inline]
     pub fn sample(&self, u: f32, v: f32) -> Texel {
@@ -58,6 +126,26 @@ impl TexImage {
         let x = ((u * self.w as f32) as usize).min(self.w - 1);
         let y = ((v * self.h as f32) as usize).min(self.h - 1);
         self.pix[y * self.w + x]
+    }
+}
+
+/// Alpha-weighted mean, so transparent texels do not darken cutout edges.
+fn average_texels(q: &[Texel; 4]) -> Texel {
+    let a: u32 = q.iter().map(|t| t.a as u32).sum();
+    let mean = |c: fn(&Texel) -> u8| -> u8 {
+        let sum: u32 = if a == 0 {
+            q.iter().map(|t| c(t) as u32).sum::<u32>() * 255
+        } else {
+            q.iter().map(|t| c(t) as u32 * t.a as u32).sum()
+        };
+        let div = if a == 0 { 4 * 255 } else { a };
+        ((sum + div / 2) / div) as u8
+    };
+    Texel {
+        r: mean(|t| t.r),
+        g: mean(|t| t.g),
+        b: mean(|t| t.b),
+        a: ((a + 2) / 4) as u8,
     }
 }
 
@@ -1551,6 +1639,7 @@ impl AssetPack {
                 .or_else(|| self.texture("minecraft:block/oak_planks"))
             {
                 let chain = Arc::new(TexImage {
+                    mips: Default::default(),
                     w: 1,
                     h: 1,
                     pix: vec![Texel {
@@ -2231,6 +2320,7 @@ fn decode_hex_glyph(bits: &str) -> Option<FontGlyph> {
     let w = right + 1 - left;
     Some(FontGlyph {
         tex: Arc::new(TexImage {
+            mips: Default::default(),
             w,
             h: 16,
             pix,
@@ -2500,6 +2590,7 @@ fn first_tile_of(tex: TexImage) -> TexImage {
         pix.extend_from_slice(&row[..side]);
     }
     TexImage {
+        mips: Default::default(),
         w: side,
         h: side,
         has_transparent: pix.iter().any(|p| p.a < 250),
@@ -3220,6 +3311,7 @@ fn select_animation_frame(tex: TexImage, mcmeta: Option<&[u8]>, legacy_crop: boo
         }
         if pix.len() == fw * fh {
             return TexImage {
+                mips: Default::default(),
                 w: fw,
                 h: fh,
                 has_transparent: pix.iter().any(|p| p.a < 250),
@@ -3300,6 +3392,7 @@ fn decode_png_raw(raw: &[u8], crop_animated_strip: bool) -> Option<TexImage> {
         return None;
     }
     Some(TexImage {
+        mips: Default::default(),
         w,
         h,
         pix,
@@ -3538,6 +3631,7 @@ mod tests {
             a: 255,
         };
         let strip = TexImage {
+            mips: Default::default(),
             w: 4,
             h: 2,
             pix: [1, 2, 3, 4, 5, 6, 7, 8].map(texel).to_vec(),

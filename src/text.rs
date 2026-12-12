@@ -758,6 +758,7 @@ fn rasterize(
     let has_translucent = pix.iter().any(|t| t.a > 0 && t.a < 255);
     BakedText {
         tex: TexImage {
+            mips: Default::default(),
             w: tex_w,
             h: tex_h,
             pix,
@@ -791,6 +792,7 @@ pub(crate) fn with_background(baked: BakedText, bg: Texel) -> TexImage {
         }
     }
     TexImage {
+        mips: Default::default(),
         w: width,
         h: height,
         pix,

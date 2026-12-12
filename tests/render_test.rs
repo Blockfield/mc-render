@@ -518,6 +518,116 @@ fn file_backed_assets_render_the_same_frame_after_trim() {
 }
 
 #[test]
+fn coplanar_model_faces_draw_the_later_element() {
+    // Two later halves cover the earlier cube's faces: the client draws them on top.
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    let files: &[(&str, Vec<u8>)] = &[
+        (
+            "assets/minecraft/blockstates/stone.json",
+            br#"{"variants":{"":{"model":"minecraft:block/stone"}}}"#.to_vec(),
+        ),
+        (
+            "assets/minecraft/models/block/stone.json",
+            br##"{"textures":{"a":"minecraft:block/red","b":"minecraft:block/blue"},"elements":[
+                {"from":[0,0,0],"to":[16,16,16],"faces":{"up":{"texture":"#a"},"north":{"texture":"#a"},"south":{"texture":"#a"},"west":{"texture":"#a"},"east":{"texture":"#a"}}},
+                {"from":[0,0,0],"to":[7,16,16],"faces":{"up":{"texture":"#b"},"north":{"texture":"#b"},"south":{"texture":"#b"},"west":{"texture":"#b"}}},
+                {"from":[7,0,0],"to":[16,16,16],"faces":{"up":{"texture":"#b"},"north":{"texture":"#b"},"south":{"texture":"#b"},"east":{"texture":"#b"}}}
+            ]}"##
+                .to_vec(),
+        ),
+        (
+            "assets/minecraft/textures/block/red.png",
+            make_solid_png(255, 0, 0, 255),
+        ),
+        (
+            "assets/minecraft/textures/block/blue.png",
+            make_solid_png(0, 0, 255, 255),
+        ),
+    ];
+    for (name, data) in files {
+        zip.start_file(*name, SimpleFileOptions::default()).unwrap();
+        zip.write_all(data).unwrap();
+    }
+    let assets = AssetPack::from_bytes(zip.finish().unwrap().into_inner()).unwrap();
+    let mut sec = TestSection::new(4, vec![("minecraft:air", &[]), ("minecraft:stone", &[])]);
+    for x in 2..14 {
+        for z in 2..14 {
+            sec.set(x, 8, z, 1);
+        }
+    }
+    let path = write_region_zip("coplanar", &chunk_nbt(&[sec], None));
+    let lines = run_worker(
+        &[
+            serde_json::json!({"id":"s","packagePath":path,"camera":{"x":1.3,"y":76.7,"z":0.9,"yaw":-37,"pitch":38,"width":640,"height":480,"raster":true}}),
+        ],
+        &assets,
+    );
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(lines[0]["renderer"], "raster");
+    let (_, _, rgb) = decode_rgb(
+        &STANDARD
+            .decode(lines[0]["pngBase64"].as_str().unwrap())
+            .unwrap(),
+    );
+    let px = |r: bool| {
+        rgb.chunks(3)
+            .filter(|c| (c[0] > c[2]) == r && c[0].abs_diff(c[2]) > 30)
+            .count()
+    };
+    assert!(px(false) > 10_000, "the blocks must fill the view");
+    assert_eq!(px(true), 0, "the earlier element must not speckle through");
+}
+
+#[test]
+fn minified_textures_sample_box_filtered_mips() {
+    use mc_render::assets::TexImage;
+    let texel = |v: u8, a: u8| mc_render::assets::Texel {
+        r: v,
+        g: v,
+        b: v,
+        a,
+    };
+    let tex = |pix: Vec<mc_render::assets::Texel>| TexImage {
+        mips: Default::default(),
+        w: 16,
+        h: 16,
+        pix,
+        has_transparent: false,
+        has_translucent: false,
+    };
+    let checker = tex((0..256)
+        .map(|i| texel(if (i + i / 16) % 2 == 0 { 0 } else { 254 }, 255))
+        .collect());
+    assert_eq!(
+        checker.sample_level(0.03, 0.5, TexImage::mip_level(1.5)).r,
+        0,
+        "magnified keeps texels"
+    );
+    assert_eq!(
+        checker.sample_level(0.03, 0.5, TexImage::mip_level(4.)).r,
+        127,
+        "2 texels per pixel average 2x2"
+    );
+    assert_eq!(
+        checker.sample_level(0.03, 0.5, TexImage::mip_level(1e6)).r,
+        127,
+        "past the last level stays on it"
+    );
+    // Transparent texels must not darken the colour of the opaque ones.
+    let cutout = tex((0..256)
+        .map(|i| {
+            if i % 2 == 0 {
+                texel(200, 255)
+            } else {
+                texel(0, 0)
+            }
+        })
+        .collect());
+    let t = cutout.sample_level(0.5, 0.5, TexImage::mip_level(4.));
+    assert_eq!((t.r, t.a), (200, 128));
+}
+
+#[test]
 fn stdio_worker_protocol_roundtrip_and_error_recovery() {
     let assets = AssetPack::from_bytes(build_test_assets_zip()).unwrap();
     let tmp =
@@ -1489,6 +1599,7 @@ fn textures_sample_nearest_texel() {
         a: 255,
     };
     let tex = mc_render::assets::TexImage {
+        mips: Default::default(),
         w: 2,
         h: 1,
         pix: vec![black, white],
