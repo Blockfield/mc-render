@@ -144,6 +144,7 @@ fn flag(tags: &Tags, name: &str) -> bool {
 
 fn solid([r, g, b]: [u8; 3]) -> Arc<TexImage> {
     Arc::new(TexImage {
+        mips: Default::default(),
         w: 1,
         h: 1,
         pix: vec![Texel { r, g, b, a: 255 }],

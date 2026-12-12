@@ -649,6 +649,7 @@ fn banner(
     }
     let flag = Atlas {
         tex: Arc::new(TexImage {
+            mips: Default::default(),
             w: width,
             h: height,
             pix,

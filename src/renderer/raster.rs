@@ -423,6 +423,56 @@ impl Frame<'_> {
         if outside != 0 {
             return;
         }
+        // 1/z, u/z and v/z are affine on screen: their gradients give each
+        // pixel's texel footprint for mip selection.
+        let (mut det, mut k) = (0f32, 1);
+        let o = points[0];
+        for i in 1..len - 1 {
+            let (a, c) = (points[i], points[i + 1]);
+            let d = (a.x - o.x) * (c.y - o.y) - (c.x - o.x) * (a.y - o.y);
+            if d.abs() > det.abs() {
+                (det, k) = (d, i);
+            }
+        }
+        if det == 0. {
+            return;
+        }
+        let (a, c) = (points[k], points[k + 1]);
+        let inv = 1. / det;
+        let grad = |q: fn(&Vertex) -> f32| {
+            let (qa, qc) = (q(&a) - q(&o), q(&c) - q(&o));
+            (
+                (qa * (c.y - o.y) - qc * (a.y - o.y)) * inv,
+                ((a.x - o.x) * qc - (c.x - o.x) * qa) * inv,
+            )
+        };
+        let (tw, th) = (f.tex.w as f32, f.tex.h as f32);
+        let (zx, zy) = grad(|p| p.z);
+        let (gux, guy) = grad(|p| p.u);
+        let (gvx, gvy) = grad(|p| p.v);
+        let (ux, uy, vx, vy) = (gux * tw, guy * tw, gvx * th, gvy * th);
+        let footprint = |p: &Vertex| {
+            let d = 1. / p.z;
+            let (su, sv) = (p.u * d * tw, p.v * d * th);
+            let fx = ((ux - su * zx) * d).powi(2) + ((vx - sv * zx) * d).powi(2);
+            let fy = ((uy - su * zy) * d).powi(2) + ((vy - sv * zy) * d).powi(2);
+            fx.max(fy)
+        };
+        // The footprint barely changes inside a face: when the corners of a
+        // tall one agree on a mip level, skip the per-pixel footprint. Small
+        // faces cost less per pixel than the corner check.
+        let (level, fixed) = if max_y - min_y < 8 {
+            (0, false)
+        } else {
+            let level = TexImage::mip_level(footprint(&points[0]));
+            let corners = &points[1..len];
+            (
+                level,
+                corners
+                    .iter()
+                    .all(|p| TexImage::mip_level(footprint(p)) == level),
+            )
+        };
         points[len] = points[0];
         for y in min_y..max_y.min(h) {
             let py = y as f32 + 0.5;
@@ -447,15 +497,35 @@ impl Frame<'_> {
                     right = p;
                 }
             }
-            let inv = 1. / (right.x - left.x);
+            let dy = py - o.y;
+            let row = Vertex {
+                x: o.x,
+                y: py,
+                z: o.z + zy * dy,
+                u: o.u + guy * dy,
+                v: o.v + gvy * dy,
+            };
             for x in (left.x - 0.5).ceil() as usize..w.min((right.x - 0.5).ceil() as usize) {
                 let idx = y * w + x;
-                let p = left.mix(right, (x as f32 + 0.5 - left.x) * inv);
-                if !overlay && p.z < self.depth[idx] {
+                let dx = x as f32 + 0.5 - o.x;
+                let p = Vertex {
+                    z: row.z + zx * dx,
+                    u: row.u + gux * dx,
+                    v: row.v + gvx * dx,
+                    ..row
+                };
+                // Coplanar faces of one model tie up to rounding; the later one
+                // wins, as under the client's LEQUAL test, instead of speckling.
+                if !overlay && p.z < self.depth[idx] * (1. - 1e-5) {
                     continue;
                 }
                 let d = 1. / p.z;
-                let tex = f.tex.sample(p.u * d, p.v * d);
+                let level = if fixed {
+                    level
+                } else {
+                    TexImage::mip_level(footprint(&p))
+                };
+                let tex = f.tex.sample_level(p.u * d, p.v * d, level);
                 if tex.a == 0 || (!f.translucent && tex.a <= 12) {
                     continue;
                 }
