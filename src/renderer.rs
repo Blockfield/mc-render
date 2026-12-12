@@ -358,6 +358,20 @@ pub(crate) fn render_png_with_overlay_warnings(
     distance: f64,
     panorama: bool,
 ) -> Result<(Vec<u8>, usize), String> {
+    let (cam, rgb, dropped) =
+        render_rgb_with_overlay_warnings(scene, assets, camera, env, distance, panorama);
+    Ok((encode_png(cam, &rgb)?, dropped))
+}
+
+/// Raw RGB8 rows of the frame, the camera they were rendered for, and dropped overlay layers.
+pub(crate) fn render_rgb_with_overlay_warnings(
+    scene: &WorldScene,
+    assets: Option<&AssetPack>,
+    camera: Camera,
+    env: Environment,
+    distance: f64,
+    panorama: bool,
+) -> (Camera, Vec<u8>, usize) {
     let cam = if panorama {
         camera.panorama()
     } else {
@@ -451,10 +465,10 @@ pub(crate) fn render_png_with_overlay_warnings(
         })
         .sum();
 
-    Ok((encode_png(cam, &rgba)?, primary_drops + aa_drops))
+    (cam, rgba, primary_drops + aa_drops)
 }
 
-fn encode_png(cam: Camera, rgba: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn encode_png(cam: Camera, rgba: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(cam.width as usize * cam.height as usize / 2);
     {
         let mut enc = png::Encoder::new(&mut out, cam.width, cam.height);
