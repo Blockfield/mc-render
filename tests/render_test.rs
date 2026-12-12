@@ -518,6 +518,35 @@ fn file_backed_assets_render_the_same_frame_after_trim() {
 }
 
 #[test]
+fn raster_renders_4k_and_ray_refuses_it() {
+    let assets = AssetPack::from_bytes(build_test_assets_zip()).unwrap();
+    let mut sec = TestSection::new(4, vec![("minecraft:air", &[]), ("minecraft:stone", &[])]);
+    for (x, z) in [(8, 11), (5, 8), (11, 8)] {
+        sec.set(x, 8, z, 1);
+    }
+    let path = write_region_zip("uhd", &chunk_nbt(&[sec], None));
+    let shot = |raster: bool| serde_json::json!({"id":"s","packagePath":path,"camera":{"x":8.5,"y":76.5,"z":2.5,"pitch":30,"width":3840,"height":2160,"raster":raster}});
+    let lines = run_worker(&[shot(true), shot(false)], &assets);
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(lines[0]["renderer"], "raster");
+    let (w, h, rgb) = decode_rgb(
+        &STANDARD
+            .decode(lines[0]["pngBase64"].as_str().unwrap())
+            .unwrap(),
+    );
+    assert_eq!((w, h), (3840, 2160));
+    // Blocks and the half-resolution sky both reach the frame.
+    let colors: std::collections::HashSet<&[u8]> = rgb.chunks(3).collect();
+    assert!(colors.len() > 8);
+    assert!(
+        lines[1]["error"]
+            .as_str()
+            .unwrap()
+            .contains("raster renderer")
+    );
+}
+
+#[test]
 fn coplanar_model_faces_draw_the_later_element() {
     // Two later halves cover the earlier cube's faces: the client draws them on top.
     let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
@@ -3812,10 +3841,10 @@ fn glow_color_override_is_counted_not_drawn() {
 
 // ---- T-584 camera fixes ----
 
-/// Wide renderer limits are unchanged: width 64..2560, height 64..1440,
+/// Wide renderer limits: width 64..3840, height 64..2160,
 /// FOV 25..120, pitch clamped to ±89.9 (the MCP-facing caps live in the CP).
 #[test]
-fn normalized_keeps_previous_wide_limits() {
+fn normalized_clamps_to_4k_limits() {
     let cam = Camera {
         x: 0.0,
         y: 0.0,
@@ -3828,7 +3857,7 @@ fn normalized_keeps_previous_wide_limits() {
         night_vision: false,
     }
     .normalized();
-    assert_eq!((cam.width, cam.height), (2560, 64));
+    assert_eq!((cam.width, cam.height), (3840, 64));
     assert_eq!(cam.fov, 120.0);
     assert_eq!(cam.pitch, 89.9);
     let cam = Camera {
@@ -3937,12 +3966,12 @@ fn worker_echoes_clamped_camera_and_ray_basis() {
     let response: serde_json::Value = serde_json::from_slice(&response).unwrap();
     assert_eq!(response["ok"], true);
     let cam = &response["camera"];
-    assert_eq!(cam["width"], 2560, "width clamps to the renderer max");
+    assert_eq!(cam["width"], 3840, "width clamps to the renderer max");
     assert_eq!(cam["height"], 64, "height clamps to the renderer min");
     assert_eq!(cam["fov"], 120.0, "fov clamps to the renderer max");
     assert_eq!(cam["pitch"], 89.9, "pitch 90 renders as 89.9 and echoes so");
     let basis = &response["cameraBasis"];
-    assert_eq!(basis["width"], 2560);
+    assert_eq!(basis["width"], 3840);
     assert_eq!(basis["height"], 64);
     assert_eq!(basis["fov"], 120.0);
     for key in ["eye", "forward", "right", "up"] {
@@ -3965,7 +3994,7 @@ fn worker_echoes_clamped_camera_and_ray_basis() {
     let mut reader = dec.read_info().unwrap();
     let mut pixels = vec![0u8; reader.output_buffer_size()];
     let info = reader.next_frame(&mut pixels).unwrap();
-    assert_eq!((info.width, info.height), (2560, 64));
+    assert_eq!((info.width, info.height), (3840, 64));
     std::fs::remove_file(&tmp).unwrap();
 }
 
