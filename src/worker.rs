@@ -14,7 +14,9 @@ use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 
 use crate::assets::AssetPack;
-use crate::renderer::{Camera, CameraBasisEcho, raster, render_png_with_overlay_warnings};
+use crate::renderer::{
+    Camera, CameraBasisEcho, encode_png, raster, render_rgb_with_overlay_warnings,
+};
 use crate::sky::Environment;
 use crate::world::{EntityWarnings, SceneCache};
 
@@ -33,6 +35,33 @@ pub struct WorkerRequest {
     pub panorama: bool,
     pub webp: bool,
     pub display_cull_distance: f64,
+    pub preview: Option<PreviewSpec>,
+}
+
+/// A smaller WebP for inline display, made from the same pixels as the frame.
+/// Sent when `always` or when the frame is larger than `maxBytes`; the width
+/// shrinks by a third until the preview fits `maxBytes` (never below 128 px).
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewSpec {
+    pub width: u32,
+    #[serde(default = "default_preview_quality")]
+    pub quality: u8,
+    pub max_bytes: usize,
+    #[serde(default)]
+    pub always: bool,
+}
+
+fn default_preview_quality() -> u8 {
+    84
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewOut {
+    pub webp_base64: String,
+    pub width: u32,
+    pub height: u32,
 }
 
 #[derive(Deserialize)]
@@ -57,6 +86,8 @@ struct RawCamera {
     format: Format,
     #[serde(default, rename = "displayCullDistance")]
     display_cull_distance: f64,
+    #[serde(default)]
+    preview: Option<PreviewSpec>,
     #[serde(flatten)]
     camera: Camera,
     #[serde(flatten)]
@@ -84,6 +115,7 @@ impl From<RawRequest> for WorkerRequest {
             panorama: raw.camera.panorama,
             webp: matches!(raw.camera.format, Format::Webp),
             display_cull_distance: raw.camera.display_cull_distance.clamp(0., 256.),
+            preview: raw.camera.preview,
         }
     }
 }
@@ -107,6 +139,8 @@ pub struct WorkerResponse {
     pub png_base64: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub webp_base64: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview: Option<PreviewOut>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -142,6 +176,7 @@ fn render_request(
             ok: false,
             png_base64: None,
             webp_base64: None,
+            preview: None,
             error: Some("packagePath is required".to_owned()),
             camera: None,
             camera_basis: None,
@@ -171,8 +206,8 @@ fn render_request(
             cam.y = y;
         }
         camera_block = Some(scene.defs[cell(cam.y) as usize].id.clone());
-        let (png, overlay_layers_dropped) = if req.raster
-            && let Some(result) = raster.render(
+        let (rgb, overlay_layers_dropped) = if req.raster
+            && let Some(rgb) = raster.render_rgb(
                 &scene,
                 assets,
                 cam,
@@ -181,34 +216,42 @@ fn render_request(
                 req.panorama,
             ) {
             renderer = "raster";
-            (result?, 0)
+            (rgb, 0)
         } else {
-            render_png_with_overlay_warnings(
+            let (_, rgb, dropped) = render_rgb_with_overlay_warnings(
                 &scene,
                 assets,
                 cam,
                 req.env,
                 req.display_cull_distance,
                 req.panorama,
-            )?
+            );
+            (rgb, dropped)
         };
         let entity_warnings = EntityWarnings {
             overlay_layers_dropped,
             ..scene.entity_warnings
         };
         let image = if req.webp {
-            crate::webp::encode(&png, 90)?
+            crate::webp::encode_rgb(&rgb, cam.width, cam.height, 90)?
         } else {
-            png
+            encode_png(cam, &rgb)?
         };
-        Ok((image, scene.warnings.clone(), entity_warnings))
+        let preview = match req.preview {
+            Some(spec) if spec.always || image.len() > spec.max_bytes => {
+                make_preview(&rgb, cam.width, cam.height, spec)?
+            }
+            _ => None,
+        };
+        Ok((image, preview, scene.warnings.clone(), entity_warnings))
     }) {
-        Ok((image, warnings, entity_warnings)) => WorkerResponse {
+        Ok((image, preview, warnings, entity_warnings)) => WorkerResponse {
             entity_warnings,
             id: req.id.clone(),
             ok: true,
             png_base64: (!req.webp).then(|| STANDARD.encode(&image)),
             webp_base64: req.webp.then(|| STANDARD.encode(&image)),
+            preview,
             error: None,
             camera: Some(cam),
             projection: req.panorama.then_some("equirectangular"),
@@ -228,12 +271,35 @@ fn render_request(
             ok: false,
             png_base64: None,
             webp_base64: None,
+            preview: None,
             error: Some(err),
             camera: None,
             camera_basis: None,
             warnings: Vec::new(),
         },
     }
+}
+
+fn make_preview(
+    rgb: &[u8],
+    w: u32,
+    h: u32,
+    spec: PreviewSpec,
+) -> Result<Option<PreviewOut>, String> {
+    let mut width = spec.width.min(w);
+    while width >= 128 {
+        let (pixels, pw, ph) = crate::webp::downscale_rgb(rgb, w, h, width);
+        let data = crate::webp::encode_rgb(&pixels, pw, ph, spec.quality.clamp(1, 100))?;
+        if data.len() <= spec.max_bytes {
+            return Ok(Some(PreviewOut {
+                webp_base64: STANDARD.encode(&data),
+                width: pw,
+                height: ph,
+            }));
+        }
+        width = width * 2 / 3;
+    }
+    Ok(None)
 }
 
 /// Runs the persistent JSON-lines worker loop until EOF on `reader`.
@@ -262,6 +328,7 @@ pub fn run_stdio_loop<R: BufRead, W: Write>(
                 ok: false,
                 png_base64: None,
                 webp_base64: None,
+                preview: None,
                 error: Some(format!("bad request json: {err}")),
                 camera: None,
                 camera_basis: None,

@@ -5544,3 +5544,29 @@ fn webp_delivery_preserves_panorama_dimensions_and_png_opt_in() {
             .starts_with(b"\x89PNG")
     );
 }
+
+#[test]
+fn webp_preview_is_sent_only_when_asked_or_frame_is_too_large() {
+    let assets = AssetPack::from_bytes(build_test_assets_zip()).unwrap();
+    let path = write_region_zip("preview", &chunk_nbt(&[], None));
+    let req = |preview: serde_json::Value| serde_json::json!({"id":"preview","packagePath":path,"camera":{"x":0,"y":70,"z":0,"panorama":true,"width":320,"format":"webp","preview":preview}});
+    let lines = run_worker(
+        &[
+            req(serde_json::json!({"width":160,"maxBytes":1_000_000,"always":true})),
+            req(serde_json::json!({"width":160,"maxBytes":1_000_000})),
+            req(serde_json::json!({"width":200,"maxBytes":1})),
+        ],
+        &assets,
+    );
+    std::fs::remove_file(path).unwrap();
+    let preview = STANDARD
+        .decode(lines[0]["preview"]["webpBase64"].as_str().unwrap())
+        .unwrap();
+    let decoded = webp::Decoder::new(&preview).decode().unwrap();
+    assert_eq!((decoded.width(), decoded.height()), (160, 80));
+    assert_eq!(lines[0]["preview"]["width"], 160);
+    // A small frame needs no preview; one that cannot fit any width gets none.
+    assert!(lines[1].get("preview").is_none());
+    assert!(lines[2].get("preview").is_none());
+    assert!(lines[2]["webpBase64"].as_str().is_some());
+}

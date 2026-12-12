@@ -487,6 +487,20 @@ impl Cache {
         distance: f64,
         panorama: bool,
     ) -> Option<Result<Vec<u8>, String>> {
+        self.render_rgb(scene, assets, cam, env, distance, panorama)
+            .map(|rgb| encode_png(cam, &rgb))
+    }
+
+    /// Raw RGB8 rows for `cam`; `None` when the raster path cannot draw this scene.
+    pub(crate) fn render_rgb(
+        &mut self,
+        scene: &Arc<WorldScene>,
+        assets: Option<&AssetPack>,
+        cam: Camera,
+        env: Environment,
+        distance: f64,
+        panorama: bool,
+    ) -> Option<Vec<u8>> {
         let sky = SkyCtx {
             distance,
             clouds: assets.and_then(|a| a.clouds.as_ref()),
@@ -551,7 +565,7 @@ impl Cache {
         for c in pixels {
             buf.extend_from_slice(&[to_u8(c.r), to_u8(c.g), to_u8(c.b)]);
         }
-        Some(encode_png(cam, &buf))
+        Some(buf)
     }
 }
 
