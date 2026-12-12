@@ -1,6 +1,7 @@
 //! Vanilla-accurate Minecraft 1.21.1 raytracer with Mojang LightTexture,
 //! 4-corner smooth lighting & AO, 3D Fancy clouds, and adaptive 2x2 edge AA.
 
+pub(crate) mod raster;
 use std::sync::OnceLock;
 
 use rayon::prelude::*;
@@ -319,7 +320,7 @@ pub fn render_png_env(
     camera: Camera,
     env: Environment,
 ) -> Result<Vec<u8>, String> {
-    render_png_with_overlay_warnings(scene, assets, camera, env).map(|(png, _)| png)
+    render_png_with_overlay_warnings(scene, assets, camera, env, 0.).map(|(png, _)| png)
 }
 
 pub(crate) fn render_png_with_overlay_warnings(
@@ -327,6 +328,7 @@ pub(crate) fn render_png_with_overlay_warnings(
     assets: Option<&AssetPack>,
     camera: Camera,
     env: Environment,
+    distance: f64,
 ) -> Result<(Vec<u8>, usize), String> {
     let cam = camera.normalized();
     let w = cam.width as usize;
@@ -334,6 +336,7 @@ pub(crate) fn render_png_with_overlay_warnings(
     let cb = CamBasis::from_camera(cam);
     let cam_rot = (cam.yaw, cam.pitch);
     let sky = SkyCtx {
+        distance,
         clouds: assets.and_then(|a| a.clouds.as_ref()),
         sky: env.sky(),
     };
@@ -412,7 +415,11 @@ pub(crate) fn render_png_with_overlay_warnings(
         })
         .sum();
 
-    let mut out = Vec::with_capacity(w * h / 2);
+    Ok((encode_png(cam, &rgba)?, primary_drops + aa_drops))
+}
+
+fn encode_png(cam: Camera, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(cam.width as usize * cam.height as usize / 2);
     {
         let mut enc = png::Encoder::new(&mut out, cam.width, cam.height);
         enc.set_color(png::ColorType::Rgb);
@@ -420,10 +427,10 @@ pub(crate) fn render_png_with_overlay_warnings(
         enc.set_compression(png::Compression::Fast);
         let mut writer = enc.write_header().map_err(|e| format!("png header: {e}"))?;
         writer
-            .write_image_data(&rgba)
+            .write_image_data(rgba)
             .map_err(|e| format!("png encode: {e}"))?;
     }
-    Ok((out, primary_drops + aa_drops))
+    Ok(out)
 }
 
 #[inline]
@@ -496,6 +503,7 @@ struct ModelHit {
 
 /// Clouds and the resolved sky of one render.
 struct SkyCtx<'a> {
+    distance: f64,
     clouds: Option<&'a CloudPattern>,
     sky: Sky,
 }
@@ -622,7 +630,7 @@ fn trace_ray(
                     if de.see_through {
                         continue; // composited over everything in the overlay pass below
                     }
-                    if !in_view_range(de, ox, oy, oz) {
+                    if !in_view_range(de, ox, oy, oz, sky_ctx.distance) {
                         continue; // past view_range * 64 blocks: the client culls it
                     }
                     if !de.bounds.hit_ray(
@@ -893,7 +901,7 @@ fn trace_ray(
         let mut hits = [(ModelHit::default(), None, None); MAX_OVERLAY_LAYERS];
         let mut len = 0;
         for de in &w.overlays {
-            if !in_view_range(de, ox, oy, oz) {
+            if !in_view_range(de, ox, oy, oz, sky_ctx.distance) {
                 continue; // past view_range * 64 blocks: the client culls it
             }
             if !de
@@ -1351,14 +1359,14 @@ fn intersect_fallback_cube(
 /// The worker never sees the client's entity-distance slider, so it assumes
 /// 1.0; the distance is measured to the entity position, like the client's
 /// bounding-box test. Non-display entities carry `INFINITY` (no cull here).
-fn in_view_range(de: &DisplayEntity, ox: f64, oy: f64, oz: f64) -> bool {
+fn in_view_range(de: &DisplayEntity, ox: f64, oy: f64, oz: f64, distance: f64) -> bool {
     if !de.view_range.is_finite() {
         return true;
     }
     let dx = de.anchor[0] - ox;
     let dy = de.anchor[1] - oy;
     let dz = de.anchor[2] - oz;
-    dx * dx + dy * dy + dz * dz <= f64::from(de.view_range * 64.0).powi(2)
+    dx * dx + dy * dy + dz * dz <= f64::from(de.view_range * 64.0).max(distance).powi(2)
 }
 
 fn billboard_matrices(de: &DisplayEntity, cam_rot: (f64, f64)) -> Option<(Affine3x4, Mat3)> {

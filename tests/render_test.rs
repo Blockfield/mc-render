@@ -5106,8 +5106,8 @@ fn build_special_assets_zip(missing: &[&str]) -> Vec<u8> {
     buf.into_inner()
 }
 
-fn beacon_world(levels: i32, with_base: bool) -> PathBuf {
-    let mut set = vec![(1, 8, 2, 8)];
+fn beacon_world(levels: i32, with_base: bool, above: usize) -> PathBuf {
+    let mut set = vec![(1, 8, 2, 8), (above, 8, 3, 8)];
     if with_base {
         for dz in 7..=9 {
             for dx in 7..=9 {
@@ -5121,6 +5121,7 @@ fn beacon_world(levels: i32, with_base: bool) -> PathBuf {
             ("minecraft:air", &[]),
             ("minecraft:beacon", &[]),
             ("minecraft:iron_block", &[]),
+            ("minecraft:light_blue_stained_glass_pane", &[]),
         ],
         &set,
         1,
@@ -5137,7 +5138,7 @@ fn beacon_world(levels: i32, with_base: bool) -> PathBuf {
 
 #[test]
 fn beacon_beam_needs_an_active_base_and_counts_a_missing_texture() {
-    let dir = beacon_world(1, true);
+    let dir = beacon_world(0, true, 3);
     let assets = AssetPack::from_bytes(build_special_assets_zip(&[])).unwrap();
     let scene = load_world(&dir, Some(&assets)).unwrap();
     assert_eq!(scene.chunks[&(0, 0)].displays.len(), 1);
@@ -5157,9 +5158,11 @@ fn beacon_beam_needs_an_active_base_and_counts_a_missing_texture() {
     assert_eq!(scene.entity_warnings.unresolved_special_blocks, 1);
     std::fs::remove_dir_all(&dir).unwrap();
 
-    // No saved levels, or no pyramid left in the world: no beam, no warning.
-    for (levels, with_base) in [(0, true), (1, false)] {
-        let dir = beacon_world(levels, with_base);
+    let face = &beam.model.as_ref().unwrap().elements.last().unwrap().faces[2];
+    assert!(face.tint[2] > face.tint[0]);
+    // A stale positive level cannot override a missing base or a solid roof.
+    for (with_base, above) in [(true, 2), (false, 0)] {
+        let dir = beacon_world(1, with_base, above);
         let scene = load_world(&dir, Some(&assets)).unwrap();
         assert!(scene.chunks[&(0, 0)].displays.is_empty());
         assert_eq!(scene.entity_warnings.unresolved_special_blocks, 0);
@@ -5425,4 +5428,47 @@ fn mod_painting_size_prefers_the_variant_json_over_the_texture() {
     assert_eq!(bounds.max_x - bounds.min_x, 4.0);
     assert_eq!(bounds.max_y - bounds.min_y, 3.0);
     std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn worker_raster_reports_and_escapes_a_buried_camera() {
+    let assets = AssetPack::from_bytes(build_test_assets_zip()).unwrap();
+    let mut sec = TestSection::new(
+        4,
+        vec![
+            ("minecraft:air", &[]),
+            ("minecraft:stone", &[]),
+            ("minecraft:barrier", &[]),
+        ],
+    );
+    sec.set(8, 0, 8, 1);
+    sec.set(8, 3, 8, 2);
+    let path = write_region_zip("raster_worker", &chunk_nbt(&[sec], None));
+    let shot = |id: &str, avoid: bool, y: f64| {
+        serde_json::json!({"id":id,"packagePath":path,"camera":{
+            "x":8.5,"y":y,"z":8.5,"yaw":0.0,"pitch":89.9,"fov":75.0,"width":320,"height":240,
+            "raster":true,"avoidSolid":avoid
+        }})
+    };
+    let lines = run_worker(
+        &[
+            shot("inside", false, 64.5),
+            shot("above", true, 64.5),
+            shot("same", false, 65.5),
+            shot("barrier", false, 67.5),
+        ],
+        &assets,
+    );
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(lines[3]["cameraBlock"], "minecraft:barrier");
+    assert_eq!(lines[0]["cameraBlock"], "minecraft:stone");
+    assert_eq!(lines[1]["renderer"], "raster");
+    assert_eq!(lines[1]["cameraBlock"], "minecraft:air");
+    assert_eq!(lines[1]["camera"]["y"], 65.5);
+    assert_eq!(
+        lines[1]["adjustedFrom"],
+        serde_json::json!([8.5, 64.5, 8.5])
+    );
+    assert_eq!(lines[1]["pngBase64"], lines[2]["pngBase64"]);
+    assert_ne!(lines[0]["pngBase64"], lines[1]["pngBase64"]);
 }

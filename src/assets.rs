@@ -168,6 +168,11 @@ impl BakedFace {
         let Some(tex) = &self.tex else {
             return Texel::default();
         };
+        let [u, v] = self.uv_at(fi, lx, ly, lz, b);
+        tex.sample(u, v)
+    }
+
+    pub(crate) fn uv_at(&self, fi: usize, lx: f64, ly: f64, lz: f64, b: &Aabb) -> [f32; 2] {
         let dx = (b.max_x - b.min_x).max(1e-6);
         let dy = (b.max_y - b.min_y).max(1e-6);
         let dz = (b.max_z - b.min_z).max(1e-6);
@@ -194,7 +199,7 @@ impl BakedFace {
         };
         let u = self.u0 + (self.u1 - self.u0) * rs;
         let v = self.v0 + (self.v1 - self.v0) * rt;
-        tex.sample(u, v)
+        [u, v]
     }
 }
 
