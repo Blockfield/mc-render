@@ -69,6 +69,13 @@ impl Camera {
         self
     }
 
+    pub fn panorama(self) -> Self {
+        let mut camera = self.normalized();
+        camera.width &= !1;
+        camera.height = camera.width / 2;
+        camera
+    }
+
     /// Normalized camera plus the basis vectors the renderer uses, for the
     /// pixel→ray echo in the worker response.
     pub fn basis_echo(self) -> (Camera, CameraBasisEcho) {
@@ -320,7 +327,27 @@ pub fn render_png_env(
     camera: Camera,
     env: Environment,
 ) -> Result<Vec<u8>, String> {
-    render_png_with_overlay_warnings(scene, assets, camera, env, 0.).map(|(png, _)| png)
+    render_png_with_overlay_warnings(scene, assets, camera, env, 0., false).map(|(png, _)| png)
+}
+
+/// A 2:1 equirectangular sphere. Longitude zero faces camera yaw, latitude zero is level.
+pub fn render_panorama(
+    scene: &std::sync::Arc<WorldScene>,
+    assets: Option<&AssetPack>,
+    camera: Camera,
+    env: Environment,
+) -> Result<Vec<u8>, String> {
+    let cam = camera.panorama();
+    if let Some(png) = raster::Cache::default().render(scene, assets, cam, env, 0., true) {
+        return png;
+    }
+    render_png_with_overlay_warnings(scene, assets, cam, env, 0., true).map(|(png, _)| png)
+}
+
+fn sphere_direction(yaw: f64, u: f64, v: f64) -> (f64, f64, f64) {
+    let (sin, cos) = (yaw.to_radians() + u * std::f64::consts::PI).sin_cos();
+    let (up, horizontal) = (v * std::f64::consts::FRAC_PI_2).sin_cos();
+    (-sin * horizontal, up, cos * horizontal)
 }
 
 pub(crate) fn render_png_with_overlay_warnings(
@@ -329,8 +356,13 @@ pub(crate) fn render_png_with_overlay_warnings(
     camera: Camera,
     env: Environment,
     distance: f64,
+    panorama: bool,
 ) -> Result<(Vec<u8>, usize), String> {
-    let cam = camera.normalized();
+    let cam = if panorama {
+        camera.panorama()
+    } else {
+        camera.normalized()
+    };
     let w = cam.width as usize;
     let h = cam.height as usize;
     let cb = CamBasis::from_camera(cam);
@@ -352,7 +384,11 @@ pub(crate) fn render_png_with_overlay_warnings(
     };
 
     let sample = |u, v, dropped: &mut usize| {
-        let (dx, dy, dz) = cb.ray_dir(u, v);
+        let (dx, dy, dz) = if panorama {
+            sphere_direction(cam.yaw, u, v)
+        } else {
+            cb.ray_dir(u, v)
+        };
         trace_ray(
             scene, &sky, lut, cam_rot, cb.ox, cb.oy, cb.oz, dx, dy, dz, dropped,
         )

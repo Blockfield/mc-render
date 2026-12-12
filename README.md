@@ -71,3 +71,9 @@ the worker searches up to 384 cells upwards for air, preserving the fractional
 eye height and angles, and reports the original xyz as `adjustedFrom` on a move.
 `camera.displayCullDistance` sets a minimum display visibility distance in
 blocks (0–256). Zero preserves the display's own range.
+
+### Full spherical panoramas
+
+Pass `--panorama --width 2560` to `mc-render render`, or set `camera.panorama: true` in a worker request. The PNG is an equirectangular 360° × 180° sphere. Width is rounded down to an even number (64–2560), height is half the width. The center faces the requested Minecraft yaw at the horizon. Longitude increases to the right. The top is straight up. Pitch and FOV are initial viewer settings. The response includes `projection: "equirectangular"` and omits the perspective ray basis.
+
+Panoramas default to cached raster geometry in the worker. Set `raster: false` to force tracing. Unsupported meshes fall back to the slower ray path.

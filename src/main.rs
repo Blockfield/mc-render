@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use mc_render::assets::AssetPack;
-use mc_render::renderer::{Camera, render_png_env};
+use mc_render::renderer::{Camera, render_panorama, render_png_env};
 use mc_render::sky::{Environment, Weather};
 use mc_render::worker::run_stdio_loop;
 use mc_render::world::load_world;
@@ -106,10 +106,16 @@ fn run_oneshot(args: &[String]) -> ExitCode {
         night_vision: false,
     };
     let mut env = Environment::default();
+    let mut panorama = false;
 
     let mut i = 0;
     while i < args.len() {
         let key = args[i].as_str();
+        if key == "--panorama" {
+            panorama = true;
+            i += 1;
+            continue;
+        }
         if key == "--night-vision" {
             cam.night_vision = true;
             i += 1;
@@ -184,7 +190,13 @@ fn run_oneshot(args: &[String]) -> ExitCode {
     for warning in &scene.warnings {
         eprintln!("mc-render: {warning}");
     }
-    let png = match render_png_env(&scene, assets.as_ref(), cam, env) {
+    let result = if panorama {
+        cam = cam.panorama();
+        render_panorama(&std::sync::Arc::new(scene), assets.as_ref(), cam, env)
+    } else {
+        render_png_env(&scene, assets.as_ref(), cam, env)
+    };
+    let png = match result {
         Ok(b) => b,
         Err(err) => {
             eprintln!("mc-render: {err}");
@@ -226,7 +238,7 @@ fn print_usage() {
            mc-render [worker] [--assets <render-assets.zip>]\n\
                Persistent JSON-lines stdio worker (reads MC_RENDER_ASSETS / CP_RENDER_ASSETS / /assets/render-assets.zip).\n\
            mc-render render --world <map.zip|dir> --out <out.png> [--assets <render-assets.zip>]\n\
-               [--x 0 --y 72 --z 0 --yaw 0 --pitch 0 --fov 75 --width 1280 --height 720 --night-vision\n\
+               [--x 0 --y 72 --z 0 --yaw 0 --pitch 0 --fov 75 --width 1280 --height 720 --night-vision --panorama\n\
                --time-of-day 6000 --weather clear|rain|thunder]",
         env!("CARGO_PKG_VERSION")
     );
