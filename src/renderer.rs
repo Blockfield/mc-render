@@ -59,8 +59,8 @@ impl Camera {
         if self.height == 0 {
             self.height = 720;
         }
-        self.width = self.width.clamp(64, 2560);
-        self.height = self.height.clamp(64, 1440);
+        self.width = self.width.clamp(64, 3840);
+        self.height = self.height.clamp(64, 2160);
         if !self.fov.is_finite() || self.fov <= 0.0 {
             self.fov = 75.0;
         }

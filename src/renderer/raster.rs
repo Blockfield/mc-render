@@ -50,7 +50,14 @@ struct Face {
 pub(crate) struct Cache {
     scene: Weak<WorldScene>,
     lighting: (Environment, bool),
-    mesh: Option<Vec<Face>>,
+    mesh: Option<Mesh>,
+}
+
+/// Terrain faces in section order, with each section's centre and end index so
+/// frames can paint near sections first and skip shading what they hide.
+struct Mesh {
+    faces: Vec<Face>,
+    sections: Vec<([f32; 3], usize)>,
 }
 
 const MAX_FACES: usize = 700_000;
@@ -62,12 +69,14 @@ struct Builder<'a> {
 }
 
 impl Builder<'_> {
-    fn terrain(mut self) -> Option<Vec<Face>> {
+    fn terrain(mut self) -> Option<Mesh> {
+        let mut sections = Vec::new();
         for (&(cx, cz), chunk) in &self.world.chunks {
             for (&sy, sec) in &chunk.sections {
                 if sec.blocks.is_none() && sec.uniform == 0 {
                     continue;
                 }
+                let centre = [cx, sy, cz].map(|v| (v * 16 + 8) as f32);
                 for i in 0..4096 {
                     let id = sec.block_at(i & 15, i >> 8, (i >> 4) & 15);
                     if id == 0 {
@@ -124,11 +133,15 @@ impl Builder<'_> {
                         None,
                     )?;
                 }
+                sections.push((centre, self.faces.len()));
             }
         }
         // The kept mesh is the worker's largest allocation; drop doubling slack.
         self.faces.shrink_to_fit();
-        Some(self.faces)
+        Some(Mesh {
+            faces: self.faces,
+            sections,
+        })
     }
 
     fn display(&mut self, de: &DisplayEntity, cam: Camera, distance: f64) -> Option<()> {
@@ -323,9 +336,9 @@ impl Frame<'_> {
         }
     }
 
-    fn draw(&mut self, faces: &[Face], extra: &[Face], overlay: bool, cb: &CamBasis) {
+    fn draw(&mut self, groups: &[&[Face]], overlay: bool, cb: &CamBasis) {
         let mut alpha = Vec::new();
-        for face in faces.iter().chain(extra) {
+        for face in groups.iter().flat_map(|g| g.iter()) {
             let v = face.corners[0];
             let eye = self.basis.eye;
             let diff = |i: usize| eye[i] as f32 - v[i];
@@ -345,16 +358,28 @@ impl Frame<'_> {
         if !overlay {
             let w = self.basis.width as usize;
             let h = self.basis.height as usize;
-            for (y, row) in self.pixels.chunks_exact_mut(w).enumerate() {
-                for (x, c) in row.iter_mut().enumerate() {
-                    if self.depth[y * w + x] != 0. {
+            // The sky is smooth: past 1440p one sample per 2x2 block keeps
+            // cloud edges as sharp as at 1080p for a quarter of the cost.
+            let s = if w > 2560 { 2 } else { 1 };
+            for by in (0..h).step_by(s) {
+                for bx in (0..w).step_by(s) {
+                    let cells = || {
+                        (by..(by + s).min(h))
+                            .flat_map(|y| (bx..(bx + s).min(w)).map(move |x| y * w + x))
+                    };
+                    if cells().all(|i| self.depth[i] != 0.) {
                         continue;
                     }
                     let (dx, dy, dz) = cb.ray_dir(
-                        (x as f64 + 0.5) * 2. / w as f64 - 1.,
-                        1. - (y as f64 + 0.5) * 2. / h as f64,
+                        (bx as f64 + 0.5 * s as f64) * 2. / w as f64 - 1.,
+                        1. - (by as f64 + 0.5 * s as f64) * 2. / h as f64,
                     );
-                    *c = eval_sky(self.sky, cb.ox, cb.oy, cb.oz, dx, dy, dz);
+                    let c = eval_sky(self.sky, cb.ox, cb.oy, cb.oz, dx, dy, dz);
+                    for i in cells() {
+                        if self.depth[i] == 0. {
+                            self.pixels[i] = c;
+                        }
+                    }
                 }
             }
         }
@@ -595,6 +620,21 @@ impl Cache {
             self.mesh = builder().terrain();
         }
         let mesh = self.mesh.as_ref()?;
+        // Near sections first: the depth test then rejects hidden faces before shading.
+        let mut order: Vec<_> = (0..mesh.sections.len()).collect();
+        let eye = [cam.x, cam.y, cam.z].map(|v| v as f32);
+        let dist = |i: usize| {
+            let c = mesh.sections[i].0;
+            (0..3).map(|k| (c[k] - eye[k]).powi(2)).sum::<f32>()
+        };
+        order.sort_by_cached_key(|&i| dist(i).to_bits());
+        let mut groups: Vec<&[Face]> = order
+            .iter()
+            .map(|&i| {
+                let start = i.checked_sub(1).map_or(0, |j| mesh.sections[j].1);
+                &mesh.faces[start..mesh.sections[i].1]
+            })
+            .collect();
         let mut entities = builder();
         for (&key, ch) in &scene.chunks {
             for de in &ch.displays {
@@ -612,6 +652,7 @@ impl Cache {
         for de in &scene.overlays {
             overlays.display(de, cam, distance)?;
         }
+        groups.push(&entities.faces);
         let draw = |cam: Camera| {
             let (w, h) = (cam.width as usize, cam.height as usize);
             let cb = CamBasis::from_camera(cam);
@@ -623,8 +664,8 @@ impl Cache {
                 pixels: vec![Rgb::default(); w * h],
                 depth: vec![0.; w * h],
             };
-            frame.draw(mesh, &entities.faces, false, &cb);
-            frame.draw(&overlays.faces, &[], true, &cb);
+            frame.draw(&groups, false, &cb);
+            frame.draw(&[&overlays.faces], true, &cb);
             frame.pixels
         };
         let (w, h) = (cam.width as usize, cam.height as usize);

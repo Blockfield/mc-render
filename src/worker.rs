@@ -246,6 +246,12 @@ fn render_request(
             renderer = "raster";
             (rgb, 0)
         } else {
+            // Ray tracing takes seconds per Full HD frame: 4K would take minutes.
+            if cam.width * cam.height > 1920 * 1080 {
+                return Err(
+                    "frames above 1920x1080 need the raster renderer; this scene uses ray".into(),
+                );
+            }
             let (_, rgb, dropped) = render_rgb_with_overlay_warnings(
                 &scene,
                 assets,
