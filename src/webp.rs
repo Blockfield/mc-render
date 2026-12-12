@@ -54,7 +54,7 @@ pub fn downscale_rgb(rgb: &[u8], w: u32, h: u32, dw: u32) -> (Vec<u8>, u32, u32)
             let (x0, x1) = span(x, dw, w);
             let mut sum = [0u32; 3];
             for sy in y0..y1 {
-                for px in rgb[(sy * w + x0) * 3..(sy * w + x1) * 3].chunks_exact(3) {
+                for px in rgb[(sy * w + x0) * 3..(sy * w + x1) * 3].as_chunks::<3>().0 {
                     sum[0] += u32::from(px[0]);
                     sum[1] += u32::from(px[1]);
                     sum[2] += u32::from(px[2]);
