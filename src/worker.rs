@@ -151,17 +151,15 @@ pub struct WorkerResponse {
     pub warnings: Vec<String>,
 }
 
-/// Hands freed heap pages back to the OS: glibc keeps them after a mesh or a
-/// scene load, so an idle worker would hold its peak RSS.
+/// Hands freed heap pages back to the OS so an idle worker does not hold its
+/// peak RSS after a mesh or scene load.
 fn release_free_heap() {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    {
-        unsafe extern "C" {
-            fn malloc_trim(pad: usize) -> i32;
-        }
-        // SAFETY: malloc_trim only returns unused pages of glibc's own heap.
-        unsafe { malloc_trim(0) };
+    let _ = mimalloc::MiMalloc;
+    unsafe extern "C" {
+        fn mi_collect(force: bool);
     }
+    // SAFETY: mi_collect triggers mimalloc's own heap collection and OS page purge.
+    unsafe { mi_collect(true) };
 }
 
 /// `{"id":…,"trim":true}` frees the cached terrain mesh while the worker

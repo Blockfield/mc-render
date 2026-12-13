@@ -8,6 +8,9 @@ use mc_render::sky::{Environment, Weather};
 use mc_render::worker::run_stdio_loop;
 use mc_render::world::load_world;
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 const DEFAULT_ASSETS_PATH: &str = "/assets/render-assets.zip";
 
 fn main() -> ExitCode {
