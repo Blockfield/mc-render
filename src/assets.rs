@@ -1653,8 +1653,10 @@ impl AssetPack {
                 });
                 return sign.elements(props, wood, chain);
             }
-        } else if name.ends_with("_bed") {
-            let color = name.strip_suffix("_bed").unwrap_or("red");
+        } else if let Some(color) = name
+            .strip_suffix("_bed")
+            .filter(|color| DYE_COLORS.contains(color))
+        {
             let wool = self
                 .texture(&format!("minecraft:block/{color}_wool"))
                 .or(particle_tex);
@@ -3404,6 +3406,27 @@ fn decode_png_raw(raw: &[u8], crop_animated_strip: bool) -> Option<TexImage> {
 fn approx_eq(a: f64, b: f64) -> bool {
     (a - b).abs() < 1e-3
 }
+
+/// The 16 dye colours of vanilla beds; other `*_bed` blocks (e.g. Blockfield's invisible
+/// `track_bed` collision block) are not beds.
+const DYE_COLORS: [&str; 16] = [
+    "white",
+    "orange",
+    "magenta",
+    "light_blue",
+    "yellow",
+    "lime",
+    "pink",
+    "gray",
+    "light_gray",
+    "cyan",
+    "purple",
+    "blue",
+    "brown",
+    "green",
+    "red",
+    "black",
+];
 
 pub fn is_air_or_invisible(short: &str) -> bool {
     matches!(
