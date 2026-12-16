@@ -7,6 +7,7 @@ pub mod nbt;
 pub mod renderer;
 pub mod sky;
 pub mod text;
+pub mod track_curves;
 pub mod webp;
 pub mod worker;
 pub mod world;

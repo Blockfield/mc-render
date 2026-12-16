@@ -306,6 +306,9 @@ pub struct WorldScene {
     /// Per-column blended tints, keyed by `(x, z, section_y)`: filled lazily on the
     /// first ray hit so blending costs nothing per ray sample afterwards.
     tint_cache: RwLock<FxHashMap<(i32, i32, i32), BlendedTint>>,
+    /// Blockfield static track curves already baked: every chunk a curve crosses
+    /// holds a copy of it.
+    track_curves_seen: FxHashSet<String>,
 }
 
 /// Grass/foliage/water tints of one column after neighbour blending.
@@ -320,6 +323,7 @@ impl WorldScene {
     fn new() -> Self {
         Self {
             entity_warnings: EntityWarnings::default(),
+            track_curves_seen: FxHashSet::default(),
             defs: vec![BlockDef {
                 id: "minecraft:air".to_owned(),
                 name: "air".to_owned(),
@@ -1808,9 +1812,62 @@ fn ingest_region_chunk(
         ch.lights.extend(pending_lights);
     }
     ingest_block_entities(scene, cx, cz, root, assets);
+    if let Some(assets) = assets {
+        ingest_track_curves(scene, root, assets);
+    }
     ingest_signs(scene, root, assets);
     ingest_entity_chunk(scene, root, assets);
     added_any
+}
+
+/// Blockfield Decor static track curves (`fabric:attachments`), see [`crate::track_curves`].
+fn ingest_track_curves(
+    scene: &mut WorldScene,
+    root: &FxHashMap<String, NbtValue>,
+    assets: &AssetPack,
+) {
+    for curve in crate::track_curves::parse_chunk(root) {
+        if !scene.track_curves_seen.insert(curve.key()) {
+            continue;
+        }
+        let Some(model) = crate::track_curves::straight_model(assets, &curve.track) else {
+            scene.entity_warnings.unresolved_special_blocks += 1;
+            continue;
+        };
+        for index in 0..curve.pieces() {
+            let anchor = crate::track_curves::piece_anchor(&curve, index);
+            let piece = crate::track_curves::bend_piece(&curve, &model, index, anchor);
+            if piece.tris.is_empty() {
+                continue;
+            }
+            if let Some(bounds) = push_display(
+                scene,
+                &Affine3x4::translation(anchor[0], anchor[1], anchor[2]),
+                Affine3x4::IDENTITY,
+                Affine3x4::IDENTITY,
+                Some(Arc::new(piece)),
+                crate::track_curves::FALLBACK,
+                None,
+                0,
+                anchor,
+                f32::INFINITY,
+                0.0,
+                0.0,
+                false,
+            ) {
+                for (x, y, z) in [
+                    (bounds.min_x, bounds.min_y, bounds.min_z),
+                    (bounds.max_x, bounds.max_y, bounds.max_z),
+                ] {
+                    scene.update_bounds(
+                        floor_div16(x.floor() as i32),
+                        floor_div16(y.floor() as i32),
+                        floor_div16(z.floor() as i32),
+                    );
+                }
+            }
+        }
+    }
 }
 
 fn ingest_block_entities(
