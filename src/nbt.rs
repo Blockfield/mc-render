@@ -157,7 +157,7 @@ pub(crate) fn parse_region_filtered(
     budget: &mut NbtBudget,
     mut external: impl FnMut(i32, i32) -> Result<Vec<u8>, String>,
     mut keep: impl FnMut(i32, i32) -> bool,
-    mut want: impl FnMut(i32, i32, &ContentId) -> bool,
+    mut want: impl FnMut(i32, i32, Check<'_>) -> bool,
     mut ingest: impl FnMut(i32, i32, ContentId, Result<FxHashMap<String, NbtValue>, String>) -> bool,
 ) {
     let mut decomp_buf = Vec::with_capacity(65536);
@@ -197,11 +197,18 @@ pub(crate) fn parse_region_filtered(
             } else {
                 inline
             };
+            content.raw = raw_hash(compression, payload);
+            if !want(cx, cz, Check::Raw(content.raw)) {
+                return Err(String::new());
+            }
             decomp_buf.clear();
             decompress_chunk(compression & 0x7f, payload, budget, &mut decomp_buf)
                 .map_err(|reason| format!("{reason} (compression {})", compression & 0x7f))?;
-            content = content_id(&decomp_buf);
-            if !want(cx, cz, &content) {
+            content = ContentId {
+                raw: content.raw,
+                ..content_id(&decomp_buf)
+            };
+            if !want(cx, cz, Check::Content(&content)) {
                 return Err(String::new());
             }
             let root = parse_nbt(&decomp_buf, budget)
@@ -306,6 +313,26 @@ pub(crate) struct ContentId {
     pub all: u64,
     /// Hash per [`DRAWN_TAGS`] entry; 0 when absent or unparsed.
     pub tags: [u64; DRAWN_TAGS.len()],
+    /// Hash of the stored (compressed) bytes: a chunk a save did not
+    /// rewrite keeps them, and its content need not be decoded.
+    pub raw: u64,
+}
+
+/// What [`parse_region_filtered`] asks `want` about a chunk: first its
+/// stored bytes, then, unless rejected, its decoded content.
+#[derive(Clone, Copy)]
+pub(crate) enum Check<'a> {
+    Raw(u64),
+    Content(&'a ContentId),
+}
+
+fn raw_hash(compression: u8, payload: &[u8]) -> u64 {
+    use std::hash::Hasher;
+    let mut h = rustc_hash::FxHasher::default();
+    h.write_u8(compression);
+    h.write_usize(payload.len());
+    h.write(payload);
+    h.finish() | 1
 }
 
 impl ContentId {
@@ -353,6 +380,7 @@ pub(crate) fn content_id(nbt: &[u8]) -> ContentId {
             return Some(ContentId {
                 all: EMPTY_CONTENT,
                 tags,
+                raw: 0,
             });
         }
         let mut h = rustc_hash::FxHasher::default();
@@ -365,6 +393,7 @@ pub(crate) fn content_id(nbt: &[u8]) -> ContentId {
         Some(ContentId {
             all: h.finish(),
             tags,
+            raw: 0,
         })
     })();
     let mut id = canonical.unwrap_or_else(|| {
@@ -374,6 +403,7 @@ pub(crate) fn content_id(nbt: &[u8]) -> ContentId {
         ContentId {
             all: h.finish(),
             tags: [0; DRAWN_TAGS.len()],
+            raw: 0,
         }
     });
     // Never 0: 0 marks a chunk without stored terrain.
