@@ -70,11 +70,15 @@ When `--assets` is omitted, `mc-render` probes `MC_RENDER_ASSETS`, `CP_RENDER_AS
 {"id":"shot-1","ok":true,"pngBase64":"..."}
 ```
 
+Successful responses also carry `timings`: `loadMs` (scene lookup or load), `scene` (`"hit"` for a cached scene, `"incremental"` when only changed chunks were reloaded, `"full"`), `changedChunks` (incremental only), `renderMs`, `encodeMs`, and for raster shots `raster` (`meshMs`, `drawMs`, `sectionsBuilt`, `sectionsCached`, `faces`, `meshMib`).
+
+`mapId` names the map a package belongs to. A new package of the same map whose chunks changed in at most 512 chunks (and not in track curves) is loaded incrementally: only those chunks are decoded, and light is recomputed around them, so a shot after an edit costs about as much as a cached one.
+
 ### Worker camera and control options
 
 - `camera.timeOfDay`: Minecraft day ticks (wraps modulo `24000`). Sets sky color, sun/moon/stars, and sky-light level; block light stays unchanged so torches and lamps stand out at night. `nightVision` lifts dark areas to the daytime floor. Without `timeOfDay`, the shot keeps the daytime sky without a sun (`weather` alone defaults to noon).
 - `camera.weather`: `clear` (default), `rain`, or `thunder`. Darkens sky light, greys sky/fog/clouds, and hides sun/moon (no rain particles).
-- `camera.raster`: `true` reuses a software mesh across shots of the same scene and lighting (one lighting sample per face, no supersampling; frames up to 3840×2160). Unsupported geometry (fluids, OBJ meshes) and scenes over 700,000 terrain faces fall back to ray tracing (capped at 1920×1080). Response includes `renderer` (`"raster"` or `"ray"`).
+- `camera.raster`: `true` draws a software raster from per-section meshes (16³ blocks) cached across shots of the same scene and lighting: one lighting sample per face, no supersampling, frames up to 3840×2160. Fluids, triangle (OBJ) models and fallback cubes are meshed too; only scenes with over 2,000,000 display faces fall back to ray tracing (capped at 1920×1080). Terrain beyond 384 blocks from the world's bounding box is not drawn and fades into the sky over the last 96 blocks, in both modes. The mesh cache keeps `MC_RENDER_MESH_BYTES` (default 96 MiB) of least recently used sections; a single frame may exceed it while it draws. Response includes `renderer` (`"raster"` or `"ray"`).
 - `camera.panorama`: `true` renders an equirectangular 360° × 180° sphere (even width 64–3840, height = width / 2; center faces requested yaw at horizon; defaults to cached raster unless `raster: false`). Response sets `projection: "equirectangular"` and omits the perspective ray basis.
 - `camera.avoidSolid`: searches up to 384 cells upward for air while preserving fractional eye height and angles; reports `cameraBlock` and `adjustedFrom` when moved.
 - `camera.displayCullDistance`: minimum display visibility distance in blocks (`0–256`; `0` keeps the entity's own range).

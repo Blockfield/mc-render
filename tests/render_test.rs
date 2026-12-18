@@ -5787,3 +5787,62 @@ fn webp_preview_is_sent_only_when_asked_or_frame_is_too_large() {
     assert!(lines[2].get("preview").is_none());
     assert!(lines[2]["webpBase64"].as_str().is_some());
 }
+
+fn write_one_chunk_package(path: &std::path::Path, block: &str) {
+    let mca = integrity_chunk(3955, &[(&[block], None)]);
+    let mut writer = ZipWriter::new(std::fs::File::create(path).unwrap());
+    writer
+        .start_file("world/region/r.0.0.mca", SimpleFileOptions::default())
+        .unwrap();
+    writer.write_all(&mca).unwrap();
+    writer.finish().unwrap();
+}
+
+fn worker_replies(input: &[serde_json::Value], assets: &AssetPack) -> Vec<serde_json::Value> {
+    let text: String = input.iter().map(|v| format!("{v}\n")).collect();
+    let mut out = Vec::new();
+    run_stdio_loop(Cursor::new(text.as_bytes()), &mut out, Some(assets)).unwrap();
+    String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+/// A new package of the same mapId reloads only its changed chunks, and the
+/// frame matches a fresh full load of that package pixel for pixel.
+#[test]
+fn incremental_reload_matches_full_load() {
+    let assets = AssetPack::from_bytes(build_test_assets_zip()).unwrap();
+    let dir = std::env::temp_dir().join(format!("mc_render_incr_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (a, b) = (dir.join("a.zip"), dir.join("b.zip"));
+    write_one_chunk_package(&a, "minecraft:stone");
+    write_one_chunk_package(&b, "minecraft:glass");
+    let shot = |id: &str, path: &std::path::Path| {
+        serde_json::json!({
+            "id": id, "packagePath": path.to_string_lossy(), "mapId": "incr",
+            "camera": {"x": 8.0, "y": 30.0, "z": -12.0, "yaw": 0.0, "pitch": 40.0, "fov": 70.0,
+                       "width": 96, "height": 64, "raster": true}
+        })
+    };
+    let warm = worker_replies(&[shot("a", &a), shot("b", &b)], &assets);
+    assert_eq!(warm[0]["timings"]["scene"], "full");
+    assert_eq!(
+        warm[1]["timings"]["scene"], "incremental",
+        "{}",
+        warm[1]["timings"]
+    );
+    assert_eq!(warm[1]["timings"]["changedChunks"], 1);
+    let cold = worker_replies(&[shot("b", &b)], &assets);
+    assert_eq!(cold[0]["timings"]["scene"], "full");
+    assert_eq!(
+        warm[1]["pngBase64"], cold[0]["pngBase64"],
+        "incremental frame differs from a full load"
+    );
+    assert_ne!(
+        warm[0]["pngBase64"], warm[1]["pngBase64"],
+        "the edit is not visible"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}

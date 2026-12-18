@@ -170,7 +170,7 @@ pub struct Stats {
     pub mesh_mib: usize,
 }
 
-const DEFAULT_MESH_BYTES: usize = 160 << 20;
+const DEFAULT_MESH_BYTES: usize = 96 << 20;
 
 impl Default for Cache {
     fn default() -> Self {
