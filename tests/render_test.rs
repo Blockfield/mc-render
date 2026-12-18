@@ -3183,8 +3183,9 @@ fn run_worker(lines: &[serde_json::Value], assets: &AssetPack) -> Vec<serde_json
 }
 
 #[test]
-fn requests_without_time_or_weather_render_like_v0_5_0() {
-    // Hashes of the decoded frames, taken with the v0.5.0 renderer on this scene.
+fn requests_without_time_or_weather_keep_their_golden_frames() {
+    // Hashes of the decoded frames, taken with the v0.5.0 renderer on this scene;
+    // the horizon frame since 0.10.0, whose sky follows the client's render distance.
     let assets = fluid_assets();
     let scene = lit_and_unlit_floors("legacy_frames", &assets);
     let horizon = cam(8.5, 66.0, 8.5, 20.0, 12.0, 75.0, 96);
@@ -3193,8 +3194,8 @@ fn requests_without_time_or_weather_render_like_v0_5_0() {
     let mut night_vision = cave;
     night_vision.night_vision = true;
     let golden = [
-        ("horizon", horizon, 0x2293_6494_07a4_cd0e_u64),
-        ("up", up, 0x5c10_8fe8_bbcc_8b1b),
+        ("horizon", horizon, 0x229f_d132_e4aa_57e5_u64),
+        ("up", up, 0xc33b_e06f_23af_9d8c),
         ("cave", cave, 0x7a8e_d986_a52c_4325),
         ("night_vision", night_vision, 0x73be_9364_0d08_1f25),
     ];

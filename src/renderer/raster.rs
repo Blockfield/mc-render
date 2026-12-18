@@ -925,6 +925,8 @@ struct Frame<'a> {
     basis: CameraBasisEcho,
     sky: &'a SkyCtx<'a>,
     reach: Reach,
+    /// Terrain fog colour ([`Sky::fog_color`]).
+    fog: Rgb,
     pixels: Vec<Rgb>,
     depth: Vec<f32>,
 }
@@ -1280,7 +1282,7 @@ impl Frame<'_> {
                     color[1] * texel.g as f32 / 255.,
                     color[2] * texel.b as f32 / 255.,
                 );
-                let c = self.reach.fog(c, self.sky.sky.horizon, cyl);
+                let c = self.reach.fog(c, self.fog, cyl);
                 if cover < 1. {
                     let alpha = if translucent {
                         texel.a as f32 / 255.
@@ -1588,6 +1590,7 @@ impl Cache {
                     basis: cb.echo(c),
                     sky: &sky,
                     reach: view_reach(scene, c.x, c.y, c.z, c.view_blocks()),
+                    fog: sky.sky.fog_color(c.view_blocks()),
                     pixels: vec![Rgb::default(); w * h],
                     depth: vec![0.; w * h],
                 };

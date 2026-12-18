@@ -654,6 +654,7 @@ fn trace_ray(
     overlay_layers_dropped: &mut usize,
 ) -> (Rgb, RayMeta) {
     let sky = eval_sky(sky_ctx, ox, oy, oz, dx, dy, dz);
+    let fog = sky_ctx.sky.fog_color(sky_ctx.view);
     if !w.has_data {
         return (sky, RayMeta::default());
     }
@@ -1005,7 +1006,7 @@ fn trace_ray(
                     hy,
                     hz,
                 );
-                let col = reach.fog(col, sky, reach.dist(chosen.t, dir));
+                let col = reach.fog(col, fog, reach.dist(chosen.t, dir));
                 let alpha = if chosen.translucent {
                     let alpha = f32::from(chosen.sample.a) / 255.0;
                     if is_disp {
@@ -1120,7 +1121,7 @@ fn trace_ray(
                 hy,
                 hz,
             );
-            let col = reach.fog(col, sky, reach.dist(h.t, dir));
+            let col = reach.fog(col, fog, reach.dist(h.t, dir));
             let alpha = if h.translucent {
                 f32::from(h.sample.a) / 255.0
             } else {
@@ -2282,7 +2283,7 @@ fn smooth_minecraft_light(
 /// sun, moon and stars from the requested time, + 3D Fancy blocky Minecraft clouds
 /// at `y = 192..196`.
 fn eval_sky(ctx: &SkyCtx, ox: f64, oy: f64, oz: f64, dx: f64, dy: f64, dz: f64) -> Rgb {
-    let mut c = ctx.sky.base(dx, dy, dz);
+    let mut c = ctx.sky.base(dx, dy, dz, ctx.view);
 
     // Classic 3D Fancy Minecraft clouds: 4-block thick slabs at y = 192..196.
     const CLOUD_BOT: f64 = 192.0;
