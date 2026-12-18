@@ -150,15 +150,15 @@ impl NbtBudget {
 
 /// Walks the chunks of one region file. Skips chunks `keep` rejects by
 /// position before reading them, and decodes only chunks `want` accepts by position and
-/// content hash; unreadable slots reach `want` with hash 0.
+/// content identity; unreadable slots reach `want` with a zero identity.
 pub(crate) fn parse_region_filtered(
     data: &[u8],
     (rx, rz): (i32, i32),
     budget: &mut NbtBudget,
     mut external: impl FnMut(i32, i32) -> Result<Vec<u8>, String>,
     mut keep: impl FnMut(i32, i32) -> bool,
-    mut want: impl FnMut(i32, i32, u64) -> bool,
-    mut ingest: impl FnMut(i32, i32, u64, Result<FxHashMap<String, NbtValue>, String>) -> bool,
+    mut want: impl FnMut(i32, i32, &ContentId) -> bool,
+    mut ingest: impl FnMut(i32, i32, ContentId, Result<FxHashMap<String, NbtValue>, String>) -> bool,
 ) {
     let mut decomp_buf = Vec::with_capacity(65536);
     for (i, entry) in data[..4096].as_chunks::<4>().0.iter().enumerate() {
@@ -172,7 +172,7 @@ pub(crate) fn parse_region_filtered(
         if !keep(cx, cz) {
             continue;
         }
-        let mut content = 0u64;
+        let mut content = ContentId::default();
         let root = (|| {
             let start = offset * 4096;
             if offset < 2 || sectors == 0 {
@@ -200,8 +200,8 @@ pub(crate) fn parse_region_filtered(
             decomp_buf.clear();
             decompress_chunk(compression & 0x7f, payload, budget, &mut decomp_buf)
                 .map_err(|reason| format!("{reason} (compression {})", compression & 0x7f))?;
-            content = content_hash(&decomp_buf);
-            if !want(cx, cz, content) {
+            content = content_id(&decomp_buf);
+            if !want(cx, cz, &content) {
                 return Err(String::new());
             }
             let root = parse_nbt(&decomp_buf, budget)
@@ -230,6 +230,8 @@ pub(crate) fn parse_region_filtered(
 /// first-use order, and light the server computed. Only blocks, biomes,
 /// block entities, attachments and entities count; light is recomputed
 /// around any changed chunk anyway.
+const TRACK_CURVES: &[u8] = crate::track_curves::ATTACHMENT.as_bytes();
+
 const DRAWN_TAGS: [&[u8]; 5] = [
     b"sections",
     b"block_entities",
@@ -240,10 +242,32 @@ const DRAWN_TAGS: [&[u8]; 5] = [
 
 /// Identity of a stored chunk's content as a frame sees it: the drawn root
 /// tags ([`DRAWN_TAGS`]), with compound keys in sorted order, paletted
-/// containers by their decoded cells and section light left out, so a
-/// reloaded package keeps the meshes and parsed data of chunks a save only
-/// re-serialized. NBT that does not parse hashes as raw bytes.
-pub(crate) fn content_hash(nbt: &[u8]) -> u64 {
+/// containers by their decoded cells, section light left out and of
+/// `fabric:attachments` only the track curves, so a reloaded package keeps
+/// the meshes and parsed data of chunks a save only re-serialized.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ContentId {
+    /// Hash of all drawn tags; never 0 for a stored chunk.
+    pub all: u64,
+    /// Hash per [`DRAWN_TAGS`] entry; 0 when absent or unparsed.
+    pub tags: [u64; DRAWN_TAGS.len()],
+}
+
+impl ContentId {
+    /// Names of the drawn tags whose content differs from `other`.
+    pub fn differing(&self, other: &Self) -> impl Iterator<Item = &'static str> + '_ {
+        let other = other.tags;
+        DRAWN_TAGS
+            .iter()
+            .zip(self.tags.iter().zip(other))
+            .filter(|(_, (a, b))| **a != *b)
+            .map(|(name, _)| std::str::from_utf8(name).unwrap_or("?"))
+    }
+}
+
+/// [`ContentId`] of decompressed chunk NBT. NBT that does not parse hashes
+/// as raw bytes with no per-tag hashes.
+pub(crate) fn content_id(nbt: &[u8]) -> ContentId {
     use std::hash::Hasher;
     let canonical = (|| {
         let mut c = Skim { b: nbt, off: 0 };
@@ -252,7 +276,7 @@ pub(crate) fn content_hash(nbt: &[u8]) -> u64 {
         }
         let n = c.u16()? as usize;
         c.take(n)?;
-        let mut tags = Vec::new();
+        let mut tags = [0u64; DRAWN_TAGS.len()];
         loop {
             let tag = c.u8()?;
             if tag == 0 {
@@ -261,27 +285,42 @@ pub(crate) fn content_hash(nbt: &[u8]) -> u64 {
             let n = c.u16()? as usize;
             let name = c.take(n)?;
             let h = c.payload(tag, 0, name)?;
-            if DRAWN_TAGS.contains(&name) {
-                tags.push((name, tag, h));
+            if let Some(i) = DRAWN_TAGS.iter().position(|t| *t == name) {
+                let mut t = rustc_hash::FxHasher::default();
+                t.write_u8(tag);
+                t.write_u64(h);
+                tags[i] = t.finish() | 1;
             }
         }
-        tags.sort_unstable_by(|x, y| x.0.cmp(y.0));
         let mut h = rustc_hash::FxHasher::default();
-        for (name, tag, sub) in tags {
-            h.write(name);
-            h.write_u8(tag);
-            h.write_u64(sub);
+        for (name, sub) in DRAWN_TAGS.iter().zip(tags) {
+            if sub != 0 {
+                h.write(name);
+                h.write_u64(sub);
+            }
         }
-        Some(h.finish())
+        Some(ContentId {
+            all: h.finish(),
+            tags,
+        })
     })();
-    let h = canonical.unwrap_or_else(|| {
+    let mut id = canonical.unwrap_or_else(|| {
         let mut h = rustc_hash::FxHasher::default();
         h.write_usize(nbt.len());
         h.write(nbt);
-        h.finish()
+        ContentId {
+            all: h.finish(),
+            tags: [0; DRAWN_TAGS.len()],
+        }
     });
     // Never 0: 0 marks a chunk without stored terrain.
-    h | 1
+    id.all |= 1;
+    id
+}
+
+#[cfg(test)]
+pub(crate) fn content_hash(nbt: &[u8]) -> u64 {
+    content_id(nbt).all
 }
 
 /// Allocation-light NBT walker for [`content_hash`].
@@ -371,6 +410,10 @@ impl<'a> Skim<'a> {
                     } else {
                         entries.push((name, self.payload(inner, depth + 1, name)?));
                     }
+                }
+                if depth == 0 && key == b"fabric:attachments" {
+                    // Other mods' attachments draw nothing.
+                    entries.retain(|(name, _)| *name == TRACK_CURVES);
                 }
                 if let Some(palette) = palette {
                     let (cells, min_bits) = if key == b"biomes" { (64, 1) } else { (4096, 4) };
@@ -690,7 +733,7 @@ pub(crate) fn parse_region_coords(name: &str) -> Option<(i32, i32)> {
 
 #[cfg(test)]
 mod content_hash_tests {
-    use super::content_hash;
+    use super::{content_hash, content_id};
 
     /// Root compound of named tags, in the order given.
     fn root(tags: &[(&str, Vec<u8>)]) -> Vec<u8> {
@@ -753,6 +796,48 @@ mod content_hash_tests {
         let d = root(&[("sections", sections(0, 7, false)), ("isLightOn", byte(0))]);
         assert_eq!(content_hash(&a), content_hash(&d));
         assert_ne!(content_hash(&[1, 2, 3]), content_hash(&[1, 2, 4]));
+    }
+
+    /// Compound of named byte entries.
+    fn compound(entries: &[(&str, u8)]) -> Vec<u8> {
+        let mut out = vec![10];
+        for (name, v) in entries {
+            out.push(1);
+            out.extend_from_slice(&(name.len() as u16).to_be_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.push(*v);
+        }
+        out.push(0);
+        out
+    }
+
+    #[test]
+    fn only_track_curve_attachments_count_and_changes_name_their_tag() {
+        let with = |other: u8, curves: u8| {
+            root(&[
+                ("sections", sections(0, 7, false)),
+                (
+                    "fabric:attachments",
+                    compound(&[
+                        ("othermod:state", other),
+                        ("blockfield:track_curves", curves),
+                    ]),
+                ),
+            ])
+        };
+        let a = content_id(&with(1, 5));
+        assert_eq!(a, content_id(&with(2, 5)));
+        let b = content_id(&with(1, 6));
+        assert_ne!(a.all, b.all);
+        assert_eq!(b.differing(&a).collect::<Vec<_>>(), ["fabric:attachments"]);
+        let c = content_id(&root(&[
+            ("sections", sections(0, 8, false)),
+            (
+                "fabric:attachments",
+                compound(&[("blockfield:track_curves", 5)]),
+            ),
+        ]));
+        assert_eq!(c.differing(&a).collect::<Vec<_>>(), ["sections"]);
     }
 
     /// `block_states` with a string palette and 4-bit packed `data`, the

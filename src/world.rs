@@ -21,7 +21,7 @@ use crate::assets::{
 use crate::biome::{BiomeColors, PLAINS, biome_climate, biome_colors, redstone_color, stem_color};
 use crate::math::{Aabb, Affine3x4, Mat3, floor_div16};
 use crate::nbt::{
-    MAX_EXTERNAL_BYTES, MAX_REGION_BYTES, MAX_REGION_NBT, NbtBudget, NbtValue,
+    ContentId, MAX_EXTERNAL_BYTES, MAX_REGION_BYTES, MAX_REGION_NBT, NbtBudget, NbtValue,
     decode_packed_indices, parse_region_coords, parse_region_filtered,
 };
 use crate::text::{self, FONT_SCALE};
@@ -325,6 +325,8 @@ pub struct ChunkData {
     pub(crate) overhang_sections: FxHashSet<i32>,
     /// Hash of the stored chunk bytes; 0 when the chunk has no stored terrain.
     pub content: u64,
+    /// Hashes per drawn root tag, to report what a save changed.
+    pub(crate) content_tags: [u64; 5],
 }
 
 impl ChunkData {
@@ -1928,7 +1930,8 @@ impl<'a> AnvilLoader<'a> {
                     }
                     self.scene.origin = Origin::None;
                     if let Some(ch) = self.scene.chunks.get_mut(&(cx, cz)) {
-                        ch.content = content;
+                        ch.content = content.all;
+                        ch.content_tags = content.tags;
                     }
                 } else if root
                     .get("Entities")
@@ -1943,7 +1946,7 @@ impl<'a> AnvilLoader<'a> {
                     self.scene.origin = Origin::Entities(cx, cz);
                     ingest_entity_chunk(&mut self.scene, &root, self.assets);
                     self.scene.origin = Origin::None;
-                    self.scene.entity_content.insert((cx, cz), content);
+                    self.scene.entity_content.insert((cx, cz), content.all);
                 }
                 true
             },
@@ -3738,7 +3741,19 @@ const MAX_LAZY_CHUNKS: usize = 2_400;
 
 type ChunkRoot = Result<FxHashMap<String, NbtValue>, String>;
 
-type ChunkRead = Vec<((i32, i32), u64, ChunkRoot)>;
+type ChunkRead = Vec<((i32, i32), ContentId, ChunkRoot)>;
+
+/// ` (sections 12, entity chunks 3)`: changed chunks per drawn tag, for
+/// the reason of a full reload.
+fn changed_tags(diff: &FxHashMap<&'static str, usize>) -> String {
+    if diff.is_empty() {
+        return String::new();
+    }
+    let mut parts: Vec<_> = diff.iter().map(|(k, v)| (*k, *v)).collect();
+    parts.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    let parts: Vec<String> = parts.iter().map(|(k, v)| format!("{k} {v}")).collect();
+    format!(" ({})", parts.join(", "))
+}
 
 impl WorldScene {
     /// Chunks `need` asks for that this scene does not hold yet; `None`
@@ -3860,6 +3875,7 @@ impl WorldScene {
         let mut region: ChunkRead = Vec::new();
         let mut entities: ChunkRead = Vec::new();
         let mut over = false;
+        let mut diff: FxHashMap<&'static str, usize> = FxHashMap::default();
         for (name, idx) in names {
             let is_region = is_region_path(&name);
             let coords = parse_region_coords(&name).ok_or("invalid region coordinates")?;
@@ -3898,14 +3914,26 @@ impl WorldScene {
                 &mut budget,
                 external,
                 |cx, cz| area.is_none_or(|a| a.contains(&(cx, cz))),
-                |cx, cz, hash| {
+                |cx, cz, id| {
                     seen.insert((cx, cz));
-                    let old = if is_region {
-                        chunks.get(&(cx, cz)).map_or(0, |c| c.content)
+                    if is_region {
+                        let old = chunks.get(&(cx, cz));
+                        let changed = old.map_or(0, |c| c.content) != id.all;
+                        if changed {
+                            let tags = old.map_or([0; 5], |c| c.content_tags);
+                            let old = ContentId { all: 0, tags };
+                            for name in id.differing(&old) {
+                                *diff.entry(name).or_default() += 1;
+                            }
+                        }
+                        changed
                     } else {
-                        entity_content.get(&(cx, cz)).copied().unwrap_or(0)
-                    };
-                    old != hash
+                        let changed = entity_content.get(&(cx, cz)).copied().unwrap_or(0) != id.all;
+                        if changed {
+                            *diff.entry("entity chunks").or_default() += 1;
+                        }
+                        changed
+                    }
                 },
                 |cx, cz, hash, root| {
                     out.push(((cx, cz), hash, root));
@@ -3914,7 +3942,10 @@ impl WorldScene {
                 },
             );
             if over {
-                return Err(format!("over {MAX_INCREMENTAL_CHUNKS} changed chunks"));
+                return Err(format!(
+                    "over {MAX_INCREMENTAL_CHUNKS} changed chunks{}",
+                    changed_tags(&diff)
+                ));
             }
         }
         let gone_region: Vec<(i32, i32)> = self
@@ -3941,8 +3972,9 @@ impl WorldScene {
             .collect();
         if region_keys.len() + entity_keys.len() > MAX_INCREMENTAL_CHUNKS {
             return Err(format!(
-                "{} changed chunks (limit {MAX_INCREMENTAL_CHUNKS})",
-                region_keys.len() + entity_keys.len()
+                "{} changed chunks (limit {MAX_INCREMENTAL_CHUNKS}){}",
+                region_keys.len() + entity_keys.len(),
+                changed_tags(&diff)
             ));
         }
         // Curves are deduplicated across the chunks they cross.
@@ -4006,6 +4038,7 @@ impl WorldScene {
                 ch.lights.clear();
                 ch.replaced_blocks.clear();
                 ch.content = 0;
+                ch.content_tags = [0; 5];
             }
         }
         if !region_keys.is_empty() {
@@ -4021,7 +4054,9 @@ impl WorldScene {
                 }
                 Err(err) => self.warn(format!("chunk ({cx}, {cz}): {err}")),
             }
-            self.chunks.entry((cx, cz)).or_default().content = hash;
+            let ch = self.chunks.entry((cx, cz)).or_default();
+            ch.content = hash.all;
+            ch.content_tags = hash.tags;
         }
         for key in gone_entities {
             self.entity_content.remove(key);
@@ -4035,7 +4070,7 @@ impl WorldScene {
                 }
                 Err(err) => self.warn(format!("entity chunk ({cx}, {cz}): {err}")),
             }
-            self.entity_content.insert((cx, cz), hash);
+            self.entity_content.insert((cx, cz), hash.all);
         }
         // Protruding geometry and computed light reach one chunk around.
         let near: FxHashSet<(i32, i32)> = region_keys
