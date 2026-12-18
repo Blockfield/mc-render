@@ -149,6 +149,25 @@ pub struct WorkerResponse {
     pub camera_basis: Option<CameraBasisEcho>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// Where the shot spent its time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timings: Option<Timings>,
+}
+
+/// Stage times of one shot, in milliseconds.
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Timings {
+    /// Scene lookup or load; `scene` says which.
+    pub load_ms: u64,
+    /// `hit` (cached), `incremental` (changed chunks re-read) or `full`.
+    pub scene: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changed_chunks: Option<usize>,
+    pub render_ms: u64,
+    pub encode_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raster: Option<raster::Stats>,
 }
 
 /// Hands freed heap pages back to the OS so an idle worker does not hold its
@@ -188,6 +207,7 @@ impl WorkerResponse {
             camera: None,
             camera_basis: None,
             warnings: Vec::new(),
+            timings: None,
         }
     }
 }
@@ -220,7 +240,14 @@ fn render_request(
     let mut adjusted_from = None;
     let mut camera_block = None;
     let mut renderer = "ray";
-    match cache.get(path, assets).and_then(|scene| {
+    let started = std::time::Instant::now();
+    let mut timings = Timings::default();
+    let loaded = cache.get_for_map(path, &req.map_id, assets);
+    timings.load_ms = started.elapsed().as_millis() as u64;
+    match loaded.and_then(|(scene, how)| {
+        timings.scene = how.kind;
+        timings.changed_chunks = how.changed;
+        let rendering = std::time::Instant::now();
         let cell = |y: f64| {
             scene.camera_cell_at(cam.x.floor() as i32, y.floor() as i32, cam.z.floor() as i32)
         };
@@ -242,6 +269,7 @@ fn render_request(
                 req.panorama,
             ) {
             renderer = "raster";
+            timings.raster = Some(raster.stats);
             (rgb, 0)
         } else {
             // Ray tracing takes seconds per Full HD frame: 4K would take minutes.
@@ -264,6 +292,8 @@ fn render_request(
             overlay_layers_dropped,
             ..scene.entity_warnings
         };
+        timings.render_ms = rendering.elapsed().as_millis() as u64;
+        let encoding = std::time::Instant::now();
         let image = if req.webp {
             crate::webp::encode_rgb(&rgb, cam.width, cam.height, 90)?
         } else {
@@ -275,6 +305,7 @@ fn render_request(
             }
             _ => None,
         };
+        timings.encode_ms = encoding.elapsed().as_millis() as u64;
         Ok((image, preview, scene.warnings.clone(), entity_warnings))
     }) {
         Ok((image, preview, warnings, entity_warnings)) => WorkerResponse {
@@ -292,6 +323,7 @@ fn render_request(
             adjusted_from,
             renderer: Some(renderer),
             warnings,
+            timings: Some(timings),
         },
         Err(err) => WorkerResponse::bare(req.id.clone(), Some(err)),
     }

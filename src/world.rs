@@ -22,7 +22,7 @@ use crate::biome::{BiomeColors, PLAINS, biome_climate, biome_colors, redstone_co
 use crate::math::{Aabb, Affine3x4, Mat3, floor_div16};
 use crate::nbt::{
     MAX_EXTERNAL_BYTES, MAX_REGION_BYTES, MAX_REGION_NBT, NbtBudget, NbtValue,
-    decode_packed_indices, parse_region, parse_region_coords,
+    decode_packed_indices, parse_region, parse_region_coords, parse_region_filtered,
 };
 use crate::text::{self, FONT_SCALE};
 use crate::{block_entity, decor::Decoration};
@@ -130,6 +130,22 @@ pub struct DisplayEntity {
     pub tail: Affine3x4, // entity `transformation` + display/context + centering
     pub see_through: bool,
     pub(crate) item_tint: Option<(i32, [u8; 3])>,
+    /// What stored data produced it, so an incremental reload drops it with
+    /// that data.
+    pub(crate) origin: Origin,
+}
+
+/// Source of a display entity.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Origin {
+    #[default]
+    None,
+    /// A region chunk: block entities, signs, track curves, old-format entities.
+    Region(i32, i32),
+    /// An entity chunk.
+    Entities(i32, i32),
+    /// A beacon beam, which reads blocks around the beacon.
+    Beam,
 }
 
 #[derive(Debug, Default)]
@@ -140,12 +156,20 @@ pub struct SectionData {
     pub block_light: Option<Box<[u8; 2048]>>,
     /// The sky channel holds saved or already computed values; missing data is rebuilt.
     pub sky_saved: bool,
+    /// The sky channel was filled by [`WorldScene::compute_lighting`], not read.
+    pub(crate) sky_computed: bool,
+    /// The block channel was filled by [`WorldScene::compute_lighting`], not read.
+    pub(crate) block_computed: bool,
     /// The block channel holds saved or already computed values; missing data is rebuilt.
     pub block_saved: bool,
     /// Biome of the whole section when `biomes` is `None`, else an index into the scene palette.
     pub biome_uniform: u8,
     /// Biomes in 4x4x4 cells, indexed `(y4 << 4) | (z4 << 2) | x4`.
     pub biomes: Option<Box<[u8; 64]>>,
+    /// Bit per 4x4x4 brick (`(y4 << 4) | (z4 << 2) | x4`) that a ray must
+    /// visit: a block, protruding geometry or a display may be there. Clear
+    /// bricks are skipped whole.
+    pub bricks: u64,
 }
 
 impl SectionData {
@@ -197,6 +221,73 @@ pub struct ChunkData {
     pub displays: Vec<DisplayEntity>,
     pub(crate) replaced_blocks: FxHashSet<(i32, i32, i32)>,
     pub max_section_y: i32,
+    /// Section Ys a ray must walk cell by cell even without blocks: displays
+    /// or protruding neighbour geometry reach into them.
+    pub(crate) busy_sections: FxHashSet<i32>,
+    /// Section Ys without blocks that protruding neighbour geometry reaches.
+    pub(crate) overhang_sections: FxHashSet<i32>,
+    /// Hash of the stored chunk bytes; 0 when the chunk has no stored terrain.
+    pub content: u64,
+}
+
+impl ChunkData {
+    /// Recomputes brick masks and busy sections after the chunk or its
+    /// displays changed.
+    pub(crate) fn refresh_busy(&mut self) {
+        self.busy_sections.clear();
+        for de in &self.displays {
+            let lo = floor_div16(de.bounds.min_y.floor() as i32);
+            let hi = floor_div16(de.bounds.max_y.floor() as i32);
+            self.busy_sections.extend(lo..=hi);
+        }
+        self.busy_sections
+            .extend(self.overhang_sections.iter().copied());
+    }
+
+    pub(crate) fn refresh_bricks(&mut self, overhang: &OverhangIndex, key: (i32, i32)) {
+        self.overhang_sections.clear();
+        self.refresh_busy();
+        for sec in self.sections.values_mut() {
+            sec.bricks = match &sec.blocks {
+                None if sec.uniform == 0 => 0,
+                None => u64::MAX,
+                Some(arr) => {
+                    let mut bits = 0u64;
+                    // One row of 16 cells is four bricks along x.
+                    for (row, cells) in arr.chunks_exact(16).enumerate() {
+                        let base = ((row >> 6) << 4) | (((row & 15) >> 2) << 2);
+                        for (bx, quad) in cells.chunks_exact(4).enumerate() {
+                            if quad.iter().any(|&id| id != 0) {
+                                bits |= 1 << (base | bx);
+                            }
+                        }
+                    }
+                    bits
+                }
+            };
+        }
+        if overhang.is_empty() {
+            return;
+        }
+        let (x0, z0) = (key.0 * 16, key.1 * 16);
+        for &(x, y, z) in overhang.keys() {
+            if x >> 4 != key.0 || z >> 4 != key.1 {
+                continue;
+            }
+            let cy = floor_div16(y);
+            match self.sections.get_mut(&cy) {
+                Some(sec) => {
+                    let (lx, ly, lz) =
+                        ((x - x0) as usize, (y - cy * 16) as usize, (z - z0) as usize);
+                    sec.bricks |= 1 << (((ly >> 2) << 4) | ((lz >> 2) << 2) | (lx >> 2));
+                }
+                None => {
+                    self.overhang_sections.insert(cy);
+                    self.busy_sections.insert(cy);
+                }
+            }
+        }
+    }
 }
 
 /// Voxels reached by block geometry protruding outside its own cube:
@@ -301,6 +392,15 @@ pub struct WorldScene {
     biome_colors: Vec<BiomeColors>,
     biome_index: FxHashMap<String, u8>,
     pub overhang_index: OverhangIndex,
+    /// Dense empty-space grid for rays.
+    pub(crate) accel: Accel,
+    /// Origin stamped on displays pushed now.
+    origin: Origin,
+    /// Stored-bytes hash of each entity chunk.
+    entity_content: FxHashMap<(i32, i32), u64>,
+    /// Region chunks that hold static track curves.
+    curve_chunks: FxHashSet<(i32, i32)>,
+
     /// Vanilla-style tint blend radius in columns (`MC_RENDER_BLEND_RADIUS`, default 2).
     blend_radius: u8,
     /// Per-column blended tints, keyed by `(x, z, section_y)`: filled lazily on the
@@ -309,6 +409,113 @@ pub struct WorldScene {
     /// Blockfield static track curves already baked: every chunk a curve crosses
     /// holds a copy of it.
     track_curves_seen: FxHashSet<String>,
+}
+
+/// Dense occupancy grid over the loaded chunks: one 4x4x4-brick mask per
+/// section and one flag per 64-block cube, so rays skip empty space without
+/// hash lookups.
+#[derive(Debug, Default)]
+pub(crate) struct Accel {
+    cx0: i32,
+    cy0: i32,
+    cz0: i32,
+    nx: i32,
+    ny: i32,
+    nz: i32,
+    bricks: Vec<u64>,
+    mx0: i32,
+    my0: i32,
+    mz0: i32,
+    mnx: i32,
+    mny: i32,
+    mnz: i32,
+    macros: Vec<bool>,
+}
+
+impl Accel {
+    pub(crate) fn build(chunks: &FxHashMap<(i32, i32), ChunkData>) -> Self {
+        let mut acc = Accel::default();
+        if chunks.is_empty() {
+            return acc;
+        }
+        let (mut x0, mut x1, mut z0, mut z1) = (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
+        let (mut y0, mut y1) = (i32::MAX, i32::MIN);
+        for (&(cx, cz), ch) in chunks {
+            x0 = x0.min(cx);
+            x1 = x1.max(cx);
+            z0 = z0.min(cz);
+            z1 = z1.max(cz);
+            for &cy in ch.sections.keys().chain(ch.busy_sections.iter()) {
+                y0 = y0.min(cy);
+                y1 = y1.max(cy);
+            }
+        }
+        if y0 > y1 {
+            return acc;
+        }
+        acc.cx0 = x0;
+        acc.cz0 = z0;
+        acc.cy0 = y0;
+        acc.nx = x1 - x0 + 1;
+        acc.nz = z1 - z0 + 1;
+        acc.ny = y1 - y0 + 1;
+        acc.bricks = vec![0; (acc.nx * acc.ny * acc.nz) as usize];
+        acc.mx0 = x0.div_euclid(4);
+        acc.my0 = y0.div_euclid(4);
+        acc.mz0 = z0.div_euclid(4);
+        acc.mnx = x1.div_euclid(4) - acc.mx0 + 1;
+        acc.mny = y1.div_euclid(4) - acc.my0 + 1;
+        acc.mnz = z1.div_euclid(4) - acc.mz0 + 1;
+        acc.macros = vec![false; (acc.mnx * acc.mny * acc.mnz) as usize];
+        for (&(cx, cz), ch) in chunks {
+            for (&cy, sec) in &ch.sections {
+                acc.mark(cx, cy, cz, sec.bricks);
+            }
+            for &cy in &ch.busy_sections {
+                acc.mark(cx, cy, cz, u64::MAX);
+            }
+        }
+        acc
+    }
+
+    fn mark(&mut self, cx: i32, cy: i32, cz: i32, bits: u64) {
+        let i = ((cy - self.cy0) * self.nz + (cz - self.cz0)) * self.nx + (cx - self.cx0);
+        self.bricks[i as usize] |= bits;
+        if bits != 0 {
+            let m = ((cy.div_euclid(4) - self.my0) * self.mnz + (cz.div_euclid(4) - self.mz0))
+                * self.mnx
+                + (cx.div_euclid(4) - self.mx0);
+            self.macros[m as usize] = true;
+        }
+    }
+
+    /// Edge in blocks of the aligned empty cube around block `(x, y, z)` that a
+    /// ray may jump over whole: 64, 16, 4, or 0 when the cell must be visited.
+    #[inline]
+    pub(crate) fn empty_span(&self, x: i32, y: i32, z: i32) -> i32 {
+        let (mx, my, mz) = (
+            x.div_euclid(64) - self.mx0,
+            y.div_euclid(64) - self.my0,
+            z.div_euclid(64) - self.mz0,
+        );
+        if mx < 0 || my < 0 || mz < 0 || mx >= self.mnx || my >= self.mny || mz >= self.mnz {
+            return 64;
+        }
+        if !self.macros[((my * self.mnz + mz) * self.mnx + mx) as usize] {
+            return 64;
+        }
+        let (cx, cy, cz) = (x >> 4, y >> 4, z >> 4);
+        let (sx, sy, sz) = (cx - self.cx0, cy - self.cy0, cz - self.cz0);
+        if sx < 0 || sy < 0 || sz < 0 || sx >= self.nx || sy >= self.ny || sz >= self.nz {
+            return 16;
+        }
+        let bits = self.bricks[((sy * self.nz + sz) * self.nx + sx) as usize];
+        if bits == 0 {
+            return 16;
+        }
+        let bit = (((y & 15) >> 2) << 4) | (((z & 15) >> 2) << 2) | ((x & 15) >> 2);
+        if bits & (1 << bit) == 0 { 4 } else { 0 }
+    }
 }
 
 /// Grass/foliage/water tints of one column after neighbour blending.
@@ -364,6 +571,11 @@ impl WorldScene {
             biome_colors: vec![PLAINS],
             biome_index: FxHashMap::from_iter([("minecraft:plains".to_owned(), 0)]),
             overhang_index: OverhangIndex::default(),
+            accel: Accel::default(),
+            origin: Origin::None,
+            entity_content: FxHashMap::default(),
+            curve_chunks: FxHashSet::default(),
+
             blend_radius: blend_radius(),
             tint_cache: RwLock::new(FxHashMap::default()),
         }
@@ -373,28 +585,72 @@ impl WorldScene {
     /// the raymarcher can test protruding parts from the voxels they reach.
     /// Runs once after all chunks are ingested; skips sections whose palette
     /// holds no overhanging def, and models spanning over 8 voxels per axis.
-    fn build_overhang_index(&mut self) {
+    /// Brick masks for every chunk; overhang voxels outside any chunk get an
+    /// empty chunk so rays still stop there.
+    fn refresh_all_bricks(&mut self) {
+        self.refresh_bricks_of(None);
+    }
+
+    /// Brick masks of `only` (all chunks when `None`); every other chunk only
+    /// refreshes the sections its displays make busy.
+    fn refresh_bricks_of(&mut self, only: Option<&FxHashSet<(i32, i32)>>) {
+        let mut by_chunk: FxHashMap<(i32, i32), OverhangIndex> = FxHashMap::default();
+        for (&(x, y, z), refs) in &self.overhang_index {
+            by_chunk
+                .entry((x >> 4, z >> 4))
+                .or_default()
+                .insert((x, y, z), refs.clone());
+        }
+        for key in by_chunk.keys() {
+            self.chunks.entry(*key).or_insert_with(|| ChunkData {
+                max_section_y: i32::MIN,
+                ..ChunkData::default()
+            });
+        }
+        let empty = OverhangIndex::default();
+        for (key, ch) in &mut self.chunks {
+            if only.is_none_or(|o| o.contains(key)) {
+                ch.refresh_bricks(by_chunk.get(key).unwrap_or(&empty), *key);
+            } else {
+                ch.refresh_busy();
+            }
+        }
+    }
+
+    /// Beacon beams over every recorded beacon; the list stays for reloads.
+    fn add_beams(&mut self, assets: &AssetPack) {
+        self.origin = Origin::Beam;
+        for (x, y, z) in self.beacons.clone() {
+            add_beam(self, assets, x, y, z);
+        }
+        self.origin = Origin::None;
+    }
+
+    /// Indexes protruding geometry of all chunks, or only of `only`.
+    fn build_overhang_index(&mut self, only: Option<&FxHashSet<(i32, i32)>>) {
         const MAX_SPAN: i32 = 8;
         const MAX_ENTRIES: usize = 512_000;
-        let overhanging: FxHashSet<u16> = self
+        let overhanging: Vec<bool> = self
             .defs
             .iter()
-            .enumerate()
-            .filter(|(_, d)| {
+            .map(|d| {
                 d.model.as_ref().is_some_and(|m| m.overhang().is_some())
                     || d.variants
                         .as_ref()
                         .is_some_and(|v| v.combos.values().any(|m| m.overhang().is_some()))
             })
-            .map(|(i, _)| i as u16)
             .collect();
-        if overhanging.is_empty() {
+        if !overhanging.contains(&true) {
             return;
         }
-        let mut entries = 0usize;
-        'chunks: for (&(ckx, ckz), ch) in &self.chunks {
+        let mut entries = self.overhang_index.values().map(Vec::len).sum::<usize>();
+        'chunks: for (&(ckx, ckz), ch) in self
+            .chunks
+            .iter()
+            .filter(|(key, _)| only.is_none_or(|o| o.contains(key)))
+        {
             for (&sy, sec) in &ch.sections {
-                let check = |id: u16| overhanging.contains(&id);
+                let check = |id: u16| overhanging[usize::from(id)];
                 let uniform_hit = if sec.blocks.is_none() {
                     Some(check(sec.uniform))
                 } else {
@@ -579,7 +835,7 @@ impl WorldScene {
                 (false, water, water, false)
             }
             (Some(m), _) => (
-                m.full_opaque,
+                m.full_opaque || m.occludes,
                 m.transparent,
                 m.is_water,
                 m.cull_same_neighbor,
@@ -988,6 +1244,8 @@ impl WorldScene {
 
         for ch in self.chunks.values_mut() {
             for sec in ch.sections.values_mut() {
+                sec.sky_computed |= !sec.sky_saved;
+                sec.block_computed |= !sec.block_saved;
                 sec.sky_saved = true;
                 sec.block_saved = true;
             }
@@ -1373,52 +1631,66 @@ impl<'a> AnvilLoader<'a> {
             return;
         };
         let mut budget = NbtBudget::new(MAX_REGION_NBT);
-        parse_region(&raw, coords, &mut budget, external, |cx, cz, root| {
-            let mut root = match root {
-                Ok(root) => root,
-                Err(err) => {
-                    self.scene
-                        .warn(format!("{name}, chunk ({cx}, {cz}): {err}"));
-                    return true;
-                }
-            };
-            // Modern root-level sections start in 1.18. The renderer is tested through 1.21.1.
-            if let Some(version) = root.get("DataVersion")
-                && !version
-                    .as_i32()
-                    .is_some_and(|id| (2860..=3955).contains(&id))
-            {
-                let version = version
-                    .as_i32()
-                    .map_or_else(|| "invalid".to_owned(), |v| v.to_string());
-                self.scene.warn(format!(
-                    "{name}, chunk ({cx}, {cz}): unknown DataVersion {version}"
-                ));
-            }
-            if is_region {
-                if self.chunks_read >= MAX_SCENE_CHUNKS {
+        parse_region(
+            &raw,
+            coords,
+            &mut budget,
+            external,
+            |cx, cz, content, root| {
+                let mut root = match root {
+                    Ok(root) => root,
+                    Err(err) => {
+                        self.scene
+                            .warn(format!("{name}, chunk ({cx}, {cz}): {err}"));
+                        return true;
+                    }
+                };
+                // Modern root-level sections start in 1.18. The renderer is tested through 1.21.1.
+                if let Some(version) = root.get("DataVersion")
+                    && !version
+                        .as_i32()
+                        .is_some_and(|id| (2860..=3955).contains(&id))
+                {
+                    let version = version
+                        .as_i32()
+                        .map_or_else(|| "invalid".to_owned(), |v| v.to_string());
                     self.scene.warn(format!(
-                        "{name}, chunk ({cx}, {cz}): scene chunk limit exceeded"
+                        "{name}, chunk ({cx}, {cz}): unknown DataVersion {version}"
                     ));
-                    return false;
                 }
-                if ingest_region_chunk(&mut self.scene, cx, cz, &mut root, self.assets) {
-                    self.chunks_read += 1;
+                if is_region {
+                    if self.chunks_read >= MAX_SCENE_CHUNKS {
+                        self.scene.warn(format!(
+                            "{name}, chunk ({cx}, {cz}): scene chunk limit exceeded"
+                        ));
+                        return false;
+                    }
+                    self.scene.origin = Origin::Region(cx, cz);
+                    if ingest_region_chunk(&mut self.scene, cx, cz, &mut root, self.assets) {
+                        self.chunks_read += 1;
+                    }
+                    self.scene.origin = Origin::None;
+                    if let Some(ch) = self.scene.chunks.get_mut(&(cx, cz)) {
+                        ch.content = content;
+                    }
+                } else if root
+                    .get("Entities")
+                    .or_else(|| root.get("entities"))
+                    .and_then(NbtValue::as_list)
+                    .is_none()
+                {
+                    self.scene.warn(format!(
+                        "{name}, chunk ({cx}, {cz}): missing or invalid entity list"
+                    ));
+                } else {
+                    self.scene.origin = Origin::Entities(cx, cz);
+                    ingest_entity_chunk(&mut self.scene, &root, self.assets);
+                    self.scene.origin = Origin::None;
+                    self.scene.entity_content.insert((cx, cz), content);
                 }
-            } else if root
-                .get("Entities")
-                .or_else(|| root.get("entities"))
-                .and_then(NbtValue::as_list)
-                .is_none()
-            {
-                self.scene.warn(format!(
-                    "{name}, chunk ({cx}, {cz}): missing or invalid entity list"
-                ));
-            } else {
-                ingest_entity_chunk(&mut self.scene, &root, self.assets);
-            }
-            true
-        });
+                true
+            },
+        );
     }
 
     fn finish(mut self) -> Result<WorldScene, String> {
@@ -1450,11 +1722,11 @@ impl<'a> AnvilLoader<'a> {
         if let Some(assets) = self.assets {
             self.scene.apply_biome_colormaps(assets);
             // A base can cross a chunk boundary. Resolve it only after all terrain is loaded.
-            for (x, y, z) in std::mem::take(&mut self.scene.beacons) {
-                add_beam(&mut self.scene, assets, x, y, z);
-            }
+            self.scene.add_beams(assets);
         }
-        self.scene.build_overhang_index();
+        self.scene.build_overhang_index(None);
+        self.scene.refresh_all_bricks();
+        self.scene.accel = Accel::build(&self.scene.chunks);
         Ok(self.scene)
     }
 }
@@ -1702,6 +1974,8 @@ fn ingest_region_chunk(
                             block_saved,
                             biome_uniform,
                             biomes,
+                            bricks: u64::MAX,
+                            ..Default::default()
                         },
                     ));
                 }
@@ -1721,6 +1995,8 @@ fn ingest_region_chunk(
                             block_saved,
                             biome_uniform,
                             biomes,
+                            bricks: u64::MAX,
+                            ..Default::default()
                         },
                     ));
                     added_any = true;
@@ -1777,6 +2053,8 @@ fn ingest_region_chunk(
                         block_saved,
                         biome_uniform,
                         biomes,
+                        bricks: u64::MAX,
+                        ..Default::default()
                     },
                 ));
                 added_any = true;
@@ -1793,6 +2071,8 @@ fn ingest_region_chunk(
                         block_saved,
                         biome_uniform,
                         biomes,
+                        bricks: u64::MAX,
+                        ..Default::default()
                     },
                 ));
             }
@@ -1812,8 +2092,10 @@ fn ingest_region_chunk(
         ch.lights.extend(pending_lights);
     }
     ingest_block_entities(scene, cx, cz, root, assets);
-    if let Some(assets) = assets {
-        ingest_track_curves(scene, root, assets);
+    if let Some(assets) = assets
+        && ingest_track_curves(scene, root, assets)
+    {
+        scene.curve_chunks.insert((cx, cz));
     }
     ingest_signs(scene, root, assets);
     ingest_entity_chunk(scene, root, assets);
@@ -1821,12 +2103,15 @@ fn ingest_region_chunk(
 }
 
 /// Blockfield Decor static track curves (`fabric:attachments`), see [`crate::track_curves`].
+/// Bakes the chunk's curves; true when the chunk holds any.
 fn ingest_track_curves(
     scene: &mut WorldScene,
     root: &FxHashMap<String, NbtValue>,
     assets: &AssetPack,
-) {
-    for curve in crate::track_curves::parse_chunk(root) {
+) -> bool {
+    let curves = crate::track_curves::parse_chunk(root);
+    let any = !curves.is_empty();
+    for curve in curves {
         if !scene.track_curves_seen.insert(curve.key()) {
             continue;
         }
@@ -1868,6 +2153,7 @@ fn ingest_track_curves(
             }
         }
     }
+    any
 }
 
 fn ingest_block_entities(
@@ -2197,6 +2483,7 @@ fn ingest_signs(
                 tris: Vec::new(),
                 invisible: false,
                 full_opaque: false,
+                occludes: false,
                 is_full_cube: false,
                 transparent: true,
                 is_water: false,
@@ -2852,6 +3139,7 @@ fn push_display(
         tail,
         see_through,
         item_tint,
+        origin: scene.origin,
     };
     if see_through {
         scene.overlays.push(de);
@@ -3034,6 +3322,7 @@ fn bake_text_display(
             tris: Vec::new(),
             invisible: false,
             full_opaque: false,
+            occludes: false,
             is_full_cube: false,
             transparent: true,
             is_water: false,
@@ -3147,6 +3436,7 @@ struct CacheKey {
 
 struct CacheEntry {
     key: CacheKey,
+    map_id: String,
     scene: Arc<WorldScene>,
     bytes: u64,
     last_used: Instant,
@@ -3173,6 +3463,240 @@ pub struct CacheStats {
 /// an idle TTL refreshed on every hit, and a short negative cache so a failed
 /// load is not retried (re-read from disk) until the negative TTL lapses.
 /// A second shot of the same map is served from memory without touching the disk.
+/// Most chunks one incremental reload re-reads; past it a full load is
+/// about as fast and simpler.
+const MAX_INCREMENTAL_CHUNKS: usize = 512;
+
+type ChunkRoot = Result<FxHashMap<String, NbtValue>, String>;
+
+impl WorldScene {
+    /// Re-reads only the chunks of the package at `zip_path` whose stored
+    /// bytes differ from this scene's, in place. `Err` leaves the scene
+    /// untouched and asks for a full load.
+    fn reload_changed(
+        &mut self,
+        zip_path: &Path,
+        assets: Option<&AssetPack>,
+    ) -> Result<usize, String> {
+        let file = File::open(zip_path).map_err(|e| e.to_string())?;
+        let mut archive = ZipArchive::new(file).map_err(|e| e.to_string())?;
+        let mut names: Vec<(String, usize)> = (0..archive.len())
+            .filter_map(|i| {
+                let name = archive.name_for_index(i)?;
+                (name.ends_with(".mca") && (is_region_path(name) || is_entity_path(name)))
+                    .then(|| (name.to_owned(), i))
+            })
+            .collect();
+        names.sort();
+        // Phase 1: hash every stored chunk, decode only the changed ones.
+        let mut seen_region = FxHashSet::default();
+        let mut seen_entities = FxHashSet::default();
+        let mut region: Vec<((i32, i32), u64, ChunkRoot)> = Vec::new();
+        let mut entities: Vec<((i32, i32), u64, ChunkRoot)> = Vec::new();
+        let mut over = false;
+        for (name, idx) in names {
+            let is_region = is_region_path(&name);
+            let raw = archive
+                .by_index(idx)
+                .map_err(|e| e.to_string())
+                .and_then(|f| read_limited(f, MAX_REGION_BYTES))?;
+            if raw.is_empty() {
+                continue;
+            }
+            if raw.len() < 8192 {
+                return Err(format!("{name}: truncated region header"));
+            }
+            let coords = parse_region_coords(&name).ok_or("invalid region coordinates")?;
+            let (prefix, _) = name.rsplit_once('/').expect("region path has a directory");
+            let external = |cx, cz| {
+                let path = format!("{prefix}/c.{cx}.{cz}.mcc");
+                archive
+                    .by_name(&path)
+                    .map_err(|err| format!("{path}: {err}"))
+                    .and_then(|f| read_limited(f, MAX_EXTERNAL_BYTES))
+            };
+            let (seen, out) = if is_region {
+                (&mut seen_region, &mut region)
+            } else {
+                (&mut seen_entities, &mut entities)
+            };
+            let chunks = &self.chunks;
+            let entity_content = &self.entity_content;
+            let mut budget = NbtBudget::new(MAX_REGION_NBT);
+            parse_region_filtered(
+                &raw,
+                coords,
+                &mut budget,
+                external,
+                |cx, cz, hash| {
+                    seen.insert((cx, cz));
+                    let old = if is_region {
+                        chunks.get(&(cx, cz)).map_or(0, |c| c.content)
+                    } else {
+                        entity_content.get(&(cx, cz)).copied().unwrap_or(0)
+                    };
+                    old != hash
+                },
+                |cx, cz, hash, root| {
+                    out.push(((cx, cz), hash, root));
+                    over |= out.len() > MAX_INCREMENTAL_CHUNKS;
+                    !over
+                },
+            );
+            if over {
+                return Err("too many changed chunks".into());
+            }
+        }
+        let gone_region: Vec<(i32, i32)> = self
+            .chunks
+            .iter()
+            .filter(|(k, c)| c.content != 0 && !seen_region.contains(*k))
+            .map(|(k, _)| *k)
+            .collect();
+        let gone_entities: Vec<(i32, i32)> = self
+            .entity_content
+            .keys()
+            .filter(|k| !seen_entities.contains(*k))
+            .copied()
+            .collect();
+        let region_keys: FxHashSet<(i32, i32)> = region
+            .iter()
+            .map(|(k, _, _)| *k)
+            .chain(gone_region.iter().copied())
+            .collect();
+        let entity_keys: FxHashSet<(i32, i32)> = entities
+            .iter()
+            .map(|(k, _, _)| *k)
+            .chain(gone_entities.iter().copied())
+            .collect();
+        if region_keys.len() + entity_keys.len() > MAX_INCREMENTAL_CHUNKS {
+            return Err("too many changed chunks".into());
+        }
+        // Curves are deduplicated across the chunks they cross.
+        if region_keys.iter().any(|k| self.curve_chunks.contains(k))
+            || region.iter().any(|(_, _, root)| {
+                root.as_ref()
+                    .is_ok_and(|r| !crate::track_curves::parse_chunk(r).is_empty())
+            })
+        {
+            return Err("changed chunks hold track curves".into());
+        }
+
+        // Phase 2: swap the changed chunks in place; nothing fails from here.
+        let changed = region_keys.len() + entity_keys.len();
+        if changed == 0 {
+            return Ok(0);
+        }
+        let stale = |o: Origin| match o {
+            Origin::Region(x, z) => region_keys.contains(&(x, z)),
+            Origin::Entities(x, z) => entity_keys.contains(&(x, z)),
+            Origin::Beam => !region_keys.is_empty(),
+            Origin::None => false,
+        };
+        for ch in self.chunks.values_mut() {
+            ch.displays.retain(|d| !stale(d.origin));
+        }
+        self.overlays.retain(|d| !stale(d.origin));
+        for key in &region_keys {
+            if let Some(ch) = self.chunks.get_mut(key) {
+                ch.sections.clear();
+                ch.lights.clear();
+                ch.replaced_blocks.clear();
+                ch.content = 0;
+            }
+        }
+        if !region_keys.is_empty() {
+            self.beacons
+                .retain(|&(x, _, z)| !region_keys.contains(&(floor_div16(x), floor_div16(z))));
+        }
+        for ((cx, cz), hash, root) in region {
+            match root {
+                Ok(mut root) => {
+                    self.origin = Origin::Region(cx, cz);
+                    ingest_region_chunk(self, cx, cz, &mut root, assets);
+                    self.origin = Origin::None;
+                }
+                Err(err) => self.warn(format!("chunk ({cx}, {cz}): {err}")),
+            }
+            self.chunks.entry((cx, cz)).or_default().content = hash;
+        }
+        for key in &gone_entities {
+            self.entity_content.remove(key);
+        }
+        for ((cx, cz), hash, root) in entities {
+            match root {
+                Ok(root) => {
+                    self.origin = Origin::Entities(cx, cz);
+                    ingest_entity_chunk(self, &root, assets);
+                    self.origin = Origin::None;
+                }
+                Err(err) => self.warn(format!("entity chunk ({cx}, {cz}): {err}")),
+            }
+            self.entity_content.insert((cx, cz), hash);
+        }
+        // Protruding geometry and computed light reach one chunk around.
+        let near: FxHashSet<(i32, i32)> = region_keys
+            .iter()
+            .flat_map(|&(x, z)| {
+                (-1..=1).flat_map(move |dx| (-1..=1).map(move |dz| (x + dx, z + dz)))
+            })
+            .collect();
+        for key in &region_keys {
+            if let Some(ch) = self.chunks.get_mut(key) {
+                ch.max_section_y = ch.sections.keys().copied().max().unwrap_or(i32::MIN);
+            }
+        }
+        for key in &near {
+            let Some(ch) = self.chunks.get_mut(key) else {
+                continue;
+            };
+            for sec in ch.sections.values_mut() {
+                if sec.sky_computed {
+                    (sec.sky_light, sec.sky_saved, sec.sky_computed) = (None, false, false);
+                }
+                if sec.block_computed {
+                    (sec.block_light, sec.block_saved, sec.block_computed) = (None, false, false);
+                }
+            }
+        }
+        if self.needs_light() {
+            self.compute_lighting();
+        }
+        if let Ok(mut cache) = self.tint_cache.write() {
+            cache.clear();
+        }
+        if let Some(assets) = assets {
+            self.apply_biome_colormaps(assets);
+            if !region_keys.is_empty() {
+                self.add_beams(assets);
+            }
+        }
+        self.display_references = self.overlays.len()
+            + self
+                .chunks
+                .values()
+                .map(|c| c.displays.len())
+                .sum::<usize>();
+        self.overhang_index.retain(|_, refs| {
+            refs.retain(|&(x, _, z)| !region_keys.contains(&(floor_div16(x), floor_div16(z))));
+            !refs.is_empty()
+        });
+        self.build_overhang_index(Some(&region_keys));
+        self.refresh_bricks_of(Some(&near));
+        self.accel = Accel::build(&self.chunks);
+        Ok(changed)
+    }
+}
+
+/// How [`SceneCache::get_for_map`] produced a scene.
+#[derive(Debug, Clone, Copy)]
+pub struct SceneSource {
+    /// `hit`, `incremental` or `full`.
+    pub kind: &'static str,
+    /// Chunks re-read by an incremental load.
+    pub changed: Option<usize>,
+}
+
 pub struct SceneCache {
     entries: Mutex<Vec<CacheEntry>>,
     negative: Mutex<Vec<NegativeEntry>>,
@@ -3230,6 +3754,24 @@ impl SceneCache {
     }
 
     pub fn get(&self, path: &Path, assets: Option<&AssetPack>) -> Result<Arc<WorldScene>, String> {
+        self.get_for_map(path, "", assets).map(|(scene, _)| scene)
+    }
+
+    /// Like [`SceneCache::get`], and says how the scene was obtained.
+    pub fn get_for_map(
+        &self,
+        path: &Path,
+        map_id: &str,
+        assets: Option<&AssetPack>,
+    ) -> Result<(Arc<WorldScene>, SceneSource), String> {
+        let full = SceneSource {
+            kind: "full",
+            changed: None,
+        };
+        let hit = SceneSource {
+            kind: "hit",
+            changed: None,
+        };
         let abs = std::fs::canonicalize(path)
             .map_err(|e| format!("package path {}: {e}", path.display()))?;
         let meta =
@@ -3250,7 +3792,7 @@ impl SceneCache {
                 let scene = entry.scene.clone();
                 guard.push(entry);
                 self.hits.fetch_add(1, Ordering::Relaxed);
-                return Ok(scene);
+                return Ok((scene, hit));
             }
             guard.remove(pos);
         }
@@ -3266,30 +3808,22 @@ impl SceneCache {
         self.misses.fetch_add(1, Ordering::Relaxed);
 
         self.load_attempts.fetch_add(1, Ordering::Relaxed);
+        if let Some((scene, changed)) = self.reload_previous(&abs, map_id, assets) {
+            let scene = Arc::new(scene);
+            self.insert(key, map_id, scene.clone());
+            return Ok((
+                scene,
+                SceneSource {
+                    kind: "incremental",
+                    changed: Some(changed),
+                },
+            ));
+        }
         match load_world(&abs, assets) {
             Ok(scene) => {
                 let scene = Arc::new(scene);
-                if let Ok(mut guard) = self.entries.lock() {
-                    let bytes = scene.estimated_bytes();
-                    if let Some(pos) = guard.iter().position(|e| e.key == key) {
-                        guard.remove(pos);
-                    }
-                    guard.push(CacheEntry {
-                        key,
-                        scene: scene.clone(),
-                        bytes,
-                        last_used: Instant::now(),
-                    });
-                    // LRU eviction: drop the oldest while over budget or over the
-                    // world cap, always keeping the just-loaded world.
-                    while (guard.iter().map(|e| e.bytes).sum::<u64>() > self.max_bytes
-                        || guard.len() > MAX_CACHE_WORLDS)
-                        && guard.len() > 1
-                    {
-                        guard.remove(0);
-                    }
-                }
-                Ok(scene)
+                self.insert(key, map_id, scene.clone());
+                Ok((scene, full))
             }
             Err(err) => {
                 if let Ok(mut guard) = self.negative.lock() {
@@ -3304,6 +3838,85 @@ impl SceneCache {
                 }
                 Err(err)
             }
+        }
+    }
+
+    /// The newest cached scene of `map_id`, updated in place to the package
+    /// at `abs`. Only a scene nobody else holds can change in place; it
+    /// leaves the cache under its old key either way.
+    fn reload_previous(
+        &self,
+        abs: &Path,
+        map_id: &str,
+        assets: Option<&AssetPack>,
+    ) -> Option<(WorldScene, usize)> {
+        if map_id.is_empty() || abs.is_dir() {
+            return None;
+        }
+        let entry = {
+            let mut guard = self.entries.lock().ok()?;
+            let pos = guard
+                .iter()
+                .rposition(|e| e.map_id == map_id && !e.key.path.is_dir())?;
+            if Arc::strong_count(&guard[pos].scene) != 1 {
+                return None;
+            }
+            guard.remove(pos)
+        };
+        let mut scene = match Arc::try_unwrap(entry.scene) {
+            Ok(scene) => scene,
+            Err(scene) => {
+                self.put_back(entry.key, entry.map_id, scene);
+                return None;
+            }
+        };
+        match scene.reload_changed(abs, assets) {
+            Ok(changed) => Some((scene, changed)),
+            Err(_) => {
+                self.put_back(entry.key, entry.map_id, Arc::new(scene));
+                None
+            }
+        }
+    }
+
+    fn put_back(&self, key: CacheKey, map_id: String, scene: Arc<WorldScene>) {
+        if let Ok(mut guard) = self.entries.lock() {
+            let bytes = scene.estimated_bytes();
+            guard.insert(
+                0,
+                CacheEntry {
+                    key,
+                    map_id,
+                    scene,
+                    bytes,
+                    last_used: Instant::now(),
+                },
+            );
+        }
+    }
+
+    fn insert(&self, key: CacheKey, map_id: &str, scene: Arc<WorldScene>) {
+        let Ok(mut guard) = self.entries.lock() else {
+            return;
+        };
+        let bytes = scene.estimated_bytes();
+        if let Some(pos) = guard.iter().position(|e| e.key == key) {
+            guard.remove(pos);
+        }
+        guard.push(CacheEntry {
+            key,
+            map_id: map_id.to_owned(),
+            scene,
+            bytes,
+            last_used: Instant::now(),
+        });
+        // LRU eviction: drop the oldest while over budget or over the
+        // world cap, always keeping the just-loaded world.
+        while (guard.iter().map(|e| e.bytes).sum::<u64>() > self.max_bytes
+            || guard.len() > MAX_CACHE_WORLDS)
+            && guard.len() > 1
+        {
+            guard.remove(0);
         }
     }
 }

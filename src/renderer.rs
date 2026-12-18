@@ -294,6 +294,23 @@ pub struct CameraBasisEcho {
     pub height: u32,
 }
 
+/// Past this distance fog leaves under 7% of a surface (`apply_fog` caps at
+/// 0.85 before smoothing), so shots stop drawing terrain there, as the
+/// client's render distance does.
+pub(crate) const VIEW_DISTANCE: f64 = 384.0;
+
+/// How far a shot draws from the eye: [`VIEW_DISTANCE`] past the point where
+/// the view enters the world, so a camera far outside still sees the map.
+pub(crate) fn view_reach(w: &WorldScene, ox: f64, oy: f64, oz: f64) -> f64 {
+    let gap = |v: f64, lo: i32, hi: i32| (f64::from(lo) - v).max(v - f64::from(hi + 1)).max(0.0);
+    let (gx, gy, gz) = (
+        gap(ox, w.min_x, w.max_x),
+        gap(oy, w.min_y, w.max_y),
+        gap(oz, w.min_z, w.max_z),
+    );
+    (gx * gx + gy * gy + gz * gz).sqrt() + VIEW_DISTANCE
+}
+
 /// Max ray distance for a shot: the eye-to-far-corner distance of the world
 /// AABB (the farthest any in-bounds ray can travel), capped hard so a camera
 /// far outside the map still reaches it while a runaway ray cannot hang.
@@ -583,7 +600,8 @@ fn trace_ray(
     let Some((t_start, t_end_raw)) = clip_world_bounds(w, ox, oy, oz, inv_x, inv_y, inv_z) else {
         return (sky, RayMeta::default());
     };
-    let t_end = t_end_raw.min(max_ray_dist(w, ox, oy, oz));
+    let reach = view_reach(w, ox, oy, oz);
+    let t_end = t_end_raw.min(max_ray_dist(w, ox, oy, oz)).min(reach);
     if t_start > t_end {
         return (sky, RayMeta::default());
     }
@@ -661,11 +679,50 @@ fn trace_ray(
         }
         let t_next = t_max_x.min(t_max_y).min(t_max_z).min(t_end);
 
+        // Jump over empty space (64-block cubes, sections, 4x4x4 bricks) in one step.
+        let span = w.accel.empty_span(vx, vy, vz);
+        if span > 0 {
+            let cell = |v: i32| v.div_euclid(span) * span;
+            let (bx, by, bz) = (cell(vx), cell(vy), cell(vz));
+            let exit = |o: f64, inv: f64, b: i32, step: i32| {
+                let edge = if step > 0 { b + span } else { b };
+                (f64::from(edge) - o) * inv
+            };
+            let tx = exit(ox, inv_x, bx, step_x);
+            let ty = exit(oy, inv_y, by, step_y);
+            let tz = exit(oz, inv_z, bz, step_z);
+            let t_exit = tx.min(ty).min(tz);
+            if t_exit > t_end {
+                break;
+            }
+            let inside =
+                |o: f64, d: f64, b: i32| ((o + d * t_exit).floor() as i32).clamp(b, b + span - 1);
+            vx = inside(ox, dx, bx);
+            vy = inside(oy, dy, by);
+            vz = inside(oz, dz, bz);
+            (enter_nx, enter_ny, enter_nz) = (0, 0, 0);
+            if tx <= ty && tx <= tz {
+                vx = if step_x > 0 { bx + span } else { bx - 1 };
+                enter_nx = -step_x;
+            } else if ty <= tz {
+                vy = if step_y > 0 { by + span } else { by - 1 };
+                enter_ny = -step_y;
+            } else {
+                vz = if step_z > 0 { bz + span } else { bz - 1 };
+                enter_nz = -step_z;
+            }
+            t_cur = t_exit;
+            t_max_x = next_boundary(ox, dx, inv_x, vx, step_x);
+            t_max_y = next_boundary(oy, dy, inv_y, vy, step_y);
+            t_max_z = next_boundary(oz, dz, inv_z, vz, step_z);
+            continue;
+        }
         let ck = (floor_div16(vx), floor_div16(vz));
         if ck != last_chunk_key {
             last_chunk_key = ck;
             last_chunk = w.chunks.get(&ck);
         }
+        let cy = floor_div16(vy);
 
         if let Some(ch) = last_chunk {
             // Check block_display entities overlapping this chunk within [t_cur, t_next].
@@ -715,7 +772,6 @@ fn trace_ray(
                 }
             }
 
-            let cy = floor_div16(vy);
             let id = ch
                 .sections
                 .get(&cy)
@@ -883,6 +939,7 @@ fn trace_ray(
                     hz,
                     sky,
                 );
+                let col = fade_out(col, sky, chosen.t, reach);
                 let alpha = if chosen.translucent {
                     let alpha = f32::from(chosen.sample.a) / 255.0;
                     if is_disp {
@@ -2266,6 +2323,18 @@ fn tinted(c: Rgb, tint: Rgb) -> Rgb {
     Rgb::new(c.r * tint.r, c.g * tint.g, c.b * tint.b)
 }
 
+/// Dissolves a surface fully into the sky over the last 96 blocks before
+/// `reach`, so the end of the drawn range leaves no edge.
+#[inline]
+pub(crate) fn fade_out(surf: Rgb, sky: Rgb, dist: f64, reach: f64) -> Rgb {
+    const BAND: f64 = 96.0;
+    if dist <= reach - BAND {
+        return surf;
+    }
+    let f = ((dist - (reach - BAND)) / BAND).clamp(0.0, 1.0) as f32;
+    surf.lerp(sky, f * f * (3.0 - 2.0 * f))
+}
+
 #[inline]
 fn apply_fog(surf: Rgb, sky: Rgb, dist: f64) -> Rgb {
     // Vanilla-style smooth distance fog starting around 96 blocks.
@@ -2409,6 +2478,7 @@ mod tests {
             tris: vec![tri],
             invisible: false,
             full_opaque: false,
+            occludes: false,
             is_full_cube: false,
             transparent: false,
             is_water: false,

@@ -12,7 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 base64 = "0.22"
-flate2 = "1"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 mimalloc = { version = "0.1", default-features = false }
 png = "0.17"
 rayon = "1"

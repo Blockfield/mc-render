@@ -150,10 +150,23 @@ impl NbtBudget {
 
 pub(crate) fn parse_region(
     data: &[u8],
+    coords: (i32, i32),
+    budget: &mut NbtBudget,
+    external: impl FnMut(i32, i32) -> Result<Vec<u8>, String>,
+    ingest: impl FnMut(i32, i32, u64, Result<FxHashMap<String, NbtValue>, String>) -> bool,
+) {
+    parse_region_filtered(data, coords, budget, external, |_, _, _| true, ingest);
+}
+
+/// [`parse_region`] that decodes only chunks `want` accepts by position and
+/// stored-bytes hash; unreadable slots reach `want` with hash 0.
+pub(crate) fn parse_region_filtered(
+    data: &[u8],
     (rx, rz): (i32, i32),
     budget: &mut NbtBudget,
     mut external: impl FnMut(i32, i32) -> Result<Vec<u8>, String>,
-    mut ingest: impl FnMut(i32, i32, Result<FxHashMap<String, NbtValue>, String>) -> bool,
+    mut want: impl FnMut(i32, i32, u64) -> bool,
+    mut ingest: impl FnMut(i32, i32, u64, Result<FxHashMap<String, NbtValue>, String>) -> bool,
 ) {
     let mut decomp_buf = Vec::with_capacity(65536);
     for (i, entry) in data[..4096].as_chunks::<4>().0.iter().enumerate() {
@@ -164,6 +177,7 @@ pub(crate) fn parse_region(
         }
         let cx = rx * 32 + (i % 32) as i32;
         let cz = rz * 32 + (i / 32) as i32;
+        let mut content = 0u64;
         let root = (|| {
             let start = offset * 4096;
             if offset < 2 || sectors == 0 {
@@ -188,6 +202,10 @@ pub(crate) fn parse_region(
             } else {
                 inline
             };
+            content = content_hash(compression, payload);
+            if !want(cx, cz, content) {
+                return Err(String::new());
+            }
             decomp_buf.clear();
             decompress_chunk(compression & 0x7f, payload, budget, &mut decomp_buf)
                 .map_err(|reason| format!("{reason} (compression {})", compression & 0x7f))?;
@@ -202,10 +220,29 @@ pub(crate) fn parse_region(
             }
             Ok(root)
         })();
-        if !ingest(cx, cz, root) || budget.left == 0 {
+        if matches!(&root, Err(e) if e.is_empty()) {
+            continue;
+        }
+        if !ingest(cx, cz, content, root) || budget.left == 0 {
             break;
         }
     }
+}
+
+/// Identity of a stored chunk: equal stored bytes give equal hashes, so a
+/// reloaded package keeps the meshes and parsed data of its unchanged chunks.
+pub(crate) fn content_hash(compression: u8, payload: &[u8]) -> u64 {
+    use std::hash::Hasher;
+    let mut h = rustc_hash::FxHasher::default();
+    h.write_u8(compression);
+    h.write_usize(payload.len());
+    let (words, rest) = payload.as_chunks::<8>();
+    for w in words {
+        h.write_u64(u64::from_le_bytes(*w));
+    }
+    h.write(rest);
+    // Never 0: 0 marks a chunk without stored terrain.
+    h.finish() | 1
 }
 
 fn decompress_chunk(
