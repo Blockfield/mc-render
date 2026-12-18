@@ -23,7 +23,19 @@ const TRI: u8 = 16;
 const FLIP: u8 = 32;
 /// Display faces keep the colour computed when the frame built them.
 const ENTITY: u8 = 64;
-const UNLIT: f32 = -1.0;
+/// Corner colour byte that marks a face not lit yet.
+const UNLIT: u8 = u8::MAX;
+const UNLIT_CORNERS: Corners = [[UNLIT; 3]; 4];
+/// Light per corner, 0..2 in steps of 1/127, so a face stays 96 bytes.
+type Corners = [[u8; 3]; 4];
+
+fn pack_light(c: [f32; 3]) -> [u8; 3] {
+    c.map(|v| (v * 127.).round().clamp(0., 254.) as u8)
+}
+
+fn unpack_light(c: [u8; 3]) -> [f32; 3] {
+    c.map(|v| f32::from(v) / 127.)
+}
 
 /// One quad (a parallelogram `o`, `o + e1`, `o + e1 + e2`, `o + e2`) or
 /// triangle with affine texture coordinates.
@@ -34,8 +46,9 @@ struct Face {
     uv: [f32; 2],
     du: [f32; 2],
     dv: [f32; 2],
-    /// `[UNLIT, ..]` until the first painted texel computes it.
-    color: Cell<[f32; 3]>,
+    /// Light at corners 0..3 (see `corner`), interpolated across the face
+    /// like the client's smooth lighting; `UNLIT` until first painted.
+    color: Cell<Corners>,
     block: [i32; 3],
     tex: u32,
     /// Static tint (255 = none), applied unless `tint_kind` is dynamic.
@@ -436,7 +449,7 @@ impl Builder<'_> {
             uv: uv[0],
             du: [uv[1][0] - uv[0][0], uv[1][1] - uv[0][1]],
             dv: [uv[3][0] - uv[0][0], uv[3][1] - uv[0][1]],
-            color: Cell::new([UNLIT; 3]),
+            color: Cell::new(UNLIT_CORNERS),
             block,
             tex,
             tint,
@@ -532,7 +545,7 @@ impl Builder<'_> {
                     uv: t[0],
                     du: [t[1][0] - t[0][0], t[1][1] - t[0][1]],
                     dv: [t[2][0] - t[1][0], t[2][1] - t[1][1]],
-                    color: Cell::new([UNLIT; 3]),
+                    color: Cell::new(UNLIT_CORNERS),
                     block: [x, y, z],
                     tex,
                     tint: [255; 3],
@@ -799,7 +812,7 @@ impl Builder<'_> {
             uv: uv[0],
             du: [uv[1][0] - uv[0][0], uv[1][1] - uv[0][1]],
             dv,
-            color: Cell::new([UNLIT; 3]),
+            color: Cell::new(UNLIT_CORNERS),
             block,
             tex,
             tint: tint_bytes(tint),
@@ -848,7 +861,7 @@ impl Builder<'_> {
                     *c *= t[i] as f32 / 255.;
                 }
             }
-            face.color.set(color);
+            face.color.set([pack_light(color); 4]);
             face.flags |= ENTITY;
         }
         self.faces.push(face);
@@ -882,6 +895,9 @@ struct Vertex {
     z: f32,
     u: f32,
     v: f32,
+    /// Face parameters along e1 and e2, for the corner light.
+    s: f32,
+    t: f32,
 }
 impl Vertex {
     fn mix(self, b: Self, t: f32) -> Self {
@@ -891,6 +907,8 @@ impl Vertex {
             z: self.z + (b.z - self.z) * t,
             u: self.u + (b.u - self.u) * t,
             v: self.v + (b.v - self.v) * t,
+            s: self.s + (b.s - self.s) * t,
+            t: self.t + (b.t - self.t) * t,
         }
     }
 }
@@ -907,14 +925,15 @@ struct Frame<'a> {
 }
 
 impl Frame<'_> {
-    fn color(&self, face: &Face) -> Point {
+    /// The face's corner light, computed on first use.
+    fn corners(&self, face: &Face) -> [[f32; 3]; 4] {
         let c = face.color.get();
-        if c[0] != UNLIT {
-            return c;
+        if c[0][0] != UNLIT {
+            return c.map(unpack_light);
         }
         let n = face.normal();
         let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-12);
-        let hit = ModelHit {
+        let base = ModelHit {
             nx: f64::from(n[0] / len),
             ny: f64::from(n[1] / len),
             nz: f64::from(n[2] / len),
@@ -927,29 +946,43 @@ impl Frame<'_> {
         };
         let center = face.center();
         let [x, y, z] = face.block;
-        let lit = shade_hit(
-            self.world,
-            self.lut,
-            x,
-            y,
-            z,
-            &hit,
-            face.flags & AO != 0,
-            None,
-            None,
-            f64::from(center[0]),
-            f64::from(center[1]),
-            f64::from(center[2]),
-            Rgb::default(),
-        );
-        let mut c = [lit.r, lit.g, lit.b];
-        if !face.tint_kind.is_dynamic() {
-            for (v, t) in c.iter_mut().zip(face.tint) {
-                *v *= f32::from(t) / 255.;
+        let corners: Corners = std::array::from_fn(|i| {
+            // Just inside the corner, so the sample stays on this block.
+            let (p, _) = face.corner(i);
+            let p: Point = std::array::from_fn(|k| p[k] + (center[k] - p[k]) * 0.02);
+            let f = |k: usize, b: i32| (p[k] - b as f32).clamp(0., 1.);
+            // Face-local (u, v) of smooth_minecraft_light for this side.
+            let (u, v) = match face.axis {
+                [_, a, _] if a != 0 => (f(0, x), 1. - f(2, z)),
+                [a, _, _] if a != 0 => (f(2, z), f(1, y)),
+                _ => (f(0, x), f(1, y)),
+            };
+            let hit = ModelHit { u, v, ..base };
+            let lit = shade_hit(
+                self.world,
+                self.lut,
+                x,
+                y,
+                z,
+                &hit,
+                face.flags & AO != 0,
+                None,
+                None,
+                f64::from(p[0]),
+                f64::from(p[1]),
+                f64::from(p[2]),
+                Rgb::default(),
+            );
+            let mut c = [lit.r, lit.g, lit.b];
+            if !face.tint_kind.is_dynamic() {
+                for (v, t) in c.iter_mut().zip(face.tint) {
+                    *v *= f32::from(t) / 255.;
+                }
             }
-        }
-        face.color.set(c);
-        c
+            pack_light(c)
+        });
+        face.color.set(corners);
+        corners.map(unpack_light)
     }
 
     fn draw(&mut self, groups: &[&[Face]], overlay: bool, cb: &CamBasis) {
@@ -1020,6 +1053,8 @@ impl Frame<'_> {
                 z: dot(b.forward) as f32,
                 u: uv[0],
                 v: uv[1],
+                s: if i == 1 || i == 2 { 1. } else { 0. },
+                t: if i >= 2 { 1. } else { 0. },
             }
         };
         let n = f.corners();
@@ -1051,6 +1086,8 @@ impl Frame<'_> {
             p.y = (1. + p.y * p.z) * (h as f32 * 0.5);
             p.u *= p.z;
             p.v *= p.z;
+            p.s *= p.z;
+            p.t *= p.z;
             if p.x > 0. {
                 outside &= !1;
             }
@@ -1096,6 +1133,8 @@ impl Frame<'_> {
         let (zx, zy) = grad(|p| p.z);
         let (gux, guy) = grad(|p| p.u);
         let (gvx, gvy) = grad(|p| p.v);
+        let (gsx, gsy) = grad(|p| p.s);
+        let (gtx, gty) = grad(|p| p.t);
         let (ux, uy, vx, vy) = (gux * tw, guy * tw, gvx * th, gvy * th);
         let footprint = |p: &Vertex| {
             let d = 1. / p.z;
@@ -1150,6 +1189,8 @@ impl Frame<'_> {
                 z: o.z + zy * dy,
                 u: o.u + guy * dy,
                 v: o.v + gvy * dy,
+                s: o.s + gsy * dy,
+                t: o.t + gty * dy,
             };
             let rv = 1. - py as f64 * 2. / h as f64;
             let row_ray = 1. + (rv * b.half_h).powi(2);
@@ -1161,6 +1202,8 @@ impl Frame<'_> {
                     z: row.z + zx * dx,
                     u: row.u + gux * dx,
                     v: row.v + gvx * dx,
+                    s: row.s + gsx * dx,
+                    t: row.t + gtx * dx,
                     ..row
                 };
                 // Coplanar faces of one model tie up to rounding; the later one
@@ -1178,7 +1221,13 @@ impl Frame<'_> {
                 if texel.a == 0 || (!translucent && texel.a <= 12) {
                     continue;
                 }
-                let color = self.color(f);
+                let [c0, c1, c2, c3] = self.corners(f);
+                let (fs, ft) = ((p.s * d).clamp(0., 1.), (p.t * d).clamp(0., 1.));
+                let color: [f32; 3] = std::array::from_fn(|k| {
+                    let bot = c0[k] + (c1[k] - c0[k]) * fs;
+                    let top = c3[k] + (c2[k] - c3[k]) * fs;
+                    bot + (top - bot) * ft
+                });
                 let c = Rgb::new(
                     color[0] * texel.r as f32 / 255.,
                     color[1] * texel.g as f32 / 255.,
@@ -1421,7 +1470,7 @@ impl Cache {
             self.lighting = Some((env, cam.night_vision));
             for m in self.sections.values() {
                 for f in &m.faces {
-                    f.color.set([UNLIT; 3]);
+                    f.color.set(UNLIT_CORNERS);
                 }
             }
         }
