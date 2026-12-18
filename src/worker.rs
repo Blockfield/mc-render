@@ -164,6 +164,9 @@ pub struct Timings {
     pub scene: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub changed_chunks: Option<usize>,
+    /// Why a full load replaced an incremental one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub incremental_fallback: Option<String>,
     pub render_ms: u64,
     pub encode_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -247,6 +250,7 @@ fn render_request(
     match loaded.and_then(|(scene, how)| {
         timings.scene = how.kind;
         timings.changed_chunks = how.changed;
+        timings.incremental_fallback = how.fallback;
         let rendering = std::time::Instant::now();
         let cell = |y: f64| {
             scene.camera_cell_at(cam.x.floor() as i32, y.floor() as i32, cam.z.floor() as i32)

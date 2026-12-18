@@ -3544,7 +3544,7 @@ impl WorldScene {
                 },
             );
             if over {
-                return Err("too many changed chunks".into());
+                return Err(format!("over {MAX_INCREMENTAL_CHUNKS} changed chunks"));
             }
         }
         let gone_region: Vec<(i32, i32)> = self
@@ -3570,7 +3570,10 @@ impl WorldScene {
             .chain(gone_entities.iter().copied())
             .collect();
         if region_keys.len() + entity_keys.len() > MAX_INCREMENTAL_CHUNKS {
-            return Err("too many changed chunks".into());
+            return Err(format!(
+                "{} changed chunks (limit {MAX_INCREMENTAL_CHUNKS})",
+                region_keys.len() + entity_keys.len()
+            ));
         }
         // Curves are deduplicated across the chunks they cross.
         if region_keys.iter().any(|k| self.curve_chunks.contains(k))
@@ -3689,12 +3692,14 @@ impl WorldScene {
 }
 
 /// How [`SceneCache::get_for_map`] produced a scene.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct SceneSource {
     /// `hit`, `incremental` or `full`.
     pub kind: &'static str,
     /// Chunks re-read by an incremental load.
     pub changed: Option<usize>,
+    /// Why a cached scene of the same map could not be updated in place.
+    pub fallback: Option<String>,
 }
 
 pub struct SceneCache {
@@ -3764,13 +3769,15 @@ impl SceneCache {
         map_id: &str,
         assets: Option<&AssetPack>,
     ) -> Result<(Arc<WorldScene>, SceneSource), String> {
-        let full = SceneSource {
+        let mut full = SceneSource {
             kind: "full",
             changed: None,
+            fallback: None,
         };
         let hit = SceneSource {
             kind: "hit",
             changed: None,
+            fallback: None,
         };
         let abs = std::fs::canonicalize(path)
             .map_err(|e| format!("package path {}: {e}", path.display()))?;
@@ -3808,16 +3815,21 @@ impl SceneCache {
         self.misses.fetch_add(1, Ordering::Relaxed);
 
         self.load_attempts.fetch_add(1, Ordering::Relaxed);
-        if let Some((scene, changed)) = self.reload_previous(&abs, map_id, assets) {
-            let scene = Arc::new(scene);
-            self.insert(key, map_id, scene.clone());
-            return Ok((
-                scene,
-                SceneSource {
-                    kind: "incremental",
-                    changed: Some(changed),
-                },
-            ));
+        match self.reload_previous(&abs, map_id, assets) {
+            Ok(Some((scene, changed))) => {
+                let scene = Arc::new(scene);
+                self.insert(key, map_id, scene.clone());
+                return Ok((
+                    scene,
+                    SceneSource {
+                        kind: "incremental",
+                        changed: Some(changed),
+                        fallback: None,
+                    },
+                ));
+            }
+            Ok(None) => {}
+            Err(reason) => full.fallback = Some(reason),
         }
         match load_world(&abs, assets) {
             Ok(scene) => {
@@ -3849,17 +3861,22 @@ impl SceneCache {
         abs: &Path,
         map_id: &str,
         assets: Option<&AssetPack>,
-    ) -> Option<(WorldScene, usize)> {
+    ) -> Result<Option<(WorldScene, usize)>, String> {
         if map_id.is_empty() || abs.is_dir() {
-            return None;
+            return Ok(None);
         }
         let entry = {
-            let mut guard = self.entries.lock().ok()?;
-            let pos = guard
+            let Ok(mut guard) = self.entries.lock() else {
+                return Ok(None);
+            };
+            let Some(pos) = guard
                 .iter()
-                .rposition(|e| e.map_id == map_id && !e.key.path.is_dir())?;
+                .rposition(|e| e.map_id == map_id && !e.key.path.is_dir())
+            else {
+                return Ok(None);
+            };
             if Arc::strong_count(&guard[pos].scene) != 1 {
-                return None;
+                return Err("previous scene still in use".into());
             }
             guard.remove(pos)
         };
@@ -3867,16 +3884,15 @@ impl SceneCache {
             Ok(scene) => scene,
             Err(scene) => {
                 self.put_back(entry.key, entry.map_id, scene);
-                return None;
+                return Err("previous scene still in use".into());
             }
         };
-        match scene.reload_changed(abs, assets) {
-            Ok(changed) => Some((scene, changed)),
-            Err(_) => {
-                self.put_back(entry.key, entry.map_id, Arc::new(scene));
-                None
-            }
-        }
+        // On failure the old scene is dropped, not kept: a newer package of
+        // the same map supersedes it, and two resident copies of one map
+        // would double the worker's memory.
+        scene
+            .reload_changed(abs, assets)
+            .map(|changed| Some((scene, changed)))
     }
 
     fn put_back(&self, key: CacheKey, map_id: String, scene: Arc<WorldScene>) {

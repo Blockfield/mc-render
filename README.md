@@ -70,7 +70,7 @@ When `--assets` is omitted, `mc-render` probes `MC_RENDER_ASSETS`, `CP_RENDER_AS
 {"id":"shot-1","ok":true,"pngBase64":"..."}
 ```
 
-Successful responses also carry `timings`: `loadMs` (scene lookup or load), `scene` (`"hit"` for a cached scene, `"incremental"` when only changed chunks were reloaded, `"full"`), `changedChunks` (incremental only), `renderMs`, `encodeMs`, and for raster shots `raster` (`meshMs`, `drawMs`, `sectionsBuilt`, `sectionsCached`, `sectionsStreamed`, `faces`, `meshMib`).
+Successful responses also carry `timings`: `loadMs` (scene lookup or load), `scene` (`"hit"` for a cached scene, `"incremental"` when only changed chunks were reloaded, `"full"`), `changedChunks` (incremental only), `incrementalFallback` (why a cached scene of the same map could not be updated in place; that scene is then dropped), `renderMs`, `encodeMs`, and for raster shots `raster` (`meshMs`, `drawMs`, `sectionsBuilt`, `sectionsCached`, `sectionsStreamed`, `faces`, `meshMib`).
 
 `mapId` names the map a package belongs to. A new package of the same map whose chunks changed in at most 512 chunks (and not in track curves) is loaded incrementally: only those chunks are decoded, and light is recomputed around them, so a shot after an edit costs about as much as a cached one.
 
