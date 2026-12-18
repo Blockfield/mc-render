@@ -202,13 +202,13 @@ pub(crate) fn parse_region_filtered(
             } else {
                 inline
             };
-            content = content_hash(compression, payload);
-            if !want(cx, cz, content) {
-                return Err(String::new());
-            }
             decomp_buf.clear();
             decompress_chunk(compression & 0x7f, payload, budget, &mut decomp_buf)
                 .map_err(|reason| format!("{reason} (compression {})", compression & 0x7f))?;
+            content = content_hash(&decomp_buf);
+            if !want(cx, cz, content) {
+                return Err(String::new());
+            }
             let root = parse_nbt(&decomp_buf, budget)
                 .map_err(|reason| format!("invalid NBT: {reason}"))?;
             for (key, expected) in [("xPos", cx), ("zPos", cz)] {
@@ -229,18 +229,35 @@ pub(crate) fn parse_region_filtered(
     }
 }
 
-/// Identity of a stored chunk: equal stored bytes give equal hashes, so a
-/// reloaded package keeps the meshes and parsed data of its unchanged chunks.
-pub(crate) fn content_hash(compression: u8, payload: &[u8]) -> u64 {
+/// Identity of a stored chunk's content: equal NBT gives equal hashes, so a
+/// reloaded package keeps the meshes and parsed data of its unchanged
+/// chunks. The server rewrites every loaded chunk's `LastUpdate` and
+/// `InhabitedTime` on save; those values are left out, or one edit would
+/// look like a change to every chunk near a player.
+pub(crate) fn content_hash(nbt: &[u8]) -> u64 {
     use std::hash::Hasher;
-    let mut h = rustc_hash::FxHasher::default();
-    h.write_u8(compression);
-    h.write_usize(payload.len());
-    let (words, rest) = payload.as_chunks::<8>();
-    for w in words {
-        h.write_u64(u64::from_le_bytes(*w));
+    let mut skip: [Option<usize>; 2] = [None; 2];
+    for (slot, name) in skip.iter_mut().zip([&b"LastUpdate"[..], b"InhabitedTime"]) {
+        let mut tag = vec![4u8, 0, name.len() as u8];
+        tag.extend_from_slice(name);
+        *slot = nbt
+            .windows(tag.len())
+            .position(|w| w == tag.as_slice())
+            .map(|at| at + tag.len())
+            .filter(|&at| at + 8 <= nbt.len());
     }
-    h.write(rest);
+    let mut h = rustc_hash::FxHasher::default();
+    h.write_usize(nbt.len());
+    let mut from = 0;
+    let mut cuts: Vec<usize> = skip.iter().flatten().copied().collect();
+    cuts.sort_unstable();
+    for at in cuts {
+        if at >= from {
+            h.write(&nbt[from..at]);
+            from = at + 8;
+        }
+    }
+    h.write(&nbt[from.min(nbt.len())..]);
     // Never 0: 0 marks a chunk without stored terrain.
     h.finish() | 1
 }
@@ -487,4 +504,29 @@ pub(crate) fn parse_region_coords(name: &str) -> Option<(i32, i32)> {
     // Leave space for chunk-to-block conversion, neighbors and the world bound.
     let limit = (-60_000..=60_000).contains(&x) && (-60_000..=60_000).contains(&z);
     (limit && parts.next() == Some("mca") && parts.next().is_none()).then_some((x, z))
+}
+
+#[cfg(test)]
+mod content_hash_tests {
+    use super::content_hash;
+
+    fn chunk(last_update: i64, inhabited: i64, block: u8) -> Vec<u8> {
+        let mut out = vec![10, 0, 0];
+        for (name, v) in [("LastUpdate", last_update), ("InhabitedTime", inhabited)] {
+            out.extend_from_slice(&[4, 0, name.len() as u8]);
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+        out.extend_from_slice(&[1, 0, 1, b'b', block, 0]);
+        out
+    }
+
+    #[test]
+    fn save_timestamps_do_not_change_the_hash() {
+        assert_eq!(
+            content_hash(&chunk(1, 2, 7)),
+            content_hash(&chunk(900, 4000, 7))
+        );
+        assert_ne!(content_hash(&chunk(1, 2, 7)), content_hash(&chunk(1, 2, 8)));
+    }
 }
