@@ -151,9 +151,9 @@ pub(crate) enum Origin {
 #[derive(Debug, Default)]
 pub struct SectionData {
     pub uniform: u16,
-    pub blocks: Option<Box<[u16; 4096]>>,
-    pub sky_light: Option<Box<[u8; 2048]>>,
-    pub block_light: Option<Box<[u8; 2048]>>,
+    pub blocks: Option<Blocks>,
+    pub sky_light: Option<Nibbles>,
+    pub block_light: Option<Nibbles>,
     /// The sky channel holds saved or already computed values; missing data is rebuilt.
     pub sky_saved: bool,
     /// The sky channel was filled by [`WorldScene::compute_lighting`], not read.
@@ -172,45 +172,142 @@ pub struct SectionData {
     pub bricks: u64,
 }
 
+/// A section's light channel, four bits per cell; a section at one level
+/// throughout (open sky, solid rock) keeps a single value.
+#[derive(Debug, Clone)]
+pub enum Nibbles {
+    Uniform(u8),
+    Full(Box<[u8; 2048]>),
+}
+
+impl Nibbles {
+    #[inline]
+    pub fn get(&self, idx: usize) -> u8 {
+        match self {
+            Self::Uniform(v) => *v,
+            Self::Full(arr) => (arr[idx >> 1] >> ((idx & 1) * 4)) & 0x0f,
+        }
+    }
+
+    #[inline]
+    pub fn set(&mut self, idx: usize, lvl: u8) {
+        if let Self::Uniform(v) = *self {
+            if v == lvl & 0x0f {
+                return;
+            }
+            *self = Self::Full(Box::new([v | (v << 4); 2048]));
+        }
+        if let Self::Full(arr) = self {
+            let shift = (idx & 1) * 4;
+            arr[idx >> 1] = (arr[idx >> 1] & !(0x0f << shift)) | ((lvl & 0x0f) << shift);
+        }
+    }
+
+    /// Folds a channel at one level throughout into `Uniform`.
+    pub fn compact(&mut self) {
+        if let Self::Full(arr) = self {
+            let first = arr[0];
+            if first >> 4 == first & 0x0f && arr.iter().all(|&b| b == first) {
+                *self = Self::Uniform(first & 0x0f);
+            }
+        }
+    }
+
+    pub fn bytes(&self) -> usize {
+        match self {
+            Self::Uniform(_) => 0,
+            Self::Full(_) => 2048,
+        }
+    }
+}
+
+/// Block ids of a section, `(y << 8) | (z << 4) | x`: a byte per cell into
+/// a section palette when it has at most 256 ids, else two bytes per cell.
+#[derive(Debug, Clone)]
+pub enum Blocks {
+    Narrow {
+        palette: Box<[u16]>,
+        cells: Box<[u8; 4096]>,
+    },
+    Wide(Box<[u16; 4096]>),
+}
+
+impl Blocks {
+    pub fn pack(ids: Box<[u16; 4096]>) -> Self {
+        let mut palette: Vec<u16> = Vec::new();
+        let mut cells = Box::new([0u8; 4096]);
+        let mut last = (u16::MAX, 0u8);
+        for (cell, &id) in cells.iter_mut().zip(ids.iter()) {
+            if id != last.0 {
+                let at = match palette.iter().position(|&p| p == id) {
+                    Some(at) => at,
+                    None if palette.len() < 256 => {
+                        palette.push(id);
+                        palette.len() - 1
+                    }
+                    None => return Self::Wide(ids),
+                };
+                last = (id, at as u8);
+            }
+            *cell = last.1;
+        }
+        Self::Narrow {
+            palette: palette.into_boxed_slice(),
+            cells,
+        }
+    }
+
+    #[inline]
+    pub fn get(&self, i: usize) -> u16 {
+        match self {
+            Self::Narrow { palette, cells } => palette[usize::from(cells[i])],
+            Self::Wide(ids) => ids[i],
+        }
+    }
+
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = u16> + ExactSizeIterator + '_ {
+        (0..4096).map(|i| self.get(i))
+    }
+
+    pub fn bytes(&self) -> usize {
+        match self {
+            Self::Narrow { palette, .. } => 4096 + palette.len() * 2,
+            Self::Wide(_) => 8192,
+        }
+    }
+}
+
 impl SectionData {
     #[inline]
     pub fn block_at(&self, lx: usize, ly: usize, lz: usize) -> u16 {
         match &self.blocks {
-            Some(arr) => arr[(ly << 8) | (lz << 4) | lx],
+            Some(b) => b.get((ly << 8) | (lz << 4) | lx),
             None => self.uniform,
         }
     }
 
     #[inline]
     pub fn sky_at(&self, idx: usize) -> u8 {
-        match &self.sky_light {
-            Some(arr) => (arr[idx >> 1] >> ((idx & 1) * 4)) & 0x0f,
-            None => 0,
-        }
+        self.sky_light.as_ref().map_or(0, |n| n.get(idx))
     }
 
     #[inline]
     pub fn set_sky_at(&mut self, idx: usize, lvl: u8) {
-        let arr = self.sky_light.get_or_insert_with(|| Box::new([0u8; 2048]));
-        let shift = (idx & 1) * 4;
-        arr[idx >> 1] = (arr[idx >> 1] & !(0x0f << shift)) | ((lvl & 0x0f) << shift);
+        self.sky_light
+            .get_or_insert(Nibbles::Uniform(0))
+            .set(idx, lvl);
     }
 
     #[inline]
     pub fn block_light_at(&self, idx: usize) -> u8 {
-        match &self.block_light {
-            Some(arr) => (arr[idx >> 1] >> ((idx & 1) * 4)) & 0x0f,
-            None => 0,
-        }
+        self.block_light.as_ref().map_or(0, |n| n.get(idx))
     }
 
     #[inline]
     pub fn set_block_light_at(&mut self, idx: usize, lvl: u8) {
-        let arr = self
-            .block_light
-            .get_or_insert_with(|| Box::new([0u8; 2048]));
-        let shift = (idx & 1) * 4;
-        arr[idx >> 1] = (arr[idx >> 1] & !(0x0f << shift)) | ((lvl & 0x0f) << shift);
+        self.block_light
+            .get_or_insert(Nibbles::Uniform(0))
+            .set(idx, lvl);
     }
 }
 
@@ -254,10 +351,11 @@ impl ChunkData {
                 Some(arr) => {
                     let mut bits = 0u64;
                     // One row of 16 cells is four bricks along x.
-                    for (row, cells) in arr.chunks_exact(16).enumerate() {
+                    for row in 0..256 {
                         let base = ((row >> 6) << 4) | (((row & 15) >> 2) << 2);
-                        for (bx, quad) in cells.chunks_exact(4).enumerate() {
-                            if quad.iter().any(|&id| id != 0) {
+                        for bx in 0..4 {
+                            let at = row * 16 + bx * 4;
+                            if (at..at + 4).any(|i| arr.get(i) != 0) {
                                 bits |= 1 << (base | bx);
                             }
                         }
@@ -662,7 +760,7 @@ impl WorldScene {
                 // Collect overhanging voxels in this section.
                 let mut hits: Vec<(usize, u16)> = Vec::new();
                 if let Some(arr) = sec.blocks.as_ref() {
-                    for (i, &id) in arr.iter().enumerate() {
+                    for (i, id) in arr.iter().enumerate() {
                         if id != 0 && check(id) {
                             hits.push((i, id));
                         }
@@ -1096,12 +1194,12 @@ impl WorldScene {
         for chunk in self.chunks.values() {
             for section in chunk.sections.values() {
                 // 4096 voxel ids plus the optional packed 4-bit light planes and cells.
-                bytes += 4096 * 2;
-                if section.sky_light.is_some() {
-                    bytes += 2048;
-                }
-                if section.block_light.is_some() {
-                    bytes += 2048;
+                bytes += section.blocks.as_ref().map_or(0, Blocks::bytes) as u64;
+                for n in [&section.sky_light, &section.block_light]
+                    .into_iter()
+                    .flatten()
+                {
+                    bytes += n.bytes() as u64;
                 }
                 if section.biomes.is_some() {
                     bytes += 64;
@@ -1248,6 +1346,12 @@ impl WorldScene {
                 sec.block_computed |= !sec.block_saved;
                 sec.sky_saved = true;
                 sec.block_saved = true;
+                for n in [&mut sec.sky_light, &mut sec.block_light]
+                    .into_iter()
+                    .flatten()
+                {
+                    n.compact();
+                }
             }
         }
         self.has_light = true;
@@ -1309,7 +1413,7 @@ impl WorldScene {
                         };
                         if let Some(blocks) = &sec.blocks {
                             if let Some(idx) =
-                                blocks.iter().rposition(|&id| self.defs[id as usize].opaque)
+                                blocks.iter().rposition(|id| self.defs[id as usize].opaque)
                             {
                                 return cy * 16 + (idx >> 8) as i32;
                             }
@@ -1885,10 +1989,17 @@ fn ingest_region_chunk(
             scene.warn(format!("chunk ({cx}, {cz}): duplicate section Y={sy}"));
             continue;
         }
-        let sky_l = sm.get_mut("SkyLight").and_then(NbtValue::take_light_array);
-        let blk_l = sm
+        let mut sky_l = sm
+            .get_mut("SkyLight")
+            .and_then(NbtValue::take_light_array)
+            .map(Nibbles::Full);
+        let mut blk_l = sm
             .get_mut("BlockLight")
-            .and_then(NbtValue::take_light_array);
+            .and_then(NbtValue::take_light_array)
+            .map(Nibbles::Full);
+        for n in [&mut sky_l, &mut blk_l].into_iter().flatten() {
+            n.compact();
+        }
         let (sky_saved, block_saved) = (sky_l.is_some() || trusted, blk_l.is_some() || trusted);
         if sky_l.is_some() || blk_l.is_some() {
             scene.has_light = true;
@@ -2046,7 +2157,7 @@ fn ingest_region_chunk(
                     sy,
                     SectionData {
                         uniform: 0,
-                        blocks: Some(blocks),
+                        blocks: Some(Blocks::pack(blocks)),
                         sky_light: sky_l,
                         block_light: blk_l,
                         sky_saved,

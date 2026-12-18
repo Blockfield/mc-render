@@ -1223,8 +1223,18 @@ impl Frame<'_> {
             };
             let rv = 1. - py as f64 * 2. / h as f64;
             let row_ray = 1. + (rv * b.half_h).powi(2);
-            let x0 = (left.x - 0.5).ceil().max(0.) as usize;
-            for x in x0..w.min((right.x - 0.5).ceil().max(0.) as usize) {
+            // A display face thinner than a pixel (a distant beacon beam)
+            // would hit pixel centres only here and there: draw it one
+            // pixel wide, blended by the share of the pixel it covers.
+            let span = right.x - left.x;
+            let (x0, x1, cover) = if f.flags & ENTITY != 0 && span < 1. {
+                let mid = ((left.x + right.x) * 0.5).floor().max(0.) as usize;
+                (mid, (mid + 1).min(w), span.max(0.))
+            } else {
+                let x0 = (left.x - 0.5).ceil().max(0.) as usize;
+                (x0, w.min((right.x - 0.5).ceil().max(0.) as usize), 1.)
+            };
+            for x in x0..x1 {
                 let idx = y * w + x;
                 let dx = x as f32 + 0.5 - o.x;
                 let p = Vertex {
@@ -1267,7 +1277,14 @@ impl Frame<'_> {
                 let ru = (x as f64 + 0.5) * 2. / w as f64 - 1.;
                 let ray = (row_ray + (ru * b.half_w).powi(2)).sqrt();
                 let c = fade_out(c, self.sky.sky.horizon, d as f64 * ray, self.reach);
-                if translucent && texel.a < 255 {
+                if cover < 1. {
+                    let alpha = if translucent {
+                        texel.a as f32 / 255.
+                    } else {
+                        1.
+                    };
+                    self.pixels[idx] = self.pixels[idx].lerp(c, alpha * cover);
+                } else if translucent && texel.a < 255 {
                     self.pixels[idx] = self.pixels[idx].lerp(c, texel.a as f32 / 255.);
                 } else {
                     self.pixels[idx] = c;

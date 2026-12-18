@@ -245,7 +245,9 @@ fn render_request(
     let mut renderer = "ray";
     let started = std::time::Instant::now();
     let mut timings = Timings::default();
+    dbg_mem("before load");
     let loaded = cache.get_for_map(path, &req.map_id, assets);
+    dbg_mem("after load");
     timings.load_ms = started.elapsed().as_millis() as u64;
     match loaded.and_then(|(scene, how)| {
         timings.scene = how.kind;
@@ -297,6 +299,7 @@ fn render_request(
             ..scene.entity_warnings
         };
         timings.render_ms = rendering.elapsed().as_millis() as u64;
+        dbg_mem("after render");
         let encoding = std::time::Instant::now();
         let image = if req.webp {
             crate::webp::encode_rgb(&rgb, cam.width, cam.height, 90)?
@@ -386,4 +389,19 @@ pub fn run_stdio_loop<R: BufRead, W: Write>(
         writer.flush()?;
     }
     Ok(())
+}
+
+fn dbg_mem(at: &str) {
+    if std::env::var_os("MC_RENDER_DEBUG_MEM").is_none() {
+        return;
+    }
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let pick = |k: &str| {
+        status
+            .lines()
+            .find(|l| l.starts_with(k))
+            .unwrap_or("")
+            .to_owned()
+    };
+    eprintln!("mem {at}: {} {}", pick("VmHWM"), pick("VmRSS"));
 }
