@@ -5863,3 +5863,106 @@ fn incremental_reload_matches_full_load() {
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// One-block-type chunk NBT without position tags, for any region slot.
+fn uniform_chunk_nbt(block: &str) -> Vec<u8> {
+    let mut nbt = Vec::new();
+    nbt_tag_header(&mut nbt, 10, "");
+    nbt_tag_int(&mut nbt, "DataVersion", 3955);
+    nbt_tag_header(&mut nbt, 9, "sections");
+    nbt.push(10);
+    nbt.extend_from_slice(&1i32.to_be_bytes());
+    nbt_tag_byte(&mut nbt, "Y", 0);
+    nbt_tag_header(&mut nbt, 10, "block_states");
+    nbt_tag_header(&mut nbt, 9, "palette");
+    nbt.push(10);
+    nbt.extend_from_slice(&1i32.to_be_bytes());
+    nbt_tag_string(&mut nbt, "Name", block);
+    nbt.push(0);
+    nbt.extend_from_slice(&[0, 0]);
+    nbt.push(0);
+    nbt
+}
+
+/// A region file holding `chunks` as `(slot, nbt)`, slot = x + 32 * z.
+fn multi_chunk_mca(chunks: &[(usize, Vec<u8>)]) -> Vec<u8> {
+    let mut mca = vec![0u8; 8192];
+    for (slot, nbt) in chunks {
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(nbt).unwrap();
+        let compressed = enc.finish().unwrap();
+        let sector = mca.len() / 4096;
+        let sectors = (5 + compressed.len()).div_ceil(4096);
+        mca[slot * 4..slot * 4 + 4].copy_from_slice(&[
+            (sector >> 16) as u8,
+            (sector >> 8) as u8,
+            sector as u8,
+            sectors as u8,
+        ]);
+        let mut payload = ((compressed.len() + 1) as u32).to_be_bytes().to_vec();
+        payload.push(2);
+        payload.extend_from_slice(&compressed);
+        payload.resize(sectors * 4096, 0);
+        mca.extend_from_slice(&payload);
+    }
+    mca
+}
+
+/// A frame loads only the chunks within its render distance; a camera far
+/// away reads its own chunks into the same scene, and that frame matches a
+/// fresh load at the far camera pixel for pixel.
+#[test]
+fn lazy_load_reads_chunks_near_the_camera_and_extends_in_place() {
+    let assets = AssetPack::from_bytes(build_test_assets_zip()).unwrap();
+    let path = std::env::temp_dir().join(format!("mc_render_lazy_{}.zip", std::process::id()));
+    let mut writer = ZipWriter::new(std::fs::File::create(&path).unwrap());
+    writer
+        .start_file("world/region/r.0.0.mca", SimpleFileOptions::default())
+        .unwrap();
+    let stone = uniform_chunk_nbt("minecraft:stone");
+    writer
+        .write_all(&multi_chunk_mca(&[(0, stone.clone()), (1, stone.clone())]))
+        .unwrap();
+    writer
+        .start_file("world/region/r.1.0.mca", SimpleFileOptions::default())
+        .unwrap();
+    // Chunk (40, 0): 640 blocks east, beyond the 12-chunk render distance.
+    writer
+        .write_all(&multi_chunk_mca(&[(
+            8,
+            uniform_chunk_nbt("minecraft:glass"),
+        )]))
+        .unwrap();
+    writer.finish().unwrap();
+    let shot = |id: &str, x: f64| {
+        serde_json::json!({
+            "id": id, "packagePath": path.to_string_lossy(), "mapId": "lazy",
+            "camera": {"x": x, "y": 30.0, "z": -12.0, "yaw": 0.0, "pitch": 40.0, "fov": 70.0,
+                       "width": 96, "height": 64, "raster": true}
+        })
+    };
+    let warm = worker_replies(
+        &[
+            shot("near", 8.0),
+            shot("near-again", 12.0),
+            shot("far", 648.0),
+        ],
+        &assets,
+    );
+    assert_eq!(warm[0]["timings"]["scene"], "full", "{}", warm[0]);
+    assert_eq!(warm[1]["timings"]["scene"], "hit", "{}", warm[1]["timings"]);
+    assert_eq!(
+        warm[2]["timings"]["scene"], "extended",
+        "{}",
+        warm[2]["timings"]
+    );
+    assert_eq!(warm[2]["timings"]["changedChunks"], 1);
+    let cold = worker_replies(&[shot("far", 648.0)], &assets);
+    assert_eq!(cold[0]["timings"]["scene"], "full");
+    assert_eq!(
+        warm[2]["pngBase64"], cold[0]["pngBase64"],
+        "extended frame differs from a fresh load"
+    );
+    assert_ne!(warm[0]["pngBase64"], warm[2]["pngBase64"]);
+    let _ = std::fs::remove_file(path);
+}
