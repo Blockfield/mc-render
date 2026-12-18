@@ -232,6 +232,57 @@ pub(crate) fn parse_region_filtered(
 /// around any changed chunk anyway.
 const TRACK_CURVES: &[u8] = crate::track_curves::ATTACHMENT.as_bytes();
 
+/// Root lists of block entities and entities.
+fn is_object_list(key: &[u8]) -> bool {
+    matches!(key, b"block_entities" | b"Entities" | b"entities")
+}
+
+/// Block entities a frame draws: vanilla ones and signs of any namespace.
+fn drawn_block_entity(id: &[u8]) -> bool {
+    match id.iter().rposition(|&b| b == b':') {
+        None => true,
+        Some(i) => {
+            id.starts_with(b"minecraft:") || matches!(&id[i + 1..], b"sign" | b"hanging_sign")
+        }
+    }
+}
+
+/// Block entity keys `world` and `block_entity` read.
+const DRAWN_BLOCK_ENTITY_KEYS: [&[u8]; 12] = [
+    b"id",
+    b"x",
+    b"y",
+    b"z",
+    b"front_text",
+    b"back_text",
+    b"patterns",
+    b"sherds",
+    b"Items",
+    b"SpawnData",
+    b"facing",
+    b"blockState",
+];
+
+/// Entity state a save rewrites but a frame does not draw.
+const VOLATILE_ENTITY_KEYS: [&[u8]; 16] = [
+    b"Motion",
+    b"FallDistance",
+    b"fall_distance",
+    b"Fire",
+    b"Air",
+    b"OnGround",
+    b"PortalCooldown",
+    b"TicksFrozen",
+    b"HurtTime",
+    b"HurtByTimestamp",
+    b"DeathTime",
+    b"Brain",
+    b"Attributes",
+    b"attributes",
+    b"Health",
+    b"AbsorptionAmount",
+];
+
 const DRAWN_TAGS: [&[u8]; 5] = [
     b"sections",
     b"block_entities",
@@ -382,7 +433,13 @@ impl<'a> Skim<'a> {
                 h.write(self.take(n)?);
             }
             9 => {
-                let (inner, items) = self.list(depth)?;
+                let (inner, mut items) = self.list(depth, key)?;
+                if depth == 0 && is_object_list(key) {
+                    // Saves write block entities and entities in hash-map
+                    // order; skipped objects hash to 0.
+                    items.retain(|&h| h != 0);
+                    items.sort_unstable();
+                }
                 h.write_u8(inner);
                 h.write_usize(items.len());
                 for item in items {
@@ -393,6 +450,7 @@ impl<'a> Skim<'a> {
                 let mut entries: Vec<(&[u8], u64)> = Vec::new();
                 let mut palette = None;
                 let mut data = None;
+                let mut id: Option<&[u8]> = None;
                 loop {
                     let inner = self.u8()?;
                     if inner == 0 {
@@ -400,8 +458,14 @@ impl<'a> Skim<'a> {
                     }
                     let n = self.u16()? as usize;
                     let name = self.take(n)?;
+                    if name == b"id" && inner == 8 && depth == 1 {
+                        id = self.b.get(self.off + 2..).and_then(|rest| {
+                            let len = u16::from_be_bytes([*rest.first()?, *rest.get(1)?]);
+                            rest.get(..usize::from(len))
+                        });
+                    }
                     if name == b"palette" && inner == 9 {
-                        palette = Some(self.list(depth)?.1);
+                        palette = Some(self.list(depth, name)?.1);
                     } else if name == b"data" && inner == 12 {
                         let n = usize::try_from(self.i32()?).ok()?;
                         data = Some(self.take(n.checked_mul(8)?)?);
@@ -410,6 +474,14 @@ impl<'a> Skim<'a> {
                     } else {
                         entries.push((name, self.payload(inner, depth + 1, name)?));
                     }
+                }
+                if depth == 1 && key == b"block_entities" {
+                    if !drawn_block_entity(id.unwrap_or_default()) {
+                        return Some(0);
+                    }
+                    entries.retain(|(name, _)| DRAWN_BLOCK_ENTITY_KEYS.contains(name));
+                } else if depth == 1 && is_object_list(key) {
+                    entries.retain(|(name, _)| !VOLATILE_ENTITY_KEYS.contains(name));
                 }
                 if depth == 0 && key == b"fabric:attachments" {
                     // Other mods' attachments draw nothing.
@@ -435,12 +507,13 @@ impl<'a> Skim<'a> {
     }
 
     /// Element type and per-element hashes of a list payload.
-    fn list(&mut self, depth: usize) -> Option<(u8, Vec<u64>)> {
+    /// Items of a list under `key` reach [`Self::payload`] with that key.
+    fn list(&mut self, depth: usize, key: &[u8]) -> Option<(u8, Vec<u64>)> {
         let inner = self.u8()?;
         let n = usize::try_from(self.i32()?).ok()?;
         let mut items = Vec::with_capacity(n.min(4096));
         for _ in 0..n {
-            items.push(self.payload(inner, depth + 1, b"")?);
+            items.push(self.payload(inner, depth + 1, key)?);
         }
         Some((inner, items))
     }
@@ -838,6 +911,57 @@ mod content_hash_tests {
             ),
         ]));
         assert_eq!(c.differing(&a).collect::<Vec<_>>(), ["sections"]);
+    }
+
+    /// Block entity compound `{id, x, <key>: v}`.
+    fn block_entity(id: &str, x: u8, key: &str, v: u8) -> Vec<u8> {
+        let mut out = vec![8, 0, 2, b'i', b'd'];
+        out.extend_from_slice(&(id.len() as u16).to_be_bytes());
+        out.extend_from_slice(id.as_bytes());
+        out.extend_from_slice(&[1, 0, 1, b'x', x]);
+        out.push(1);
+        out.extend_from_slice(&(key.len() as u16).to_be_bytes());
+        out.extend_from_slice(key.as_bytes());
+        out.push(v);
+        out.push(0);
+        out
+    }
+
+    fn block_entities(items: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = vec![9, 10];
+        out.extend_from_slice(&(items.len() as i32).to_be_bytes());
+        for item in items {
+            out.extend_from_slice(item);
+        }
+        out
+    }
+
+    #[test]
+    fn block_entities_count_by_drawn_state_in_any_order() {
+        let id =
+            |items: &[Vec<u8>]| content_id(&root(&[("block_entities", block_entities(items))]));
+        let a = id(&[
+            block_entity("minecraft:sign", 1, "facing", 2),
+            block_entity("minecraft:beacon", 2, "Levels", 0),
+            block_entity("create:copycat", 3, "Material", 4),
+        ]);
+        // Another order, recomputed beacon levels, a mod's own state.
+        let b = id(&[
+            block_entity("create:copycat", 3, "Material", 9),
+            block_entity("minecraft:beacon", 2, "Levels", 4),
+            block_entity("minecraft:sign", 1, "facing", 2),
+        ]);
+        assert_eq!(a, b);
+        let c = id(&[
+            block_entity("minecraft:sign", 1, "facing", 3),
+            block_entity("minecraft:beacon", 2, "Levels", 0),
+            block_entity("create:copycat", 3, "Material", 4),
+        ]);
+        assert_eq!(c.differing(&a).collect::<Vec<_>>(), ["block_entities"]);
+        // A modded sign is drawn.
+        let d = id(&[block_entity("othermod:sign", 1, "facing", 2)]);
+        let e = id(&[block_entity("othermod:sign", 1, "facing", 3)]);
+        assert_ne!(d, e);
     }
 
     /// `block_states` with a string palette and 4-bit packed `data`, the
