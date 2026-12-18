@@ -39,6 +39,7 @@ fn unpack_light(c: [u8; 3]) -> [f32; 3] {
 
 /// One quad (a parallelogram `o`, `o + e1`, `o + e1 + e2`, `o + e2`) or
 /// triangle with affine texture coordinates.
+#[derive(Clone)]
 struct Face {
     o: Point,
     e1: Point,
@@ -179,6 +180,8 @@ pub struct Stats {
     pub draw_ms: u64,
     pub sections_built: usize,
     pub sections_cached: usize,
+    /// Sections drawn and dropped: the mesh cache was full.
+    pub sections_streamed: usize,
     pub faces: usize,
     pub mesh_mib: usize,
 }
@@ -916,7 +919,10 @@ impl Vertex {
 struct Frame<'a> {
     world: &'a WorldScene,
     lut: &'a [[Rgb; 16]; 16],
-    textures: &'a [Arc<TexImage>],
+    /// Grows as sections intern new textures while the frame draws.
+    textures: Vec<Arc<TexImage>>,
+    /// Translucent faces, copied so their section mesh may be dropped.
+    alpha: Vec<(f32, Face)>,
     basis: CameraBasisEcho,
     sky: &'a SkyCtx<'a>,
     reach: f64,
@@ -985,52 +991,75 @@ impl Frame<'_> {
         corners.map(unpack_light)
     }
 
-    fn draw(&mut self, groups: &[&[Face]], overlay: bool, cb: &CamBasis) {
-        let mut alpha = Vec::new();
+    /// Paints the opaque faces of `faces` facing the eye and keeps a copy
+    /// of the translucent ones for `finish`.
+    fn faces(&mut self, faces: &[Face]) {
         let eye = self.basis.eye.map(|v| v as f32);
-        for face in groups.iter().flat_map(|g| g.iter()) {
+        for face in faces {
             let n = face.normal();
             let d = sub(eye, face.o);
             if d[0] * n[0] + d[1] * n[1] + d[2] * n[2] <= 0. {
                 continue;
             }
-            if face.flags & TRANSLUCENT != 0 || overlay {
-                alpha.push((d[0] * d[0] + d[1] * d[1] + d[2] * d[2], face));
+            if face.flags & TRANSLUCENT != 0 {
+                self.alpha
+                    .push((d[0] * d[0] + d[1] * d[1] + d[2] * d[2], face.clone()));
             } else {
                 self.paint(face, false);
             }
         }
-        if !overlay {
-            let w = self.basis.width as usize;
-            let h = self.basis.height as usize;
-            // The sky is smooth: past 1440p one sample per 2x2 block keeps
-            // cloud edges as sharp as at 1080p for a quarter of the cost.
-            let s = if w > 2560 { 2 } else { 1 };
-            for by in (0..h).step_by(s) {
-                for bx in (0..w).step_by(s) {
-                    let cells = || {
-                        (by..(by + s).min(h))
-                            .flat_map(|y| (bx..(bx + s).min(w)).map(move |x| y * w + x))
-                    };
-                    if cells().all(|i| self.depth[i] != 0.) {
-                        continue;
-                    }
-                    let (dx, dy, dz) = cb.ray_dir(
-                        (bx as f64 + 0.5 * s as f64) * 2. / w as f64 - 1.,
-                        1. - (by as f64 + 0.5 * s as f64) * 2. / h as f64,
-                    );
-                    let c = eval_sky(self.sky, cb.ox, cb.oy, cb.oz, dx, dy, dz);
-                    for i in cells() {
-                        if self.depth[i] == 0. {
-                            self.pixels[i] = c;
-                        }
+    }
+
+    /// Sky behind the opaque scene, then translucent faces far to near.
+    fn finish(&mut self, cb: &CamBasis) {
+        let w = self.basis.width as usize;
+        let h = self.basis.height as usize;
+        // The sky is smooth: past 1440p one sample per 2x2 block keeps
+        // cloud edges as sharp as at 1080p for a quarter of the cost.
+        let s = if w > 2560 { 2 } else { 1 };
+        for by in (0..h).step_by(s) {
+            for bx in (0..w).step_by(s) {
+                let cells = || {
+                    (by..(by + s).min(h))
+                        .flat_map(|y| (bx..(bx + s).min(w)).map(move |x| y * w + x))
+                };
+                if cells().all(|i| self.depth[i] != 0.) {
+                    continue;
+                }
+                let (dx, dy, dz) = cb.ray_dir(
+                    (bx as f64 + 0.5 * s as f64) * 2. / w as f64 - 1.,
+                    1. - (by as f64 + 0.5 * s as f64) * 2. / h as f64,
+                );
+                let c = eval_sky(self.sky, cb.ox, cb.oy, cb.oz, dx, dy, dz);
+                for i in cells() {
+                    if self.depth[i] == 0. {
+                        self.pixels[i] = c;
                     }
                 }
             }
         }
+        let mut alpha = std::mem::take(&mut self.alpha);
+        alpha.sort_by(|a, b| b.0.total_cmp(&a.0));
+        for (_, face) in &alpha {
+            self.paint(face, false);
+        }
+    }
+
+    /// Overlay faces (see-through text layers): all blended far to near.
+    fn overlay(&mut self, faces: &[Face]) {
+        let eye = self.basis.eye.map(|v| v as f32);
+        let mut alpha: Vec<(f32, &Face)> = faces
+            .iter()
+            .filter_map(|face| {
+                let n = face.normal();
+                let d = sub(eye, face.o);
+                (d[0] * n[0] + d[1] * n[1] + d[2] * n[2] > 0.)
+                    .then(|| (d[0] * d[0] + d[1] * d[1] + d[2] * d[2], face))
+            })
+            .collect();
         alpha.sort_by(|a, b| b.0.total_cmp(&a.0));
         for (_, face) in alpha {
-            self.paint(face, overlay);
+            self.paint(face, true);
         }
     }
 
@@ -1321,23 +1350,13 @@ impl Cache {
             .map(|rgb| encode_png(cam, &rgb))
     }
 
-    /// Meshes the sections `cams` can see; returns their keys near-first.
-    fn prepare(
-        &mut self,
-        scene: &WorldScene,
-        lut: &[[Rgb; 16]; 16],
-        cams: &[Camera],
-    ) -> Vec<(i32, i32, i32)> {
-        self.clock += 1;
+    /// Sections `cams` may see within view reach, near-first, with the
+    /// stamp their mesh must carry. Cached meshes test their exact bounds,
+    /// others the section box.
+    fn visible(&mut self, scene: &WorldScene, cams: &[Camera]) -> Vec<((i32, i32, i32), u64)> {
         let frusta: Vec<_> = cams.iter().map(|&c| Frustum::new(c)).collect();
         let eye = [cams[0].x, cams[0].y, cams[0].z].map(|v| v as f32);
         let reach = view_reach(scene, cams[0].x, cams[0].y, cams[0].z) as f32;
-        let near = |min: Point, max: Point| {
-            (0..3)
-                .map(|i| (min[i] - eye[i]).max(eye[i] - max[i]).max(0.).powi(2))
-                .sum::<f32>()
-                <= reach * reach
-        };
         let mut visible = Vec::new();
         for (&(cx, cz), ch) in &scene.chunks {
             let mut stamp = None;
@@ -1355,70 +1374,87 @@ impl Cache {
                         (lo, lo.map(|v| v + 16. + 2. * PROTRUDE))
                     }
                 };
-                if near(min, max) && frusta.iter().any(|f| f.sees(min, max)) {
+                if near_eye(eye, reach, min, max) && frusta.iter().any(|f| f.sees(min, max)) {
                     visible.push((key, stamp));
                 }
             }
         }
-        let mut built = 0;
-        let mut kept = Vec::with_capacity(visible.len());
-        for (key, stamp) in visible {
-            let (cx, sy, cz) = key;
-            let fresh = self.sections.get(&key).is_some_and(|m| m.stamp == stamp);
-            if !fresh {
-                let mut builder = Builder {
-                    world: scene,
-                    lut,
-                    textures: &mut self.textures,
-                    faces: Vec::new(),
-                };
-                builder.section(cx, sy, cz);
-                let mut faces = builder.faces;
-                faces.shrink_to_fit();
-                let mut min = [f32::INFINITY; 3];
-                let mut max = [f32::NEG_INFINITY; 3];
-                for f in &faces {
-                    for i in 0..f.corners() {
-                        let (p, _) = f.corner(i);
-                        for k in 0..3 {
-                            min[k] = min[k].min(p[k]);
-                            max[k] = max[k].max(p[k]);
-                        }
-                    }
-                }
-                let mesh = SectionMesh {
-                    stamp,
-                    faces,
-                    min,
-                    max,
-                    used: 0,
-                };
-                self.bytes += mesh.bytes();
-                if let Some(old) = self.sections.insert(key, mesh) {
-                    self.bytes -= old.bytes();
-                }
-                built += 1;
-                // A section meshed only now may lie outside after all.
-                let m = &self.sections[&key];
-                if m.faces.is_empty()
-                    || !near(m.min, m.max)
-                    || !frusta.iter().any(|f| f.sees(m.min, m.max))
-                {
-                    continue;
-                }
-            }
-            let m = self.sections.get_mut(&key).expect("section just checked");
-            m.used = self.clock;
-            kept.push(key);
-        }
-        self.stats.sections_built = built;
-        self.stats.sections_cached = kept.len().saturating_sub(built);
         let dist = |k: &(i32, i32, i32)| {
             let c = [k.0, k.1, k.2].map(|v| (v * 16 + 8) as f32);
             (0..3).map(|i| (c[i] - eye[i]).powi(2)).sum::<f32>()
         };
-        kept.sort_by_cached_key(|k| dist(k).to_bits());
-        kept
+        visible.sort_by_cached_key(|(k, _)| dist(k).to_bits());
+        visible
+    }
+
+    /// Meshes one section.
+    fn build(
+        &mut self,
+        scene: &WorldScene,
+        lut: &[[Rgb; 16]; 16],
+        key: (i32, i32, i32),
+        stamp: u64,
+    ) -> SectionMesh {
+        let mut builder = Builder {
+            world: scene,
+            lut,
+            textures: &mut self.textures,
+            faces: Vec::new(),
+        };
+        builder.section(key.0, key.1, key.2);
+        let mut faces = builder.faces;
+        faces.shrink_to_fit();
+        let mut min = [f32::INFINITY; 3];
+        let mut max = [f32::NEG_INFINITY; 3];
+        for f in &faces {
+            for i in 0..f.corners() {
+                let (p, _) = f.corner(i);
+                for k in 0..3 {
+                    min[k] = min[k].min(p[k]);
+                    max[k] = max[k].max(p[k]);
+                }
+            }
+        }
+        SectionMesh {
+            stamp,
+            faces,
+            min,
+            max,
+            used: self.clock,
+        }
+    }
+
+    /// Caches a mesh this frame built when the budget has room, evicting
+    /// sections this frame does not draw (least recently used first).
+    /// Returns false when the mesh was not kept.
+    fn keep(
+        &mut self,
+        key: (i32, i32, i32),
+        mesh: SectionMesh,
+        victims: &mut std::collections::VecDeque<(i32, i32, i32)>,
+    ) -> bool {
+        let need = mesh.bytes();
+        if let Some(old) = self.sections.remove(&key) {
+            self.bytes -= old.bytes();
+        }
+        while self.bytes + need > self.budget {
+            let Some(victim) = victims.pop_front() else {
+                break;
+            };
+            if let Some(m) = self.sections.get(&victim)
+                && m.used != self.clock
+            {
+                self.bytes -= m.bytes();
+                self.sections.remove(&victim);
+            }
+        }
+        // Empty meshes cost nothing and spare rebuilding sky-only sections.
+        if self.bytes + need > self.budget && !mesh.faces.is_empty() {
+            return false;
+        }
+        self.bytes += need;
+        self.sections.insert(key, mesh);
+        true
     }
 
     /// Drops least recently used sections beyond the byte budget, never the
@@ -1480,7 +1516,8 @@ impl Cache {
         } else {
             vec![cam]
         };
-        let order = self.prepare(scene, lut, &cams);
+        self.clock += 1;
+        let order = self.visible(scene, &cams);
         let mut entities = Builder {
             world: scene,
             lut,
@@ -1510,59 +1547,131 @@ impl Cache {
             overlays.display(de, cam, distance)?;
         }
         let overlay_faces = overlays.faces;
-        let meshed = std::time::Instant::now();
-        let mut groups: Vec<&[Face]> = order.iter().map(|k| &self.sections[k].faces[..]).collect();
-        groups.push(&entity_faces);
-        self.stats.faces = groups.iter().map(|g| g.len()).sum();
-        let textures = &self.textures.list[..];
-        let draw = |cam: Camera| {
-            let (w, h) = (cam.width as usize, cam.height as usize);
-            let cb = CamBasis::from_camera(cam);
-            let frustum = Frustum::new(cam);
-            let mut frame = Frame {
-                world: scene,
-                lut,
-                textures,
-                basis: cb.echo(cam),
-                sky: &sky,
-                reach: view_reach(scene, cam.x, cam.y, cam.z),
-                pixels: vec![Rgb::default(); w * h],
-                depth: vec![0.; w * h],
-            };
-            let seen: Vec<&[Face]> = if panorama {
-                order
-                    .iter()
-                    .filter(|k| {
-                        let m = &self.sections[*k];
-                        frustum.sees(m.min, m.max)
-                    })
-                    .map(|k| &self.sections[k].faces[..])
-                    .chain(std::iter::once(&entity_faces[..]))
-                    .collect()
+        let mut frames: Vec<(Frame, Frustum, CamBasis)> = cams
+            .iter()
+            .map(|&c| {
+                let (w, h) = (c.width as usize, c.height as usize);
+                let cb = CamBasis::from_camera(c);
+                let frame = Frame {
+                    world: scene,
+                    lut,
+                    textures: Vec::new(),
+                    alpha: Vec::new(),
+                    basis: cb.echo(c),
+                    sky: &sky,
+                    reach: view_reach(scene, c.x, c.y, c.z),
+                    pixels: vec![Rgb::default(); w * h],
+                    depth: vec![0.; w * h],
+                };
+                (frame, Frustum::new(c), cb)
+            })
+            .collect();
+        // Sections drawn by this frame are never evicted for its own meshes;
+        // the others go least recently used first.
+        let drawn: rustc_hash::FxHashSet<_> = order.iter().map(|(k, _)| *k).collect();
+        let mut victims: Vec<_> = self
+            .sections
+            .iter()
+            .filter(|(k, _)| !drawn.contains(k))
+            .map(|(&k, m)| (m.used, k))
+            .collect();
+        victims.sort_unstable();
+        let mut victims: std::collections::VecDeque<_> =
+            victims.into_iter().map(|(_, k)| k).collect();
+        let eye = [cams[0].x, cams[0].y, cams[0].z].map(|v| v as f32);
+        let reach = view_reach(scene, cams[0].x, cams[0].y, cams[0].z) as f32;
+        let (mut built, mut cached, mut streamed, mut faces) = (0, 0, 0, 0);
+        let mut mesh_time = std::time::Duration::ZERO;
+        for (key, stamp) in order {
+            let fresh = self.sections.get(&key).is_some_and(|m| m.stamp == stamp);
+            let own = if fresh {
+                None
             } else {
-                groups.clone()
+                let t = std::time::Instant::now();
+                let mesh = self.build(scene, lut, key, stamp);
+                mesh_time += t.elapsed();
+                built += 1;
+                Some(mesh)
             };
-            frame.draw(&seen, false, &cb);
-            frame.draw(&[&overlay_faces], true, &cb);
-            frame.pixels
-        };
+            let textures = &self.textures.list;
+            let mesh = own.as_ref().unwrap_or_else(|| &self.sections[&key]);
+            if !mesh.faces.is_empty() && near_eye(eye, reach, mesh.min, mesh.max) {
+                for (frame, frustum, _) in &mut frames {
+                    if frustum.sees(mesh.min, mesh.max) {
+                        if frame.textures.len() < textures.len() {
+                            frame
+                                .textures
+                                .extend_from_slice(&textures[frame.textures.len()..]);
+                        }
+                        frame.faces(&mesh.faces);
+                    }
+                }
+                faces += mesh.faces.len();
+                if fresh {
+                    cached += 1;
+                }
+            }
+            match own {
+                Some(mesh) => {
+                    if !self.keep(key, mesh, &mut victims) {
+                        streamed += 1;
+                    }
+                }
+                None => {
+                    if let Some(m) = self.sections.get_mut(&key) {
+                        m.used = self.clock;
+                    }
+                }
+            }
+        }
+        let meshed = std::time::Instant::now();
+        let textures = &self.textures.list;
+        let images: Vec<Vec<Rgb>> = frames
+            .into_iter()
+            .map(|(mut frame, _, cb)| {
+                if frame.textures.len() < textures.len() {
+                    frame
+                        .textures
+                        .extend_from_slice(&textures[frame.textures.len()..]);
+                }
+                frame.faces(&entity_faces);
+                frame.finish(&cb);
+                frame.overlay(&overlay_faces);
+                frame.pixels
+            })
+            .collect();
+        faces += entity_faces.len();
         let (w, h) = (cam.width as usize, cam.height as usize);
         let pixels = if panorama {
-            panorama_pixels(cam, draw)
+            let mut images = images.into_iter();
+            panorama_pixels(cam, |_| images.next().expect("one image per cube face"))
         } else {
-            draw(cam)
+            images.into_iter().next().expect("one camera")
         };
         let mut buf = Vec::with_capacity(w * h * 3);
         for c in pixels {
             buf.extend_from_slice(&[to_u8(c.r), to_u8(c.g), to_u8(c.b)]);
         }
-        drop(groups);
         self.evict();
-        self.stats.mesh_ms = meshed.duration_since(started).as_millis() as u64;
-        self.stats.draw_ms = meshed.elapsed().as_millis() as u64;
+        self.stats.sections_built = built;
+        self.stats.sections_cached = cached;
+        self.stats.sections_streamed = streamed;
+        self.stats.faces = faces;
+        // Meshing and section drawing interleave: mesh time is the builds,
+        // draw time the rest of the frame.
+        self.stats.mesh_ms = mesh_time.as_millis() as u64;
+        self.stats.draw_ms =
+            (meshed.duration_since(started) - mesh_time + meshed.elapsed()).as_millis() as u64;
         self.stats.mesh_mib = self.bytes >> 20;
         Some(buf)
     }
+}
+
+fn near_eye(eye: [f32; 3], reach: f32, min: Point, max: Point) -> bool {
+    (0..3)
+        .map(|i| (min[i] - eye[i]).max(eye[i] - max[i]).max(0.).powi(2))
+        .sum::<f32>()
+        <= reach * reach
 }
 
 /// Field of view of each cube face of a panorama, with a one-pixel guard band.
@@ -1589,11 +1698,11 @@ fn panorama_cameras(cam: Camera) -> [Camera; 6] {
 
 // Keep one display orientation and one mesh across all six faces. A one-pixel
 // guard band lets bilinear samples straddle cube edges without clamping to them.
-fn panorama_pixels(cam: Camera, draw: impl Fn(Camera) -> Vec<Rgb>) -> Vec<Rgb> {
+fn panorama_pixels(cam: Camera, mut draw: impl FnMut(Camera) -> Vec<Rgb>) -> Vec<Rgb> {
     let w = cam.width as usize;
     let h = cam.height as usize;
     let n = w / 4 + 2;
-    let faces = panorama_cameras(cam).map(&draw);
+    let faces = panorama_cameras(cam).map(&mut draw);
     // In camera-local space the cube axes are fixed. Factor the spherical
     // angles by column and row instead of evaluating trig for every pixel.
     let columns: Vec<_> = (0..w)
