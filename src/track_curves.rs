@@ -390,6 +390,7 @@ pub fn bend_piece(curve: &TrackCurve, model: &BakedModel, index: usize, origin: 
         tris,
         invisible: false,
         full_opaque: false,
+        occludes: false,
         is_full_cube: false,
         transparent: true,
         is_water: false,

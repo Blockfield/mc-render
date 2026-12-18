@@ -322,6 +322,7 @@ fn decorations_render_in_an_entity_only_world() {
         width: 320,
         height: 200,
         night_vision: false,
+        view_distance: None,
     };
     write_decorations(&path, false);
     let blank = render_png(
@@ -453,6 +454,7 @@ fn renders_synthetic_world_with_assets_display_water_and_light() {
             width: 160,
             height: 90,
             night_vision: false,
+            view_distance: None,
         },
     )
     .unwrap();
@@ -1293,6 +1295,7 @@ fn displays_ingest_and_text_changes_the_shot() {
         width: 160,
         height: 90,
         night_vision: false,
+        view_distance: None,
     };
     let a = render_png(
         &load_world(&with, Some(&assets)).unwrap(),
@@ -1463,6 +1466,7 @@ fn display_bounds_include_empty_sections_and_chunk_limits_reject_whole_entities(
         width: 160,
         height: 100,
         night_vision: false,
+        view_distance: None,
     };
     let png = render_png(&scene, Some(&assets), camera).unwrap();
     let mut image = png::Decoder::new(Cursor::new(png)).read_info().unwrap();
@@ -1568,6 +1572,7 @@ fn display_item_components_and_text_appearance_survive_nbt_loading() {
         width: 160,
         height: 100,
         night_vision: false,
+        view_distance: None,
     };
     assert_ne!(
         render_png(&scene, Some(&assets), camera).unwrap(),
@@ -1728,6 +1733,7 @@ fn block_entity_atlases_replace_fallbacks_and_banner_patterns_change_pixels() {
         width: 320,
         height: 200,
         night_vision: false,
+        view_distance: None,
     };
     let fallback = render_png(&fixture(false, false), Some(&assets), camera).unwrap();
     let plain = fixture(true, false);
@@ -1806,6 +1812,7 @@ fn sign_faces_render_their_own_four_lines() {
             width: 160,
             height: 160,
             night_vision: false,
+            view_distance: None,
         };
         let back = Camera {
             z: 7.0,
@@ -2126,6 +2133,7 @@ fn cam(x: f64, y: f64, z: f64, yaw: f64, pitch: f64, fov: f64, size: u32) -> Cam
         width: size,
         height: size,
         night_vision: false,
+        view_distance: None,
     }
 }
 
@@ -3075,6 +3083,7 @@ fn decor_protruding_geometry_renders_from_neighbor_voxel() {
         width: 96,
         height: 96,
         night_vision: false,
+        view_distance: None,
     };
     let [r, g, b] = center_pixel(&render_png(&scene, Some(&assets), camera).unwrap());
     assert!(
@@ -3174,8 +3183,9 @@ fn run_worker(lines: &[serde_json::Value], assets: &AssetPack) -> Vec<serde_json
 }
 
 #[test]
-fn requests_without_time_or_weather_render_like_v0_5_0() {
-    // Hashes of the decoded frames, taken with the v0.5.0 renderer on this scene.
+fn requests_without_time_or_weather_keep_their_golden_frames() {
+    // Hashes of the decoded frames, taken with the v0.5.0 renderer on this scene;
+    // the horizon frame since 0.10.0, whose sky follows the client's render distance.
     let assets = fluid_assets();
     let scene = lit_and_unlit_floors("legacy_frames", &assets);
     let horizon = cam(8.5, 66.0, 8.5, 20.0, 12.0, 75.0, 96);
@@ -3184,8 +3194,8 @@ fn requests_without_time_or_weather_render_like_v0_5_0() {
     let mut night_vision = cave;
     night_vision.night_vision = true;
     let golden = [
-        ("horizon", horizon, 0x2293_6494_07a4_cd0e_u64),
-        ("up", up, 0x5c10_8fe8_bbcc_8b1b),
+        ("horizon", horizon, 0x8689_47bb_4844_998b_u64),
+        ("up", up, 0xc33b_e06f_23af_9d8c),
         ("cave", cave, 0x7a8e_d986_a52c_4325),
         ("night_vision", night_vision, 0x73be_9364_0d08_1f25),
     ];
@@ -3763,6 +3773,7 @@ fn display_beyond_view_range_is_absent() {
         width: 160,
         height: 90,
         night_vision: false,
+        view_distance: None,
     };
     assert_ne!(
         render_png(&scene, Some(&assets), near).unwrap(),
@@ -3809,6 +3820,7 @@ fn display_light_is_sampled_at_entity_position() {
         width: 160,
         height: 90,
         night_vision: false,
+        view_distance: None,
     };
     let (w, h, px) = decode_rgb(&render_png(&scene, Some(&assets), cam).unwrap());
     let mut sides = [Vec::new(), Vec::new()];
@@ -3890,6 +3902,7 @@ fn normalized_clamps_to_4k_limits() {
         width: 9999,
         height: 10,
         night_vision: false,
+        view_distance: None,
     }
     .normalized();
     assert_eq!((cam.width, cam.height), (3840, 64));
@@ -3926,6 +3939,7 @@ fn far_camera_beyond_old_ray_cap_still_sees_terrain() {
         width: 480,
         height: 360,
         night_vision: false,
+        view_distance: None,
     };
     // Same downward ray far from any terrain: the pure-sky reference.
     let sky = Camera {
@@ -3970,6 +3984,7 @@ fn eye_inside_stone_sees_past_the_eye_voxel() {
         width: 480,
         height: 360,
         night_vision: false,
+        view_distance: None,
     };
     let [r, g, b] = center_pixel(&render_png(&scene, Some(&assets), down).unwrap());
     assert!(
@@ -4152,6 +4167,7 @@ fn weighted_variants_differ_by_position_and_stay_deterministic() {
                 width: 64,
                 height: 64,
                 night_vision: false,
+                view_distance: None,
             },
         )
         .unwrap()
@@ -4373,6 +4389,7 @@ fn face_with_cullface_is_not_drawn_next_to_a_solid_neighbour() {
                 width: 48,
                 height: 48,
                 night_vision: false,
+                view_distance: None,
             },
         )
         .unwrap();
@@ -4679,6 +4696,7 @@ fn item_display_override_changes_render_and_honours_cmd() {
         width: 160,
         height: 100,
         night_vision: false,
+        view_distance: None,
     };
     let alt = render_png(&scene, Some(&assets), camera).unwrap();
     write_wand_entities(&path, &[Some(0.0), None]);
@@ -5786,4 +5804,214 @@ fn webp_preview_is_sent_only_when_asked_or_frame_is_too_large() {
     assert!(lines[1].get("preview").is_none());
     assert!(lines[2].get("preview").is_none());
     assert!(lines[2]["webpBase64"].as_str().is_some());
+}
+
+fn write_one_chunk_package(path: &std::path::Path, block: &str) {
+    let mca = integrity_chunk(3955, &[(&[block], None)]);
+    let mut writer = ZipWriter::new(std::fs::File::create(path).unwrap());
+    writer
+        .start_file("world/region/r.0.0.mca", SimpleFileOptions::default())
+        .unwrap();
+    writer.write_all(&mca).unwrap();
+    writer.finish().unwrap();
+}
+
+fn worker_replies(input: &[serde_json::Value], assets: &AssetPack) -> Vec<serde_json::Value> {
+    let text: String = input.iter().map(|v| format!("{v}\n")).collect();
+    let mut out = Vec::new();
+    run_stdio_loop(Cursor::new(text.as_bytes()), &mut out, Some(assets)).unwrap();
+    String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+/// A new package of the same mapId reloads only its changed chunks, and the
+/// frame matches a fresh full load of that package pixel for pixel.
+#[test]
+fn incremental_reload_matches_full_load() {
+    let assets = AssetPack::from_bytes(build_test_assets_zip()).unwrap();
+    let dir = std::env::temp_dir().join(format!("mc_render_incr_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (a, b) = (dir.join("a.zip"), dir.join("b.zip"));
+    write_one_chunk_package(&a, "minecraft:stone");
+    write_one_chunk_package(&b, "minecraft:glass");
+    let shot = |id: &str, path: &std::path::Path| {
+        serde_json::json!({
+            "id": id, "packagePath": path.to_string_lossy(), "mapId": "incr",
+            "camera": {"x": 8.0, "y": 30.0, "z": -12.0, "yaw": 0.0, "pitch": 40.0, "fov": 70.0,
+                       "width": 96, "height": 64, "raster": true}
+        })
+    };
+    let warm = worker_replies(&[shot("a", &a), shot("b", &b)], &assets);
+    assert_eq!(warm[0]["timings"]["scene"], "full");
+    assert_eq!(
+        warm[1]["timings"]["scene"], "incremental",
+        "{}",
+        warm[1]["timings"]
+    );
+    assert_eq!(warm[1]["timings"]["changedChunks"], 1);
+    let cold = worker_replies(&[shot("b", &b)], &assets);
+    assert_eq!(cold[0]["timings"]["scene"], "full");
+    assert_eq!(
+        warm[1]["pngBase64"], cold[0]["pngBase64"],
+        "incremental frame differs from a full load"
+    );
+    assert_ne!(
+        warm[0]["pngBase64"], warm[1]["pngBase64"],
+        "the edit is not visible"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// One-block-type chunk NBT without position tags, for any region slot.
+fn uniform_chunk_nbt(block: &str) -> Vec<u8> {
+    let mut nbt = Vec::new();
+    nbt_tag_header(&mut nbt, 10, "");
+    nbt_tag_int(&mut nbt, "DataVersion", 3955);
+    nbt_tag_header(&mut nbt, 9, "sections");
+    nbt.push(10);
+    nbt.extend_from_slice(&1i32.to_be_bytes());
+    nbt_tag_byte(&mut nbt, "Y", 0);
+    nbt_tag_header(&mut nbt, 10, "block_states");
+    nbt_tag_header(&mut nbt, 9, "palette");
+    nbt.push(10);
+    nbt.extend_from_slice(&1i32.to_be_bytes());
+    nbt_tag_string(&mut nbt, "Name", block);
+    nbt.push(0);
+    nbt.extend_from_slice(&[0, 0]);
+    nbt.push(0);
+    nbt
+}
+
+/// A region file holding `chunks` as `(slot, nbt)`, slot = x + 32 * z.
+fn multi_chunk_mca(chunks: &[(usize, Vec<u8>)]) -> Vec<u8> {
+    let mut mca = vec![0u8; 8192];
+    for (slot, nbt) in chunks {
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(nbt).unwrap();
+        let compressed = enc.finish().unwrap();
+        let sector = mca.len() / 4096;
+        let sectors = (5 + compressed.len()).div_ceil(4096);
+        mca[slot * 4..slot * 4 + 4].copy_from_slice(&[
+            (sector >> 16) as u8,
+            (sector >> 8) as u8,
+            sector as u8,
+            sectors as u8,
+        ]);
+        let mut payload = ((compressed.len() + 1) as u32).to_be_bytes().to_vec();
+        payload.push(2);
+        payload.extend_from_slice(&compressed);
+        payload.resize(sectors * 4096, 0);
+        mca.extend_from_slice(&payload);
+    }
+    mca
+}
+
+/// A frame loads only the chunks within its render distance; a camera far
+/// away reads its own chunks into the same scene, and that frame matches a
+/// fresh load at the far camera pixel for pixel.
+#[test]
+fn lazy_load_reads_chunks_near_the_camera_and_extends_in_place() {
+    let assets = AssetPack::from_bytes(build_test_assets_zip()).unwrap();
+    let path = std::env::temp_dir().join(format!("mc_render_lazy_{}.zip", std::process::id()));
+    let mut writer = ZipWriter::new(std::fs::File::create(&path).unwrap());
+    writer
+        .start_file("world/region/r.0.0.mca", SimpleFileOptions::default())
+        .unwrap();
+    let stone = uniform_chunk_nbt("minecraft:stone");
+    writer
+        .write_all(&multi_chunk_mca(&[(0, stone.clone()), (1, stone.clone())]))
+        .unwrap();
+    writer
+        .start_file("world/region/r.1.0.mca", SimpleFileOptions::default())
+        .unwrap();
+    // Chunk (40, 0): 640 blocks east, beyond the 12-chunk render distance.
+    writer
+        .write_all(&multi_chunk_mca(&[(
+            8,
+            uniform_chunk_nbt("minecraft:glass"),
+        )]))
+        .unwrap();
+    writer.finish().unwrap();
+    let shot = |id: &str, x: f64| {
+        serde_json::json!({
+            "id": id, "packagePath": path.to_string_lossy(), "mapId": "lazy",
+            "camera": {"x": x, "y": 30.0, "z": -12.0, "yaw": 0.0, "pitch": 40.0, "fov": 70.0,
+                       "width": 96, "height": 64, "raster": true}
+        })
+    };
+    let warm = worker_replies(
+        &[
+            shot("near", 8.0),
+            shot("near-again", 12.0),
+            shot("far", 648.0),
+        ],
+        &assets,
+    );
+    assert_eq!(warm[0]["timings"]["scene"], "full", "{}", warm[0]);
+    assert_eq!(warm[1]["timings"]["scene"], "hit", "{}", warm[1]["timings"]);
+    assert_eq!(
+        warm[2]["timings"]["scene"], "extended",
+        "{}",
+        warm[2]["timings"]
+    );
+    assert_eq!(warm[2]["timings"]["changedChunks"], 1);
+    let cold = worker_replies(&[shot("far", 648.0)], &assets);
+    assert_eq!(cold[0]["timings"]["scene"], "full");
+    assert_eq!(
+        warm[2]["pngBase64"], cold[0]["pngBase64"],
+        "extended frame differs from a fresh load"
+    );
+    assert_ne!(warm[0]["pngBase64"], warm[2]["pngBase64"]);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn a_shot_past_its_deadline_is_partial_and_the_next_one_completes_it() {
+    let assets = AssetPack::from_bytes(build_test_assets_zip()).unwrap();
+    let path = std::env::temp_dir().join(format!("mc_render_deadline_{}.zip", std::process::id()));
+    let mut writer = ZipWriter::new(std::fs::File::create(&path).unwrap());
+    writer
+        .start_file("world/region/r.0.0.mca", SimpleFileOptions::default())
+        .unwrap();
+    let stone = uniform_chunk_nbt("minecraft:stone");
+    // Chunk (9, 0) lies past the near disc a deadline-bound shot reads first,
+    // within the 12-chunk view.
+    writer
+        .write_all(&multi_chunk_mca(&[(0, stone.clone()), (9, stone)]))
+        .unwrap();
+    writer.finish().unwrap();
+    let shot = |id: &str, deadline: Option<u64>| {
+        let mut req = serde_json::json!({
+            "id": id, "packagePath": path.to_string_lossy(), "mapId": "deadline",
+            "camera": {"x": 8.0, "y": 30.0, "z": 8.0, "yaw": -90.0, "pitch": 15.0, "fov": 70.0,
+                       "width": 96, "height": 64, "raster": true}
+        });
+        if let Some(ms) = deadline {
+            req["deadlineMs"] = ms.into();
+        }
+        req
+    };
+    let warm = worker_replies(&[shot("rushed", Some(1)), shot("calm", None)], &assets);
+    assert_eq!(warm[0]["ok"], true, "{}", warm[0]);
+    assert_eq!(
+        warm[0]["timings"]["partial"], true,
+        "{}",
+        warm[0]["timings"]
+    );
+    assert_eq!(warm[0]["timings"]["deferredChunks"], true);
+    assert!(
+        warm[1]["timings"].get("partial").is_none(),
+        "{}",
+        warm[1]["timings"]
+    );
+    assert_eq!(warm[1]["timings"]["scene"], "extended");
+    let cold = worker_replies(&[shot("calm", None)], &assets);
+    assert_eq!(
+        warm[1]["pngBase64"], cold[0]["pngBase64"],
+        "completed frame differs from a full load"
+    );
+    let _ = std::fs::remove_file(path);
 }

@@ -39,6 +39,14 @@ pub struct Camera {
     pub height: u32,
     #[serde(default, rename = "nightVision")]
     pub night_vision: bool,
+    /// Client render distance in chunks (2..=32); the vanilla default 12
+    /// when absent.
+    #[serde(
+        default,
+        rename = "viewDistance",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub view_distance: Option<u32>,
 }
 
 fn default_fov() -> f64 {
@@ -66,7 +74,18 @@ impl Camera {
         }
         self.fov = self.fov.clamp(25.0, 120.0);
         self.pitch = self.pitch.clamp(-89.9, 89.9);
+        self.view_distance = self.view_distance.map(|d| d.clamp(2, 32));
         self
+    }
+
+    /// Render distance in blocks, as the client's `renderDistance * 16`.
+    pub fn view_blocks(&self) -> f64 {
+        f64::from(
+            self.view_distance
+                .unwrap_or(DEFAULT_VIEW_CHUNKS)
+                .clamp(2, 32)
+                * 16,
+        )
     }
 
     pub fn panorama(self) -> Self {
@@ -294,6 +313,65 @@ pub struct CameraBasisEcho {
     pub height: u32,
 }
 
+/// The vanilla client's default render distance in chunks.
+pub const DEFAULT_VIEW_CHUNKS: u32 = 12;
+
+/// How far a shot draws from the eye: the client's render distance as a
+/// cylinder around the eye, `max(|xz|, |y|) <= view`. A camera outside the
+/// map adds its horizontal gap to the radius and its vertical gap to the
+/// half-height, so it still sees the map.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Reach {
+    /// Cylinder radius and, less `vgap`, half-height, in blocks.
+    pub(crate) h: f64,
+    /// Vertical distance from the eye to the map's height range.
+    pub(crate) vgap: f64,
+    /// Render distance in blocks: the fog band is a tenth of it.
+    pub(crate) view: f64,
+}
+
+impl Reach {
+    /// Cylindrical distance of the point `t` along the direction `d`.
+    #[inline]
+    pub(crate) fn dist(&self, t: f64, d: [f64; 3]) -> f64 {
+        (t * (d[0] * d[0] + d[2] * d[2]).sqrt()).max(t * d[1].abs() - self.vgap)
+    }
+
+    /// Farthest `t` along `d` still inside the cylinder.
+    pub(crate) fn t_max(&self, d: [f64; 3]) -> f64 {
+        let hxz = (d[0] * d[0] + d[2] * d[2]).sqrt();
+        (self.h / hxz.max(1e-9)).min((self.h + self.vgap) / d[1].abs().max(1e-9))
+    }
+
+    /// Vanilla 1.21 terrain fog: smoothstep over the last tenth of the
+    /// render distance (4 to 64 blocks) before the cylinder's edge.
+    #[inline]
+    pub(crate) fn fog(&self, surf: Rgb, fog: Rgb, dist: f64) -> Rgb {
+        let start = self.h - (self.view / 10.0).clamp(4.0, 64.0);
+        if dist <= start {
+            return surf;
+        }
+        let f = ((dist - start) / (self.h - start)).clamp(0.0, 1.0) as f32;
+        surf.lerp(fog, f * f * (3.0 - 2.0 * f))
+    }
+}
+
+/// The [`Reach`] of an eye at `(ox, oy, oz)` with a `view`-block render distance.
+pub(crate) fn view_reach(w: &WorldScene, ox: f64, oy: f64, oz: f64, view: f64) -> Reach {
+    let vgap = if w.has_data {
+        (f64::from(w.min_y) - oy)
+            .max(oy - f64::from(w.max_y + 1))
+            .max(0.0)
+    } else {
+        0.0
+    };
+    Reach {
+        h: crate::world::horizontal_reach(w.horizontal_extent(), ox, oz, view),
+        vgap,
+        view,
+    }
+}
+
 /// Max ray distance for a shot: the eye-to-far-corner distance of the world
 /// AABB (the farthest any in-bounds ray can travel), capped hard so a camera
 /// far outside the map still reaches it while a runaway ray cannot hang.
@@ -383,6 +461,7 @@ pub(crate) fn render_rgb_with_overlay_warnings(
     let cam_rot = (cam.yaw, cam.pitch);
     let sky = SkyCtx {
         distance,
+        view: cam.view_blocks(),
         clouds: assets.and_then(|a| a.clouds.as_ref()),
         sky: env.sky(),
     };
@@ -554,6 +633,8 @@ struct ModelHit {
 /// Clouds and the resolved sky of one render.
 struct SkyCtx<'a> {
     distance: f64,
+    /// Render distance in blocks ([`Camera::view_blocks`]).
+    view: f64,
     clouds: Option<&'a CloudPattern>,
     sky: Sky,
 }
@@ -573,6 +654,7 @@ fn trace_ray(
     overlay_layers_dropped: &mut usize,
 ) -> (Rgb, RayMeta) {
     let sky = eval_sky(sky_ctx, ox, oy, oz, dx, dy, dz);
+    let fog = sky_ctx.sky.fog_color(sky_ctx.view);
     if !w.has_data {
         return (sky, RayMeta::default());
     }
@@ -583,7 +665,11 @@ fn trace_ray(
     let Some((t_start, t_end_raw)) = clip_world_bounds(w, ox, oy, oz, inv_x, inv_y, inv_z) else {
         return (sky, RayMeta::default());
     };
-    let t_end = t_end_raw.min(max_ray_dist(w, ox, oy, oz));
+    let reach = view_reach(w, ox, oy, oz, sky_ctx.view);
+    let dir = [dx, dy, dz];
+    let t_end = t_end_raw
+        .min(max_ray_dist(w, ox, oy, oz))
+        .min(reach.t_max(dir));
     if t_start > t_end {
         return (sky, RayMeta::default());
     }
@@ -661,11 +747,50 @@ fn trace_ray(
         }
         let t_next = t_max_x.min(t_max_y).min(t_max_z).min(t_end);
 
+        // Jump over empty space (64-block cubes, sections, 4x4x4 bricks) in one step.
+        let span = w.accel.empty_span(vx, vy, vz);
+        if span > 0 {
+            let cell = |v: i32| v.div_euclid(span) * span;
+            let (bx, by, bz) = (cell(vx), cell(vy), cell(vz));
+            let exit = |o: f64, inv: f64, b: i32, step: i32| {
+                let edge = if step > 0 { b + span } else { b };
+                (f64::from(edge) - o) * inv
+            };
+            let tx = exit(ox, inv_x, bx, step_x);
+            let ty = exit(oy, inv_y, by, step_y);
+            let tz = exit(oz, inv_z, bz, step_z);
+            let t_exit = tx.min(ty).min(tz);
+            if t_exit > t_end {
+                break;
+            }
+            let inside =
+                |o: f64, d: f64, b: i32| ((o + d * t_exit).floor() as i32).clamp(b, b + span - 1);
+            vx = inside(ox, dx, bx);
+            vy = inside(oy, dy, by);
+            vz = inside(oz, dz, bz);
+            (enter_nx, enter_ny, enter_nz) = (0, 0, 0);
+            if tx <= ty && tx <= tz {
+                vx = if step_x > 0 { bx + span } else { bx - 1 };
+                enter_nx = -step_x;
+            } else if ty <= tz {
+                vy = if step_y > 0 { by + span } else { by - 1 };
+                enter_ny = -step_y;
+            } else {
+                vz = if step_z > 0 { bz + span } else { bz - 1 };
+                enter_nz = -step_z;
+            }
+            t_cur = t_exit;
+            t_max_x = next_boundary(ox, dx, inv_x, vx, step_x);
+            t_max_y = next_boundary(oy, dy, inv_y, vy, step_y);
+            t_max_z = next_boundary(oz, dz, inv_z, vz, step_z);
+            continue;
+        }
         let ck = (floor_div16(vx), floor_div16(vz));
         if ck != last_chunk_key {
             last_chunk_key = ck;
             last_chunk = w.chunks.get(&ck);
         }
+        let cy = floor_div16(vy);
 
         if let Some(ch) = last_chunk {
             // Check block_display entities overlapping this chunk within [t_cur, t_next].
@@ -715,7 +840,6 @@ fn trace_ray(
                 }
             }
 
-            let cy = floor_div16(vy);
             let id = ch
                 .sections
                 .get(&cy)
@@ -881,8 +1005,8 @@ fn trace_ray(
                     hx,
                     hy,
                     hz,
-                    sky,
                 );
+                let col = reach.fog(col, fog, reach.dist(chosen.t, dir));
                 let alpha = if chosen.translucent {
                     let alpha = f32::from(chosen.sample.a) / 255.0;
                     if is_disp {
@@ -996,8 +1120,8 @@ fn trace_ray(
                 hx,
                 hy,
                 hz,
-                sky,
             );
+            let col = reach.fog(col, fog, reach.dist(h.t, dir));
             let alpha = if h.translucent {
                 f32::from(h.sample.a) / 255.0
             } else {
@@ -1956,7 +2080,7 @@ fn entity_diffuse(nx: f64, ny: f64, nz: f64) -> f32 {
 }
 
 /// Shades a surface hit using Mojang's exact vanilla sRGB framebuffer pipeline:
-/// `albedo_srgb * lightmap_srgb * face_shade * ao` + vanilla distance fog.
+/// `albedo_srgb * lightmap_srgb * face_shade * ao`; fog is applied by the caller.
 #[allow(clippy::too_many_arguments)]
 fn shade_hit(
     w: &WorldScene,
@@ -1971,7 +2095,6 @@ fn shade_hit(
     hx: f64,
     hy: f64,
     hz: f64,
-    sky: Rgb,
 ) -> Rgb {
     let mut ar = f32::from(h.sample.r) / 255.0;
     let mut ag = f32::from(h.sample.g) / 255.0;
@@ -1987,7 +2110,7 @@ fn shade_hit(
     }
 
     if h.emissive {
-        return apply_fog(Rgb::new(ar, ag, ab), sky, h.t);
+        return Rgb::new(ar, ag, ab);
     }
 
     // Displays go through the entity shaders (minecraft_mix_light with the
@@ -2056,12 +2179,11 @@ fn shade_hit(
         lut[sk as usize][bl as usize]
     };
 
-    let col = Rgb::new(
+    Rgb::new(
         ar * lit.r * face_shade,
         ag * lit.g * face_shade,
         ab * lit.b * face_shade,
-    );
-    apply_fog(col, sky, h.t)
+    )
 }
 
 /// Mojang `ModelBlockRenderer.AmbientOcclusionFace` 4-corner smooth lighting & vertex AO.
@@ -2161,7 +2283,7 @@ fn smooth_minecraft_light(
 /// sun, moon and stars from the requested time, + 3D Fancy blocky Minecraft clouds
 /// at `y = 192..196`.
 fn eval_sky(ctx: &SkyCtx, ox: f64, oy: f64, oz: f64, dx: f64, dy: f64, dz: f64) -> Rgb {
-    let mut c = ctx.sky.base(dx, dy, dz);
+    let mut c = ctx.sky.base(dx, dy, dz, ctx.view, oy);
 
     // Classic 3D Fancy Minecraft clouds: 4-block thick slabs at y = 192..196.
     const CLOUD_BOT: f64 = 192.0;
@@ -2264,19 +2386,6 @@ fn trace_cloud_slab(
 #[inline]
 fn tinted(c: Rgb, tint: Rgb) -> Rgb {
     Rgb::new(c.r * tint.r, c.g * tint.g, c.b * tint.b)
-}
-
-#[inline]
-fn apply_fog(surf: Rgb, sky: Rgb, dist: f64) -> Rgb {
-    // Vanilla-style smooth distance fog starting around 96 blocks.
-    const FOG_START: f64 = 96.0;
-    const FOG_END: f64 = 248.0;
-    if dist <= FOG_START {
-        return surf;
-    }
-    let f = ((dist - FOG_START) / (FOG_END - FOG_START)).clamp(0.0, 0.85) as f32;
-    let f = f * f * (3.0 - 2.0 * f);
-    surf.lerp(sky, f)
 }
 
 #[inline]
@@ -2409,6 +2518,7 @@ mod tests {
             tris: vec![tri],
             invisible: false,
             full_opaque: false,
+            occludes: false,
             is_full_cube: false,
             transparent: false,
             is_water: false,

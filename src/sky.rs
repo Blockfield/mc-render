@@ -42,6 +42,9 @@ pub struct Environment {
     pub weather: Weather,
 }
 
+/// `LevelData.getHorizonHeight` of a normal world.
+const HORIZON_HEIGHT: f64 = 63.0;
+
 /// Resolved sky parameters for one render.
 #[derive(Debug, Clone, Copy)]
 pub struct Sky {
@@ -243,10 +246,31 @@ impl Environment {
 impl Sky {
     /// Sky colour toward `(dx, dy, dz)` below the clouds: gradient, sunrise glow,
     /// stars, then sun and moon.
-    pub(crate) fn base(&self, dx: f64, dy: f64, dz: f64) -> Rgb {
-        let t = (dy * 1.65).clamp(0.0, 1.0).powf(0.55) as f32;
-        let mut c = self.horizon.lerp(self.zenith, t);
-        if dy < 0.0 {
+    /// Vanilla `FogRenderer.setupColor`: the horizon fog takes on the sky
+    /// colour as the render distance (`view`, blocks) shrinks.
+    pub(crate) fn fog_color(&self, view: f64) -> Rgb {
+        let chunks = (view / 16.0).clamp(2.0, 32.0);
+        let f = 1.0 - (0.25 + 0.75 * chunks / 32.0).powf(0.25);
+        self.horizon.lerp(self.zenith, f as f32)
+    }
+
+    /// Sky colour toward a unit direction, as the client draws it: the sky
+    /// disc 16 blocks above the eye, fogged into [`Sky::fog_color`] over the
+    /// render distance `view` (smoothstep from the eye), and fog colour at
+    /// and below the horizon. Only an eye below the horizon height (y 63)
+    /// sees the dark void disc below it.
+    pub(crate) fn base(&self, dx: f64, dy: f64, dz: f64, view: f64, eye_y: f64) -> Rgb {
+        let fog = self.fog_color(view);
+        let mut c = if dy > 1e-6 {
+            // Distance to the disc point the ray crosses: per-vertex fog on
+            // the disc interpolates to about its horizontal radius.
+            let r = 16.0 * (dx * dx + dz * dz).sqrt() / dy;
+            let d = ((r * r + 256.0).sqrt() / view).clamp(0.0, 1.0) as f32;
+            self.zenith.lerp(fog, d * d * (3.0 - 2.0 * d))
+        } else {
+            fog
+        };
+        if dy < 0.0 && eye_y < HORIZON_HEIGHT {
             let d = (-dy * 2.5).clamp(0.0, 1.0) as f32;
             let void_col = mul(
                 Rgb::new(0.55, 0.68, 0.88),
@@ -407,5 +431,28 @@ mod tests {
         let rain = (0.6875 * 0.8 + 0.2) * 0.95 + 0.05;
         assert!((scale(6000.0, Weather::Rain) - rain).abs() < 1e-5);
         assert!(scale(6000.0, Weather::Thunder) < scale(6000.0, Weather::Rain));
+    }
+
+    /// The 1.21.1 client (Sodium, no shaders) at noon, measured on its
+    /// frames: horizon fog (179, 207, 255) at 8 chunks, the plain fog colour
+    /// at 32, and the sky colour toward the zenith.
+    #[test]
+    fn fog_and_sky_follow_the_render_distance_like_the_client() {
+        let rgb = |c: Rgb| [c.r, c.g, c.b].map(|v| (v * 255.0).round() as i32);
+        let near = rgb(Sky::LEGACY.fog_color(128.0));
+        assert!(
+            (near[0] - 179).abs() <= 2 && (near[1] - 207).abs() <= 2,
+            "{near:?}"
+        );
+        assert_eq!(rgb(Sky::LEGACY.fog_color(512.0)), rgb(Sky::LEGACY.horizon));
+        let up = rgb(Sky::LEGACY.base(0.0, 1.0, 0.0, 512.0, 100.0));
+        assert!(
+            (up[0] - 120).abs() <= 2 && (up[1] - 167).abs() <= 2,
+            "{up:?}"
+        );
+        assert_eq!(
+            rgb(Sky::LEGACY.base(1.0, 0.0, 0.0, 192.0, 100.0)),
+            rgb(Sky::LEGACY.fog_color(192.0))
+        );
     }
 }
