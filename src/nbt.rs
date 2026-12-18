@@ -224,37 +224,150 @@ pub(crate) fn parse_region_filtered(
     }
 }
 
-/// Identity of a stored chunk's content: equal NBT gives equal hashes, so a
-/// reloaded package keeps the meshes and parsed data of its unchanged
-/// chunks. The server rewrites every loaded chunk's `LastUpdate` and
-/// `InhabitedTime` on save; those values are left out, or one edit would
-/// look like a change to every chunk near a player.
+/// Root tags a frame reads from region and entity chunks. A save rewrites
+/// every loaded chunk with new timestamps, heightmaps, tick lists, status
+/// and key order; none of those change a frame.
+const DRAWN_TAGS: [&[u8]; 6] = [
+    b"sections",
+    b"block_entities",
+    b"isLightOn",
+    b"fabric:attachments",
+    b"Entities",
+    b"entities",
+];
+
+/// Identity of a stored chunk's content as a frame sees it: the drawn root
+/// tags ([`DRAWN_TAGS`]), with compound keys in sorted order, so a reloaded
+/// package keeps the meshes and parsed data of chunks a save only
+/// re-serialized. NBT that does not parse hashes as raw bytes.
 pub(crate) fn content_hash(nbt: &[u8]) -> u64 {
     use std::hash::Hasher;
-    let mut skip: [Option<usize>; 2] = [None; 2];
-    for (slot, name) in skip.iter_mut().zip([&b"LastUpdate"[..], b"InhabitedTime"]) {
-        let mut tag = vec![4u8, 0, name.len() as u8];
-        tag.extend_from_slice(name);
-        *slot = nbt
-            .windows(tag.len())
-            .position(|w| w == tag.as_slice())
-            .map(|at| at + tag.len())
-            .filter(|&at| at + 8 <= nbt.len());
-    }
-    let mut h = rustc_hash::FxHasher::default();
-    h.write_usize(nbt.len());
-    let mut from = 0;
-    let mut cuts: Vec<usize> = skip.iter().flatten().copied().collect();
-    cuts.sort_unstable();
-    for at in cuts {
-        if at >= from {
-            h.write(&nbt[from..at]);
-            from = at + 8;
+    let canonical = (|| {
+        let mut c = Skim { b: nbt, off: 0 };
+        if c.u8()? != 10 {
+            return None;
         }
-    }
-    h.write(&nbt[from.min(nbt.len())..]);
+        let n = c.u16()? as usize;
+        c.take(n)?;
+        let mut tags = Vec::new();
+        loop {
+            let tag = c.u8()?;
+            if tag == 0 {
+                break;
+            }
+            let n = c.u16()? as usize;
+            let name = c.take(n)?;
+            let h = c.payload(tag, 0)?;
+            if DRAWN_TAGS.contains(&name) {
+                tags.push((name, tag, h));
+            }
+        }
+        tags.sort_unstable_by(|x, y| x.0.cmp(y.0));
+        let mut h = rustc_hash::FxHasher::default();
+        for (name, tag, sub) in tags {
+            h.write(name);
+            h.write_u8(tag);
+            h.write_u64(sub);
+        }
+        Some(h.finish())
+    })();
+    let h = canonical.unwrap_or_else(|| {
+        let mut h = rustc_hash::FxHasher::default();
+        h.write_usize(nbt.len());
+        h.write(nbt);
+        h.finish()
+    });
     // Never 0: 0 marks a chunk without stored terrain.
-    h.finish() | 1
+    h | 1
+}
+
+/// Allocation-light NBT walker for [`content_hash`].
+struct Skim<'a> {
+    b: &'a [u8],
+    off: usize,
+}
+
+impl<'a> Skim<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let out = self.b.get(self.off..self.off.checked_add(n)?)?;
+        self.off += n;
+        Some(out)
+    }
+
+    fn u8(&mut self) -> Option<u8> {
+        self.take(1).map(|b| b[0])
+    }
+
+    fn u16(&mut self) -> Option<u16> {
+        self.take(2).map(|b| u16::from_be_bytes([b[0], b[1]]))
+    }
+
+    fn i32(&mut self) -> Option<i32> {
+        self.take(4)
+            .map(|b| i32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    /// Hash of one payload; compounds hash their entries in key order.
+    fn payload(&mut self, tag: u8, depth: usize) -> Option<u64> {
+        use std::hash::Hasher;
+        if depth > 512 {
+            return None;
+        }
+        let mut h = rustc_hash::FxHasher::default();
+        h.write_u8(tag);
+        let fixed = |len: usize, s: &mut Self, h: &mut rustc_hash::FxHasher| {
+            h.write(s.take(len)?);
+            Some(())
+        };
+        match tag {
+            1 => fixed(1, self, &mut h)?,
+            2 => fixed(2, self, &mut h)?,
+            3 | 5 => fixed(4, self, &mut h)?,
+            4 | 6 => fixed(8, self, &mut h)?,
+            7 | 11 | 12 => {
+                let n = usize::try_from(self.i32()?).ok()?;
+                let unit = match tag {
+                    7 => 1,
+                    11 => 4,
+                    _ => 8,
+                };
+                h.write_usize(n);
+                h.write(self.take(n.checked_mul(unit)?)?);
+            }
+            8 => {
+                let n = self.u16()? as usize;
+                h.write(self.take(n)?);
+            }
+            9 => {
+                let inner = self.u8()?;
+                let n = usize::try_from(self.i32()?).ok()?;
+                h.write_u8(inner);
+                h.write_usize(n);
+                for _ in 0..n {
+                    h.write_u64(self.payload(inner, depth + 1)?);
+                }
+            }
+            10 => {
+                let mut entries: Vec<(&[u8], u64)> = Vec::new();
+                loop {
+                    let inner = self.u8()?;
+                    if inner == 0 {
+                        break;
+                    }
+                    let n = self.u16()? as usize;
+                    let name = self.take(n)?;
+                    entries.push((name, self.payload(inner, depth + 1)?));
+                }
+                entries.sort_unstable();
+                for (name, sub) in entries {
+                    h.write(name);
+                    h.write_u64(sub);
+                }
+            }
+            _ => return None,
+        }
+        Some(h.finish())
+    }
 }
 
 fn decompress_chunk(
@@ -505,23 +618,65 @@ pub(crate) fn parse_region_coords(name: &str) -> Option<(i32, i32)> {
 mod content_hash_tests {
     use super::content_hash;
 
-    fn chunk(last_update: i64, inhabited: i64, block: u8) -> Vec<u8> {
+    /// Root compound of named tags, in the order given.
+    fn root(tags: &[(&str, Vec<u8>)]) -> Vec<u8> {
         let mut out = vec![10, 0, 0];
-        for (name, v) in [("LastUpdate", last_update), ("InhabitedTime", inhabited)] {
-            out.extend_from_slice(&[4, 0, name.len() as u8]);
+        for (name, tagged) in tags {
+            out.push(tagged[0]);
+            out.extend_from_slice(&(name.len() as u16).to_be_bytes());
             out.extend_from_slice(name.as_bytes());
-            out.extend_from_slice(&v.to_be_bytes());
+            out.extend_from_slice(&tagged[1..]);
         }
-        out.extend_from_slice(&[1, 0, 1, b'b', block, 0]);
+        out.push(0);
+        out
+    }
+
+    fn long(v: i64) -> Vec<u8> {
+        let mut out = vec![4];
+        out.extend_from_slice(&v.to_be_bytes());
+        out
+    }
+
+    fn byte(v: u8) -> Vec<u8> {
+        vec![1, v]
+    }
+
+    /// `sections`: a list of one compound `{Y: y, b: block}`, keys in `order`.
+    fn sections(y: u8, block: u8, swapped: bool) -> Vec<u8> {
+        let mut out = vec![9, 10, 0, 0, 0, 1];
+        let entries = [(b"Y", y), (b"b", block)];
+        let order: Vec<_> = if swapped {
+            entries.iter().rev().collect()
+        } else {
+            entries.iter().collect()
+        };
+        for (name, v) in order {
+            out.extend_from_slice(&[1, 0, 1, name[0], *v]);
+        }
+        out.push(0);
         out
     }
 
     #[test]
-    fn save_timestamps_do_not_change_the_hash() {
-        assert_eq!(
-            content_hash(&chunk(1, 2, 7)),
-            content_hash(&chunk(900, 4000, 7))
-        );
-        assert_ne!(content_hash(&chunk(1, 2, 7)), content_hash(&chunk(1, 2, 8)));
+    fn saves_that_change_no_drawn_tag_keep_the_hash() {
+        let a = root(&[
+            ("LastUpdate", long(1)),
+            ("InhabitedTime", long(2)),
+            ("sections", sections(0, 7, false)),
+            ("isLightOn", byte(1)),
+        ]);
+        // Another key order, new timestamps and heightmap-like extras.
+        let b = root(&[
+            ("isLightOn", byte(1)),
+            ("Status", byte(9)),
+            ("sections", sections(0, 7, true)),
+            ("LastUpdate", long(900)),
+        ]);
+        assert_eq!(content_hash(&a), content_hash(&b));
+        let c = root(&[("sections", sections(0, 8, false)), ("isLightOn", byte(1))]);
+        assert_ne!(content_hash(&a), content_hash(&c));
+        let d = root(&[("sections", sections(0, 7, false)), ("isLightOn", byte(0))]);
+        assert_ne!(content_hash(&a), content_hash(&d));
+        assert_ne!(content_hash(&[1, 2, 3]), content_hash(&[1, 2, 4]));
     }
 }
