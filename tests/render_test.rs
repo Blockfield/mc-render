@@ -5967,3 +5967,51 @@ fn lazy_load_reads_chunks_near_the_camera_and_extends_in_place() {
     assert_ne!(warm[0]["pngBase64"], warm[2]["pngBase64"]);
     let _ = std::fs::remove_file(path);
 }
+
+#[test]
+fn a_shot_past_its_deadline_is_partial_and_the_next_one_completes_it() {
+    let assets = AssetPack::from_bytes(build_test_assets_zip()).unwrap();
+    let path = std::env::temp_dir().join(format!("mc_render_deadline_{}.zip", std::process::id()));
+    let mut writer = ZipWriter::new(std::fs::File::create(&path).unwrap());
+    writer
+        .start_file("world/region/r.0.0.mca", SimpleFileOptions::default())
+        .unwrap();
+    let stone = uniform_chunk_nbt("minecraft:stone");
+    // Chunk (9, 0) lies past the near disc a deadline-bound shot reads first,
+    // within the 12-chunk view.
+    writer
+        .write_all(&multi_chunk_mca(&[(0, stone.clone()), (9, stone)]))
+        .unwrap();
+    writer.finish().unwrap();
+    let shot = |id: &str, deadline: Option<u64>| {
+        let mut req = serde_json::json!({
+            "id": id, "packagePath": path.to_string_lossy(), "mapId": "deadline",
+            "camera": {"x": 8.0, "y": 30.0, "z": 8.0, "yaw": -90.0, "pitch": 15.0, "fov": 70.0,
+                       "width": 96, "height": 64, "raster": true}
+        });
+        if let Some(ms) = deadline {
+            req["deadlineMs"] = ms.into();
+        }
+        req
+    };
+    let warm = worker_replies(&[shot("rushed", Some(1)), shot("calm", None)], &assets);
+    assert_eq!(warm[0]["ok"], true, "{}", warm[0]);
+    assert_eq!(
+        warm[0]["timings"]["partial"], true,
+        "{}",
+        warm[0]["timings"]
+    );
+    assert_eq!(warm[0]["timings"]["deferredChunks"], true);
+    assert!(
+        warm[1]["timings"].get("partial").is_none(),
+        "{}",
+        warm[1]["timings"]
+    );
+    assert_eq!(warm[1]["timings"]["scene"], "extended");
+    let cold = worker_replies(&[shot("calm", None)], &assets);
+    assert_eq!(
+        warm[1]["pngBase64"], cold[0]["pngBase64"],
+        "completed frame differs from a full load"
+    );
+    let _ = std::fs::remove_file(path);
+}

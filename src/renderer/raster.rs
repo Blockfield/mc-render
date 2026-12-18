@@ -169,6 +169,9 @@ pub(crate) struct Cache {
     bytes: usize,
     budget: usize,
     clock: u64,
+    /// After this instant a frame draws cached sections only and leaves the
+    /// rest for later frames.
+    pub(crate) deadline: Option<std::time::Instant>,
     /// What the last frame did, for the worker's timings.
     pub(crate) stats: Stats,
 }
@@ -182,11 +185,18 @@ pub struct Stats {
     pub sections_cached: usize,
     /// Sections drawn and dropped: the mesh cache was full.
     pub sections_streamed: usize,
+    /// Visible sections not meshed: the frame's deadline passed.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub sections_deferred: usize,
     pub faces: usize,
     pub mesh_mib: usize,
 }
 
 const DEFAULT_MESH_BYTES: usize = 96 << 20;
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
 
 impl Default for Cache {
     fn default() -> Self {
@@ -202,6 +212,7 @@ impl Default for Cache {
             bytes: 0,
             budget,
             clock: 0,
+            deadline: None,
             stats: Stats::default(),
         }
     }
@@ -1618,9 +1629,20 @@ impl Cache {
             cams[0].view_blocks(),
         );
         let (mut built, mut cached, mut streamed, mut faces) = (0, 0, 0, 0);
+        let mut deferred = 0;
         let mut mesh_time = std::time::Duration::ZERO;
         for (key, stamp) in order {
             let fresh = self.sections.get(&key).is_some_and(|m| m.stamp == stamp);
+            // Past the deadline only meshes already built are drawn; sections
+            // come near-first, so what is left is the far end.
+            if !fresh
+                && self
+                    .deadline
+                    .is_some_and(|d| std::time::Instant::now() >= d)
+            {
+                deferred += 1;
+                continue;
+            }
             let own = if fresh {
                 None
             } else {
@@ -1693,6 +1715,7 @@ impl Cache {
         self.stats.sections_built = built;
         self.stats.sections_cached = cached;
         self.stats.sections_streamed = streamed;
+        self.stats.sections_deferred = deferred;
         self.stats.faces = faces;
         // Meshing and section drawing interleave: mesh time is the builds,
         // draw time the rest of the frame.

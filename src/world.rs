@@ -3775,6 +3775,11 @@ impl WorldScene {
         wanted.into_iter().filter(|k| !area.contains(k)).collect()
     }
 
+    /// Whether chunks `need` reaches are not read yet.
+    pub(crate) fn has_missing(&self, need: &Need) -> bool {
+        !self.missing(Some(need)).is_empty()
+    }
+
     /// Chunks covered once `missing` is added.
     fn area_len(&self) -> usize {
         self.area.as_ref().map_or(self.chunks.len(), FxHashSet::len)

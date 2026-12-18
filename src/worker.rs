@@ -36,6 +36,9 @@ pub struct WorkerRequest {
     pub webp: bool,
     pub display_cull_distance: f64,
     pub preview: Option<PreviewSpec>,
+    /// Milliseconds from receipt to the response; past it the frame draws
+    /// what is ready and reports `partial`.
+    pub deadline_ms: Option<u64>,
 }
 
 /// A smaller WebP for inline display, made from the same pixels as the frame.
@@ -72,6 +75,8 @@ struct RawRequest {
     #[serde(default)]
     map_id: String,
     camera: RawCamera,
+    #[serde(default)]
+    deadline_ms: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -116,6 +121,7 @@ impl From<RawRequest> for WorkerRequest {
             webp: matches!(raw.camera.format, Format::Webp),
             display_cull_distance: raw.camera.display_cull_distance.clamp(0., 256.),
             preview: raw.camera.preview,
+            deadline_ms: raw.deadline_ms.filter(|&ms| ms > 0),
         }
     }
 }
@@ -171,7 +177,20 @@ pub struct Timings {
     pub encode_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub raster: Option<raster::Stats>,
+    /// The deadline cut the frame short: far chunks not read
+    /// (`deferredChunks`) or far sections not meshed. A later shot from the
+    /// same place completes it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub partial: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub deferred_chunks: bool,
 }
+
+/// Distance a deadline-bound shot reads first; the rest of its view follows
+/// when time allows.
+const NEAR_VIEW_BLOCKS: f64 = 96.;
+/// Share of the deadline kept for encoding and the response.
+const ENCODE_RESERVE: f64 = 0.12;
 
 /// Hands freed heap pages back to the OS so an idle worker does not hold its
 /// peak RSS after a mesh or scene load.
@@ -252,7 +271,30 @@ fn render_request(
     };
     // `MC_RENDER_LAZY=0` loads whole packages, as before lazy loading.
     let lazy = std::env::var("MC_RENDER_LAZY").map_or(true, |v| v != "0");
-    let loaded = cache.get_for_map(path, &req.map_id, assets, lazy.then_some(&need));
+    let budget = req.deadline_ms.map(std::time::Duration::from_millis);
+    let loaded = match budget {
+        // Near chunks first; the far ring only when it fits: reading it
+        // costs about three times the near disc.
+        Some(budget) if lazy && need.view > NEAR_VIEW_BLOCKS => {
+            let near = Need {
+                eyes: need.eyes.clone(),
+                view: NEAR_VIEW_BLOCKS,
+            };
+            cache
+                .get_for_map(path, &req.map_id, assets, Some(&near))
+                .and_then(|(scene, how)| {
+                    let spent = started.elapsed();
+                    if spent * 4 > budget.mul_f64(0.5) {
+                        timings.deferred_chunks = scene.has_missing(&need);
+                        return Ok((scene, how));
+                    }
+                    let (scene, _) = cache.get_for_map(path, &req.map_id, assets, Some(&need))?;
+                    Ok((scene, how))
+                })
+        }
+        _ => cache.get_for_map(path, &req.map_id, assets, lazy.then_some(&need)),
+    };
+    raster.deadline = budget.map(|b| started + b.mul_f64(1. - ENCODE_RESERVE));
     dbg_mem("after load");
     timings.load_ms = started.elapsed().as_millis() as u64;
     match loaded.and_then(|(scene, how)| {
@@ -282,6 +324,7 @@ fn render_request(
             ) {
             renderer = "raster";
             timings.raster = Some(raster.stats);
+            timings.partial |= raster.stats.sections_deferred > 0;
             (rgb, 0)
         } else {
             // Ray tracing takes seconds per Full HD frame: 4K would take minutes.
@@ -319,6 +362,7 @@ fn render_request(
             _ => None,
         };
         timings.encode_ms = encoding.elapsed().as_millis() as u64;
+        timings.partial |= timings.deferred_chunks;
         Ok((image, preview, scene.warnings.clone(), entity_warnings))
     }) {
         Ok((image, preview, warnings, entity_warnings)) => WorkerResponse {
