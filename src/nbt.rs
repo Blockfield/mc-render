@@ -148,23 +148,15 @@ impl NbtBudget {
     }
 }
 
-pub(crate) fn parse_region(
-    data: &[u8],
-    coords: (i32, i32),
-    budget: &mut NbtBudget,
-    external: impl FnMut(i32, i32) -> Result<Vec<u8>, String>,
-    ingest: impl FnMut(i32, i32, u64, Result<FxHashMap<String, NbtValue>, String>) -> bool,
-) {
-    parse_region_filtered(data, coords, budget, external, |_, _, _| true, ingest);
-}
-
-/// [`parse_region`] that decodes only chunks `want` accepts by position and
-/// stored-bytes hash; unreadable slots reach `want` with hash 0.
+/// Walks the chunks of one region file. Skips chunks `keep` rejects by
+/// position before reading them, and decodes only chunks `want` accepts by position and
+/// content hash; unreadable slots reach `want` with hash 0.
 pub(crate) fn parse_region_filtered(
     data: &[u8],
     (rx, rz): (i32, i32),
     budget: &mut NbtBudget,
     mut external: impl FnMut(i32, i32) -> Result<Vec<u8>, String>,
+    mut keep: impl FnMut(i32, i32) -> bool,
     mut want: impl FnMut(i32, i32, u64) -> bool,
     mut ingest: impl FnMut(i32, i32, u64, Result<FxHashMap<String, NbtValue>, String>) -> bool,
 ) {
@@ -177,6 +169,9 @@ pub(crate) fn parse_region_filtered(
         }
         let cx = rx * 32 + (i % 32) as i32;
         let cz = rz * 32 + (i / 32) as i32;
+        if !keep(cx, cz) {
+            continue;
+        }
         let mut content = 0u64;
         let root = (|| {
             let start = offset * 4096;

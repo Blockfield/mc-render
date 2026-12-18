@@ -851,7 +851,6 @@ impl Builder<'_> {
                 f64::from(center[0]),
                 f64::from(center[1]),
                 f64::from(center[2]),
-                Rgb::default(),
             );
             let mut color = [lit.r, lit.g, lit.b];
             for (i, c) in color.iter_mut().enumerate() {
@@ -925,7 +924,7 @@ struct Frame<'a> {
     alpha: Vec<(f32, Face)>,
     basis: CameraBasisEcho,
     sky: &'a SkyCtx<'a>,
-    reach: f64,
+    reach: Reach,
     pixels: Vec<Rgb>,
     depth: Vec<f32>,
 }
@@ -977,7 +976,6 @@ impl Frame<'_> {
                 f64::from(p[0]),
                 f64::from(p[1]),
                 f64::from(p[2]),
-                Rgb::default(),
             );
             let mut c = [lit.r, lit.g, lit.b];
             if !face.tint_kind.is_dynamic() {
@@ -1222,7 +1220,7 @@ impl Frame<'_> {
                 t: o.t + gty * dy,
             };
             let rv = 1. - py as f64 * 2. / h as f64;
-            let row_ray = 1. + (rv * b.half_h).powi(2);
+            let row_dir: [f64; 3] = std::array::from_fn(|i| b.forward[i] + rv * b.half_h * b.up[i]);
             // A display face thinner than a pixel (a distant beacon beam)
             // would hit pixel centres only here and there: draw it one
             // pixel wide, blended by the share of the pixel it covers.
@@ -1251,6 +1249,16 @@ impl Frame<'_> {
                     continue;
                 }
                 let d = 1. / p.z;
+                // Depth along the view axis times the pixel ray's
+                // cylindrical length; nothing past the render distance
+                // is drawn, as the client draws no chunk there.
+                let ru = (x as f64 + 0.5) * 2. / w as f64 - 1.;
+                let k = ru * b.half_w;
+                let dir: [f64; 3] = std::array::from_fn(|i| row_dir[i] + k * b.right[i]);
+                let cyl = self.reach.dist(d as f64, dir);
+                if cyl >= self.reach.h {
+                    continue;
+                }
                 let level = if fixed {
                     level
                 } else {
@@ -1272,11 +1280,7 @@ impl Frame<'_> {
                     color[1] * texel.g as f32 / 255.,
                     color[2] * texel.b as f32 / 255.,
                 );
-                let c = apply_fog(c, self.sky.sky.horizon, d as f64);
-                // Depth along the view axis times the pixel ray's length.
-                let ru = (x as f64 + 0.5) * 2. / w as f64 - 1.;
-                let ray = (row_ray + (ru * b.half_w).powi(2)).sqrt();
-                let c = fade_out(c, self.sky.sky.horizon, d as f64 * ray, self.reach);
+                let c = self.reach.fog(c, self.sky.sky.horizon, cyl);
                 if cover < 1. {
                     let alpha = if translucent {
                         texel.a as f32 / 255.
@@ -1373,7 +1377,13 @@ impl Cache {
     fn visible(&mut self, scene: &WorldScene, cams: &[Camera]) -> Vec<((i32, i32, i32), u64)> {
         let frusta: Vec<_> = cams.iter().map(|&c| Frustum::new(c)).collect();
         let eye = [cams[0].x, cams[0].y, cams[0].z].map(|v| v as f32);
-        let reach = view_reach(scene, cams[0].x, cams[0].y, cams[0].z) as f32;
+        let reach = view_reach(
+            scene,
+            cams[0].x,
+            cams[0].y,
+            cams[0].z,
+            cams[0].view_blocks(),
+        );
         let mut visible = Vec::new();
         for (&(cx, cz), ch) in &scene.chunks {
             let mut stamp = None;
@@ -1510,6 +1520,7 @@ impl Cache {
         let started = std::time::Instant::now();
         let sky = SkyCtx {
             distance,
+            view: cam.view_blocks(),
             clouds: assets.and_then(|a| a.clouds.as_ref()),
             sky: env.sky(),
         };
@@ -1576,7 +1587,7 @@ impl Cache {
                     alpha: Vec::new(),
                     basis: cb.echo(c),
                     sky: &sky,
-                    reach: view_reach(scene, c.x, c.y, c.z),
+                    reach: view_reach(scene, c.x, c.y, c.z, c.view_blocks()),
                     pixels: vec![Rgb::default(); w * h],
                     depth: vec![0.; w * h],
                 };
@@ -1596,7 +1607,13 @@ impl Cache {
         let mut victims: std::collections::VecDeque<_> =
             victims.into_iter().map(|(_, k)| k).collect();
         let eye = [cams[0].x, cams[0].y, cams[0].z].map(|v| v as f32);
-        let reach = view_reach(scene, cams[0].x, cams[0].y, cams[0].z) as f32;
+        let reach = view_reach(
+            scene,
+            cams[0].x,
+            cams[0].y,
+            cams[0].z,
+            cams[0].view_blocks(),
+        );
         let (mut built, mut cached, mut streamed, mut faces) = (0, 0, 0, 0);
         let mut mesh_time = std::time::Duration::ZERO;
         for (key, stamp) in order {
@@ -1684,11 +1701,10 @@ impl Cache {
     }
 }
 
-fn near_eye(eye: [f32; 3], reach: f32, min: Point, max: Point) -> bool {
-    (0..3)
-        .map(|i| (min[i] - eye[i]).max(eye[i] - max[i]).max(0.).powi(2))
-        .sum::<f32>()
-        <= reach * reach
+/// Whether a box comes within the cylindrical render distance of the eye.
+fn near_eye(eye: [f32; 3], reach: Reach, min: Point, max: Point) -> bool {
+    let gap = |i: usize| f64::from((min[i] - eye[i]).max(eye[i] - max[i]).max(0.));
+    gap(0).powi(2) + gap(2).powi(2) <= reach.h * reach.h && gap(1) <= reach.h + reach.vgap
 }
 
 /// Field of view of each cube face of a panorama, with a one-pixel guard band.

@@ -322,6 +322,7 @@ fn decorations_render_in_an_entity_only_world() {
         width: 320,
         height: 200,
         night_vision: false,
+        view_distance: None,
     };
     write_decorations(&path, false);
     let blank = render_png(
@@ -453,6 +454,7 @@ fn renders_synthetic_world_with_assets_display_water_and_light() {
             width: 160,
             height: 90,
             night_vision: false,
+            view_distance: None,
         },
     )
     .unwrap();
@@ -1293,6 +1295,7 @@ fn displays_ingest_and_text_changes_the_shot() {
         width: 160,
         height: 90,
         night_vision: false,
+        view_distance: None,
     };
     let a = render_png(
         &load_world(&with, Some(&assets)).unwrap(),
@@ -1463,6 +1466,7 @@ fn display_bounds_include_empty_sections_and_chunk_limits_reject_whole_entities(
         width: 160,
         height: 100,
         night_vision: false,
+        view_distance: None,
     };
     let png = render_png(&scene, Some(&assets), camera).unwrap();
     let mut image = png::Decoder::new(Cursor::new(png)).read_info().unwrap();
@@ -1568,6 +1572,7 @@ fn display_item_components_and_text_appearance_survive_nbt_loading() {
         width: 160,
         height: 100,
         night_vision: false,
+        view_distance: None,
     };
     assert_ne!(
         render_png(&scene, Some(&assets), camera).unwrap(),
@@ -1728,6 +1733,7 @@ fn block_entity_atlases_replace_fallbacks_and_banner_patterns_change_pixels() {
         width: 320,
         height: 200,
         night_vision: false,
+        view_distance: None,
     };
     let fallback = render_png(&fixture(false, false), Some(&assets), camera).unwrap();
     let plain = fixture(true, false);
@@ -1806,6 +1812,7 @@ fn sign_faces_render_their_own_four_lines() {
             width: 160,
             height: 160,
             night_vision: false,
+            view_distance: None,
         };
         let back = Camera {
             z: 7.0,
@@ -2126,6 +2133,7 @@ fn cam(x: f64, y: f64, z: f64, yaw: f64, pitch: f64, fov: f64, size: u32) -> Cam
         width: size,
         height: size,
         night_vision: false,
+        view_distance: None,
     }
 }
 
@@ -3075,6 +3083,7 @@ fn decor_protruding_geometry_renders_from_neighbor_voxel() {
         width: 96,
         height: 96,
         night_vision: false,
+        view_distance: None,
     };
     let [r, g, b] = center_pixel(&render_png(&scene, Some(&assets), camera).unwrap());
     assert!(
@@ -3763,6 +3772,7 @@ fn display_beyond_view_range_is_absent() {
         width: 160,
         height: 90,
         night_vision: false,
+        view_distance: None,
     };
     assert_ne!(
         render_png(&scene, Some(&assets), near).unwrap(),
@@ -3809,6 +3819,7 @@ fn display_light_is_sampled_at_entity_position() {
         width: 160,
         height: 90,
         night_vision: false,
+        view_distance: None,
     };
     let (w, h, px) = decode_rgb(&render_png(&scene, Some(&assets), cam).unwrap());
     let mut sides = [Vec::new(), Vec::new()];
@@ -3890,6 +3901,7 @@ fn normalized_clamps_to_4k_limits() {
         width: 9999,
         height: 10,
         night_vision: false,
+        view_distance: None,
     }
     .normalized();
     assert_eq!((cam.width, cam.height), (3840, 64));
@@ -3926,6 +3938,7 @@ fn far_camera_beyond_old_ray_cap_still_sees_terrain() {
         width: 480,
         height: 360,
         night_vision: false,
+        view_distance: None,
     };
     // Same downward ray far from any terrain: the pure-sky reference.
     let sky = Camera {
@@ -3970,6 +3983,7 @@ fn eye_inside_stone_sees_past_the_eye_voxel() {
         width: 480,
         height: 360,
         night_vision: false,
+        view_distance: None,
     };
     let [r, g, b] = center_pixel(&render_png(&scene, Some(&assets), down).unwrap());
     assert!(
@@ -4152,6 +4166,7 @@ fn weighted_variants_differ_by_position_and_stay_deterministic() {
                 width: 64,
                 height: 64,
                 night_vision: false,
+                view_distance: None,
             },
         )
         .unwrap()
@@ -4373,6 +4388,7 @@ fn face_with_cullface_is_not_drawn_next_to_a_solid_neighbour() {
                 width: 48,
                 height: 48,
                 night_vision: false,
+                view_distance: None,
             },
         )
         .unwrap();
@@ -4679,6 +4695,7 @@ fn item_display_override_changes_render_and_honours_cmd() {
         width: 160,
         height: 100,
         night_vision: false,
+        view_distance: None,
     };
     let alt = render_png(&scene, Some(&assets), camera).unwrap();
     write_wand_entities(&path, &[Some(0.0), None]);

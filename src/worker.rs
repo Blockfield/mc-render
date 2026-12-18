@@ -18,7 +18,7 @@ use crate::renderer::{
     Camera, CameraBasisEcho, encode_png, raster, render_rgb_with_overlay_warnings,
 };
 use crate::sky::Environment;
-use crate::world::{EntityWarnings, SceneCache};
+use crate::world::{EntityWarnings, Need, SceneCache};
 
 /// A render request. The camera object also carries the optional `timeOfDay`
 /// (day ticks) and `weather` (`clear`, `rain`, `thunder`) fields, parsed into `env`.
@@ -246,7 +246,13 @@ fn render_request(
     let started = std::time::Instant::now();
     let mut timings = Timings::default();
     dbg_mem("before load");
-    let loaded = cache.get_for_map(path, &req.map_id, assets);
+    let need = Need {
+        eyes: vec![[cam.x, cam.z]],
+        view: cam.view_blocks(),
+    };
+    // `MC_RENDER_LAZY=0` loads whole packages, as before lazy loading.
+    let lazy = std::env::var("MC_RENDER_LAZY").map_or(true, |v| v != "0");
+    let loaded = cache.get_for_map(path, &req.map_id, assets, lazy.then_some(&need));
     dbg_mem("after load");
     timings.load_ms = started.elapsed().as_millis() as u64;
     match loaded.and_then(|(scene, how)| {

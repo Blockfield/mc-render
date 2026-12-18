@@ -39,6 +39,14 @@ pub struct Camera {
     pub height: u32,
     #[serde(default, rename = "nightVision")]
     pub night_vision: bool,
+    /// Client render distance in chunks (2..=32); the vanilla default 12
+    /// when absent.
+    #[serde(
+        default,
+        rename = "viewDistance",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub view_distance: Option<u32>,
 }
 
 fn default_fov() -> f64 {
@@ -66,7 +74,18 @@ impl Camera {
         }
         self.fov = self.fov.clamp(25.0, 120.0);
         self.pitch = self.pitch.clamp(-89.9, 89.9);
+        self.view_distance = self.view_distance.map(|d| d.clamp(2, 32));
         self
+    }
+
+    /// Render distance in blocks, as the client's `renderDistance * 16`.
+    pub fn view_blocks(&self) -> f64 {
+        f64::from(
+            self.view_distance
+                .unwrap_or(DEFAULT_VIEW_CHUNKS)
+                .clamp(2, 32)
+                * 16,
+        )
     }
 
     pub fn panorama(self) -> Self {
@@ -294,21 +313,63 @@ pub struct CameraBasisEcho {
     pub height: u32,
 }
 
-/// Past this distance fog leaves under 7% of a surface (`apply_fog` caps at
-/// 0.85 before smoothing), so shots stop drawing terrain there, as the
-/// client's render distance does.
-pub(crate) const VIEW_DISTANCE: f64 = 384.0;
+/// The vanilla client's default render distance in chunks.
+pub const DEFAULT_VIEW_CHUNKS: u32 = 12;
 
-/// How far a shot draws from the eye: [`VIEW_DISTANCE`] past the point where
-/// the view enters the world, so a camera far outside still sees the map.
-pub(crate) fn view_reach(w: &WorldScene, ox: f64, oy: f64, oz: f64) -> f64 {
-    let gap = |v: f64, lo: i32, hi: i32| (f64::from(lo) - v).max(v - f64::from(hi + 1)).max(0.0);
-    let (gx, gy, gz) = (
-        gap(ox, w.min_x, w.max_x),
-        gap(oy, w.min_y, w.max_y),
-        gap(oz, w.min_z, w.max_z),
-    );
-    (gx * gx + gy * gy + gz * gz).sqrt() + VIEW_DISTANCE
+/// How far a shot draws from the eye: the client's render distance as a
+/// cylinder around the eye, `max(|xz|, |y|) <= view`. A camera outside the
+/// map adds its horizontal gap to the radius and its vertical gap to the
+/// half-height, so it still sees the map.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Reach {
+    /// Cylinder radius and, less `vgap`, half-height, in blocks.
+    pub(crate) h: f64,
+    /// Vertical distance from the eye to the map's height range.
+    pub(crate) vgap: f64,
+    /// Render distance in blocks: the fog band is a tenth of it.
+    pub(crate) view: f64,
+}
+
+impl Reach {
+    /// Cylindrical distance of the point `t` along the direction `d`.
+    #[inline]
+    pub(crate) fn dist(&self, t: f64, d: [f64; 3]) -> f64 {
+        (t * (d[0] * d[0] + d[2] * d[2]).sqrt()).max(t * d[1].abs() - self.vgap)
+    }
+
+    /// Farthest `t` along `d` still inside the cylinder.
+    pub(crate) fn t_max(&self, d: [f64; 3]) -> f64 {
+        let hxz = (d[0] * d[0] + d[2] * d[2]).sqrt();
+        (self.h / hxz.max(1e-9)).min((self.h + self.vgap) / d[1].abs().max(1e-9))
+    }
+
+    /// Vanilla 1.21 terrain fog: smoothstep over the last tenth of the
+    /// render distance (4 to 64 blocks) before the cylinder's edge.
+    #[inline]
+    pub(crate) fn fog(&self, surf: Rgb, fog: Rgb, dist: f64) -> Rgb {
+        let start = self.h - (self.view / 10.0).clamp(4.0, 64.0);
+        if dist <= start {
+            return surf;
+        }
+        let f = ((dist - start) / (self.h - start)).clamp(0.0, 1.0) as f32;
+        surf.lerp(fog, f * f * (3.0 - 2.0 * f))
+    }
+}
+
+/// The [`Reach`] of an eye at `(ox, oy, oz)` with a `view`-block render distance.
+pub(crate) fn view_reach(w: &WorldScene, ox: f64, oy: f64, oz: f64, view: f64) -> Reach {
+    let vgap = if w.has_data {
+        (f64::from(w.min_y) - oy)
+            .max(oy - f64::from(w.max_y + 1))
+            .max(0.0)
+    } else {
+        0.0
+    };
+    Reach {
+        h: crate::world::horizontal_reach(w.horizontal_extent(), ox, oz, view),
+        vgap,
+        view,
+    }
 }
 
 /// Max ray distance for a shot: the eye-to-far-corner distance of the world
@@ -400,6 +461,7 @@ pub(crate) fn render_rgb_with_overlay_warnings(
     let cam_rot = (cam.yaw, cam.pitch);
     let sky = SkyCtx {
         distance,
+        view: cam.view_blocks(),
         clouds: assets.and_then(|a| a.clouds.as_ref()),
         sky: env.sky(),
     };
@@ -571,6 +633,8 @@ struct ModelHit {
 /// Clouds and the resolved sky of one render.
 struct SkyCtx<'a> {
     distance: f64,
+    /// Render distance in blocks ([`Camera::view_blocks`]).
+    view: f64,
     clouds: Option<&'a CloudPattern>,
     sky: Sky,
 }
@@ -600,8 +664,11 @@ fn trace_ray(
     let Some((t_start, t_end_raw)) = clip_world_bounds(w, ox, oy, oz, inv_x, inv_y, inv_z) else {
         return (sky, RayMeta::default());
     };
-    let reach = view_reach(w, ox, oy, oz);
-    let t_end = t_end_raw.min(max_ray_dist(w, ox, oy, oz)).min(reach);
+    let reach = view_reach(w, ox, oy, oz, sky_ctx.view);
+    let dir = [dx, dy, dz];
+    let t_end = t_end_raw
+        .min(max_ray_dist(w, ox, oy, oz))
+        .min(reach.t_max(dir));
     if t_start > t_end {
         return (sky, RayMeta::default());
     }
@@ -937,9 +1004,8 @@ fn trace_ray(
                     hx,
                     hy,
                     hz,
-                    sky,
                 );
-                let col = fade_out(col, sky, chosen.t, reach);
+                let col = reach.fog(col, sky, reach.dist(chosen.t, dir));
                 let alpha = if chosen.translucent {
                     let alpha = f32::from(chosen.sample.a) / 255.0;
                     if is_disp {
@@ -1053,8 +1119,8 @@ fn trace_ray(
                 hx,
                 hy,
                 hz,
-                sky,
             );
+            let col = reach.fog(col, sky, reach.dist(h.t, dir));
             let alpha = if h.translucent {
                 f32::from(h.sample.a) / 255.0
             } else {
@@ -2013,7 +2079,7 @@ fn entity_diffuse(nx: f64, ny: f64, nz: f64) -> f32 {
 }
 
 /// Shades a surface hit using Mojang's exact vanilla sRGB framebuffer pipeline:
-/// `albedo_srgb * lightmap_srgb * face_shade * ao` + vanilla distance fog.
+/// `albedo_srgb * lightmap_srgb * face_shade * ao`; fog is applied by the caller.
 #[allow(clippy::too_many_arguments)]
 fn shade_hit(
     w: &WorldScene,
@@ -2028,7 +2094,6 @@ fn shade_hit(
     hx: f64,
     hy: f64,
     hz: f64,
-    sky: Rgb,
 ) -> Rgb {
     let mut ar = f32::from(h.sample.r) / 255.0;
     let mut ag = f32::from(h.sample.g) / 255.0;
@@ -2044,7 +2109,7 @@ fn shade_hit(
     }
 
     if h.emissive {
-        return apply_fog(Rgb::new(ar, ag, ab), sky, h.t);
+        return Rgb::new(ar, ag, ab);
     }
 
     // Displays go through the entity shaders (minecraft_mix_light with the
@@ -2113,12 +2178,11 @@ fn shade_hit(
         lut[sk as usize][bl as usize]
     };
 
-    let col = Rgb::new(
+    Rgb::new(
         ar * lit.r * face_shade,
         ag * lit.g * face_shade,
         ab * lit.b * face_shade,
-    );
-    apply_fog(col, sky, h.t)
+    )
 }
 
 /// Mojang `ModelBlockRenderer.AmbientOcclusionFace` 4-corner smooth lighting & vertex AO.
@@ -2321,31 +2385,6 @@ fn trace_cloud_slab(
 #[inline]
 fn tinted(c: Rgb, tint: Rgb) -> Rgb {
     Rgb::new(c.r * tint.r, c.g * tint.g, c.b * tint.b)
-}
-
-/// Dissolves a surface fully into the sky over the last 96 blocks before
-/// `reach`, so the end of the drawn range leaves no edge.
-#[inline]
-pub(crate) fn fade_out(surf: Rgb, sky: Rgb, dist: f64, reach: f64) -> Rgb {
-    const BAND: f64 = 96.0;
-    if dist <= reach - BAND {
-        return surf;
-    }
-    let f = ((dist - (reach - BAND)) / BAND).clamp(0.0, 1.0) as f32;
-    surf.lerp(sky, f * f * (3.0 - 2.0 * f))
-}
-
-#[inline]
-fn apply_fog(surf: Rgb, sky: Rgb, dist: f64) -> Rgb {
-    // Vanilla-style smooth distance fog starting around 96 blocks.
-    const FOG_START: f64 = 96.0;
-    const FOG_END: f64 = 248.0;
-    if dist <= FOG_START {
-        return surf;
-    }
-    let f = ((dist - FOG_START) / (FOG_END - FOG_START)).clamp(0.0, 0.85) as f32;
-    let f = f * f * (3.0 - 2.0 * f);
-    surf.lerp(sky, f)
 }
 
 #[inline]
