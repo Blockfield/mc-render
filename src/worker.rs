@@ -272,6 +272,7 @@ fn render_request(
     // `MC_RENDER_LAZY=0` loads whole packages, as before lazy loading.
     let lazy = std::env::var("MC_RENDER_LAZY").map_or(true, |v| v != "0");
     let budget = req.deadline_ms.map(std::time::Duration::from_millis);
+    let load_deadline = budget.map(|b| started + b.mul_f64(0.82));
     let loaded = match budget {
         // Near chunks first; the far ring only when it fits: reading it
         // costs about three times the near disc.
@@ -281,18 +282,39 @@ fn render_request(
                 view: NEAR_VIEW_BLOCKS,
             };
             cache
-                .get_for_map(path, &req.map_id, assets, Some(&near))
+                .get_for_map_before(path, &req.map_id, assets, Some(&near), load_deadline)
                 .and_then(|(scene, how)| {
+                    // The full view covers about four times the near disc's
+                    // area; read the far ring only when the time left after
+                    // reading and encoding can hold it.
                     let spent = started.elapsed();
-                    if spent * 4 > budget.mul_f64(0.5) {
+                    if spent * 4 > budget.mul_f64(0.85) {
                         timings.deferred_chunks = scene.has_missing(&need);
                         return Ok((scene, how));
                     }
-                    let (scene, _) = cache.get_for_map(path, &req.map_id, assets, Some(&need))?;
-                    Ok((scene, how))
+                    // Release the near-only scene before asking for more:
+                    // the cache extends a scene in place only while nobody
+                    // else holds it.
+                    timings.deferred_chunks = scene.has_missing(&need);
+                    drop(scene);
+                    let (scene, full_how) = cache.get_for_map_before(
+                        path,
+                        &req.map_id,
+                        assets,
+                        Some(&need),
+                        load_deadline,
+                    )?;
+                    timings.deferred_chunks = scene.has_missing(&need);
+                    Ok((scene, full_how))
                 })
         }
-        _ => cache.get_for_map(path, &req.map_id, assets, lazy.then_some(&need)),
+        _ => cache.get_for_map_before(
+            path,
+            &req.map_id,
+            assets,
+            lazy.then_some(&need),
+            load_deadline,
+        ),
     };
     raster.deadline = budget.map(|b| started + b.mul_f64(1. - ENCODE_RESERVE));
     dbg_mem("after load");
@@ -437,6 +459,10 @@ pub fn run_stdio_loop<R: BufRead, W: Write>(
         serde_json::to_writer(&mut writer, &resp)?;
         writer.write_all(b"\n")?;
         writer.flush()?;
+        // Hand the peak's freed pages back to the OS: CP and the worker share
+        // a 512 MiB cgroup in production, and idle cached scenes + meshes must
+        // leave room for CP's own work between shots.
+        release_free_heap();
     }
     Ok(())
 }

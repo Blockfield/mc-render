@@ -192,7 +192,10 @@ pub struct Stats {
     pub mesh_mib: usize,
 }
 
-const DEFAULT_MESH_BYTES: usize = 96 << 20;
+const DEFAULT_MESH_BYTES: usize = 72 << 20;
+/// Textures (baked display text and block faces) kept between shots; older
+/// caches are dropped whole with their section meshes once this grows past.
+const TEXTURE_BUDGET_BYTES: usize = 12 << 20;
 
 fn is_zero(n: &usize) -> bool {
     *n == 0
@@ -1542,6 +1545,15 @@ impl Cache {
         } else {
             &build_lightmap(&sky.sky)
         };
+        // Baked display text creates a fresh texture per section rebuild, and
+        // the list otherwise lives for the whole worker; drop textures and
+        // the meshes using them together when they no longer fit the budget.
+        let tex_bytes: usize = self.textures.list.iter().map(|t| t.w * t.h * 4).sum();
+        if tex_bytes > TEXTURE_BUDGET_BYTES {
+            self.textures = Textures::default();
+            self.sections.clear();
+            self.bytes = 0;
+        }
         // Face colours hold the old light: relight lazily.
         if self.lighting != Some((env, cam.night_vision)) {
             self.lighting = Some((env, cam.night_vision));

@@ -503,6 +503,9 @@ pub struct WorldScene {
     entity_content: FxHashMap<(i32, i32), (u64, u64)>,
     /// Region chunks that hold static track curves.
     curve_chunks: FxHashSet<(i32, i32)>,
+    /// Directory package file identity (size, inode, mtime ns) by package
+    /// path, so an incremental reload skips unchanged hard-linked regions.
+    dir_files: FxHashMap<String, (u64, u64, i64)>,
     /// Region chunks this scene covers when loaded around cameras
     /// ([`Need`]); `None` holds the whole package.
     area: Option<FxHashSet<(i32, i32)>>,
@@ -685,6 +688,7 @@ impl WorldScene {
             origin: Origin::None,
             entity_content: FxHashMap::default(),
             curve_chunks: FxHashSet::default(),
+            dir_files: FxHashMap::default(),
             area: None,
             present: FxHashSet::default(),
             extent: None,
@@ -1663,8 +1667,17 @@ pub fn load_world_for(
     assets: Option<&AssetPack>,
     need: Option<&Need>,
 ) -> Result<WorldScene, String> {
+    load_world_for_before(path, assets, need, None)
+}
+
+fn load_world_for_before(
+    path: &Path,
+    assets: Option<&AssetPack>,
+    need: Option<&Need>,
+    deadline: Option<std::time::Instant>,
+) -> Result<WorldScene, String> {
     if path.is_dir() {
-        load_world_dir(path, assets)
+        load_world_dir(path, assets, need, deadline)
     } else {
         load_world_zip(path, assets, need)
     }
@@ -1730,6 +1743,129 @@ fn region_of(chunk: (i32, i32)) -> (i32, i32) {
     (chunk.0 >> 5, chunk.1 >> 5)
 }
 
+/// Region/entity files of a directory package, sorted by package path.
+fn dir_regions(dir: &Path) -> Vec<(String, std::path::PathBuf, bool)> {
+    let mut entries = Vec::new();
+    for (sub, is_region) in [
+        ("world/region", true),
+        ("region", true),
+        ("world/entities", false),
+        ("entities", false),
+    ] {
+        let directory = dir.join(sub);
+        let Ok(list) = std::fs::read_dir(&directory) else {
+            continue;
+        };
+        for entry in list.flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|e| e == "mca")
+                && let Ok(name) = path.strip_prefix(dir)
+            {
+                entries.push((name.to_string_lossy().replace('\\', "/"), path, is_region));
+            }
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries
+}
+
+type FileStamp = (u64, u64, i64);
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((
+            meta.len(),
+            meta.ino(),
+            meta.mtime() * 1_000_000_000 + meta.mtime_nsec(),
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        let mtime = meta
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_nanos() as i64;
+        Some((meta.len(), 0, mtime))
+    }
+}
+
+fn dir_stamps(files: &[(String, std::path::PathBuf, bool)]) -> FxHashMap<String, FileStamp> {
+    files
+        .iter()
+        .filter_map(|(name, path, _)| file_stamp(path).map(|stamp| (name.clone(), stamp)))
+        .collect()
+}
+
+fn sort_regions_by_need(files: &mut [(String, std::path::PathBuf, bool)], eyes: &[[f64; 2]]) {
+    let Some(&[ex, ez]) = eyes.first() else {
+        return;
+    };
+    files.sort_by_key(|(name, _, is_region)| {
+        if !*is_region {
+            return i64::MAX;
+        }
+        let Some((rx, rz)) = parse_region_coords(name) else {
+            return i64::MAX;
+        };
+        let dx = f64::from(rx * 512 + 256) - ex;
+        let dz = f64::from(rz * 512 + 256) - ez;
+        (dx * dx + dz * dz) as i64
+    });
+}
+
+fn scan_region_header(present: &mut FxHashSet<(i32, i32)>, name: &str, header: &[u8]) {
+    if header.len() < 4096 {
+        return;
+    }
+    let Some((rx, rz)) = parse_region_coords(name) else {
+        return;
+    };
+    for (i, entry) in header.as_chunks::<4>().0.iter().enumerate() {
+        if entry != &[0; 4] {
+            present.insert((rx * 32 + (i % 32) as i32, rz * 32 + (i / 32) as i32));
+        }
+    }
+}
+
+fn extent_of(present: &FxHashSet<(i32, i32)>) -> Option<[i32; 4]> {
+    present
+        .iter()
+        .fold(None, |acc: Option<[i32; 4]>, &(cx, cz)| {
+            let [x0, x1, z0, z1] = acc.unwrap_or([i32::MAX, i32::MIN, i32::MAX, i32::MIN]);
+            Some([
+                x0.min(cx * 16),
+                x1.max(cx * 16 + 15),
+                z0.min(cz * 16),
+                z1.max(cz * 16 + 15),
+            ])
+        })
+}
+
+fn dir_package_index(
+    files: &[(String, std::path::PathBuf, bool)],
+) -> (FxHashSet<(i32, i32)>, Option<[i32; 4]>) {
+    let mut present = FxHashSet::default();
+    for (name, path, is_region) in files {
+        if !is_region {
+            continue;
+        }
+        let Ok(file) = File::open(path) else {
+            continue;
+        };
+        let Ok(header) = read_limited(file.take(4096), 4096) else {
+            continue;
+        };
+        scan_region_header(&mut present, name, &header);
+    }
+    let extent = extent_of(&present);
+    (present, extent)
+}
+
 fn load_world_zip(
     zip_path: &Path,
     assets: Option<&AssetPack>,
@@ -1784,49 +1920,83 @@ fn load_world_zip(
     Ok(scene)
 }
 
-fn load_world_dir(dir: &Path, assets: Option<&AssetPack>) -> Result<WorldScene, String> {
+fn load_world_dir(
+    dir: &Path,
+    assets: Option<&AssetPack>,
+    need: Option<&Need>,
+    deadline: Option<std::time::Instant>,
+) -> Result<WorldScene, String> {
     let mut loader = AnvilLoader::new(assets);
-    for (name, is_region) in [
-        ("world/region", true),
-        ("region", true),
-        ("world/entities", false),
-        ("entities", false),
-    ] {
-        let sub = dir.join(name);
-        let entries = match std::fs::read_dir(&sub) {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => {
-                loader
-                    .scene
-                    .warn(format!("{name}: cannot read directory: {err}"));
-                continue;
+    let mut files = dir_regions(dir);
+    if let Some(need) = need {
+        sort_regions_by_need(&mut files, &need.eyes);
+    }
+    let stamps = dir_stamps(&files);
+    let mut seen = FxHashMap::default();
+    let mut area = None;
+    let mut index = None;
+    let lazy = need.map(|need| {
+        let (present, extent) = dir_package_index(&files);
+        (need, present, extent)
+    });
+    if let Some((need, present, extent)) = lazy
+        && !present.is_empty()
+    {
+        index = Some((present, extent));
+        let wanted = need.wanted(&index.as_ref().unwrap().0, extent);
+        let regions: FxHashSet<(i32, i32)> = wanted.iter().copied().map(region_of).collect();
+        let mut loaded = FxHashSet::default();
+        let mut processed = false;
+        for (name, path, is_region) in &files {
+            if processed && deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                break;
             }
-        };
-        let mut files = Vec::new();
-        for entry in entries {
-            match entry {
-                Ok(entry) if entry.path().extension().is_some_and(|e| e == "mca") => {
-                    files.push(entry.path())
+            if parse_region_coords(name).is_some_and(|c| regions.contains(&c)) {
+                processed = true;
+                if let Some(stamp) = stamps.get(name) {
+                    seen.insert(name.clone(), *stamp);
                 }
-                Ok(_) => {}
-                Err(err) => loader
-                    .scene
-                    .warn(format!("{name}: cannot list region: {err}")),
+                let raw = read_file_limited(path, MAX_REGION_BYTES);
+                let sub = path.parent().unwrap_or(dir);
+                let external = |cx, cz| {
+                    read_file_limited(&sub.join(format!("c.{cx}.{cz}.mcc")), MAX_EXTERNAL_BYTES)
+                };
+                let keep = |cx, cz| {
+                    let ok = wanted.contains(&(cx, cz));
+                    if ok {
+                        loaded.insert((cx, cz));
+                    }
+                    ok
+                };
+                loader.region(name, *is_region, raw, external, keep);
             }
         }
-        files.sort();
-        for path in files {
-            let raw = read_file_limited(&path, MAX_REGION_BYTES);
+        area = Some(loaded);
+    } else {
+        for (name, path, is_region) in &files {
+            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                break;
+            }
+            if let Some(stamp) = stamps.get(name) {
+                seen.insert(name.clone(), *stamp);
+            }
+            let raw = read_file_limited(path, MAX_REGION_BYTES);
+            let sub = path.parent().unwrap_or(dir);
             let external = |cx, cz| {
                 read_file_limited(&sub.join(format!("c.{cx}.{cz}.mcc")), MAX_EXTERNAL_BYTES)
             };
-            let name = path.strip_prefix(dir).unwrap_or(&path).to_string_lossy();
-            loader.region(&name, is_region, raw, external, |_, _| true);
+            loader.region(name, *is_region, raw, external, |_, _| true);
         }
     }
 
-    loader.finish()
+    let mut scene = loader.finish()?;
+    scene.dir_files = seen;
+    if let Some((present, extent)) = index {
+        scene.area = area;
+        scene.present = present;
+        scene.extent = extent;
+    }
+    Ok(scene)
 }
 
 fn read_limited(reader: impl Read, limit: usize) -> Result<Vec<u8>, String> {
@@ -3743,7 +3913,7 @@ const MAX_INCREMENTAL_CHUNKS: usize = 512;
 /// Most chunks a scene loaded around cameras grows to before the next
 /// camera far from them reloads only its own surroundings: about four
 /// default render distances, so memory stays bounded on large maps.
-const MAX_LAZY_CHUNKS: usize = 2_400;
+const MAX_LAZY_CHUNKS: usize = 800;
 
 type ChunkRoot = Result<FxHashMap<String, NbtValue>, String>;
 
@@ -3801,7 +3971,81 @@ impl WorldScene {
         zip_path: &Path,
         assets: Option<&AssetPack>,
         missing: &FxHashSet<(i32, i32)>,
+        deadline: Option<std::time::Instant>,
     ) -> Result<usize, String> {
+        if zip_path.is_dir() {
+            let mut files = dir_regions(zip_path);
+            if let Some(need_eyes) = missing.iter().next() {
+                let eye = [[f64::from(need_eyes.0 * 16), f64::from(need_eyes.1 * 16)]];
+                sort_regions_by_need(&mut files, &eye);
+            }
+            let stamps = dir_stamps(&files);
+            let regions: FxHashSet<(i32, i32)> = missing.iter().copied().map(region_of).collect();
+            let mut processed_names: Vec<String> = Vec::new();
+            let mut region: ChunkRead = Vec::new();
+            let mut entities: ChunkRead = Vec::new();
+            let mut processed = false;
+            for (name, path, is_region) in files {
+                if processed && deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                    break;
+                }
+                let Some(coords) = parse_region_coords(&name) else {
+                    continue;
+                };
+                if !regions.contains(&coords) {
+                    continue;
+                }
+                processed = true;
+                processed_names.push(name.clone());
+                let raw = read_file_limited(&path, MAX_REGION_BYTES)?;
+                if raw.is_empty() {
+                    continue;
+                }
+                if raw.len() < 8192 {
+                    return Err(format!("{name}: truncated region header"));
+                }
+                let sub = path.parent().unwrap_or(zip_path);
+                let external = |cx, cz| {
+                    read_file_limited(&sub.join(format!("c.{cx}.{cz}.mcc")), MAX_EXTERNAL_BYTES)
+                };
+                let out = if is_region {
+                    &mut region
+                } else {
+                    &mut entities
+                };
+                let mut budget = NbtBudget::new(MAX_REGION_NBT);
+                parse_region_filtered(
+                    &raw,
+                    coords,
+                    &mut budget,
+                    external,
+                    |cx, cz| missing.contains(&(cx, cz)),
+                    |_, _, _| true,
+                    |cx, cz, hash, root| {
+                        out.push(((cx, cz), hash, root));
+                        true
+                    },
+                );
+            }
+            let region_keys: FxHashSet<(i32, i32)> = region.iter().map(|(k, _, _)| *k).collect();
+            let entity_keys: FxHashSet<(i32, i32)> = entities.iter().map(|(k, _, _)| *k).collect();
+            let read = region_keys.len() + entity_keys.len();
+            self.apply_chunks(region, entities, &region_keys, &entity_keys, &[], assets);
+            for name in processed_names {
+                if let Some(stamp) = stamps.get(&name) {
+                    self.dir_files.insert(name, *stamp);
+                }
+            }
+            if let Some(area) = &mut self.area {
+                area.extend(
+                    region_keys
+                        .iter()
+                        .copied()
+                        .chain(entity_keys.iter().copied()),
+                );
+            }
+            return Ok(read);
+        }
         let file = File::open(zip_path).map_err(|e| e.to_string())?;
         let mut archive = ZipArchive::new(file).map_err(|e| e.to_string())?;
         let names = package_regions(&mut archive);
@@ -3870,6 +4114,9 @@ impl WorldScene {
         zip_path: &Path,
         assets: Option<&AssetPack>,
     ) -> Result<usize, String> {
+        if zip_path.is_dir() {
+            return self.reload_changed_dir(zip_path, assets);
+        }
         let file = File::open(zip_path).map_err(|e| e.to_string())?;
         let mut archive = ZipArchive::new(file).map_err(|e| e.to_string())?;
         let names = package_regions(&mut archive);
@@ -4047,6 +4294,190 @@ impl WorldScene {
             &gone_entities,
             assets,
         );
+        Ok(changed)
+    }
+
+    /// Incremental reload of an extracted directory package (same content
+    /// identity and in-place chunk replacement as the ZIP path).
+    fn reload_changed_dir(
+        &mut self,
+        dir: &Path,
+        assets: Option<&AssetPack>,
+    ) -> Result<usize, String> {
+        let files = dir_regions(dir);
+        let stamps = dir_stamps(&files);
+        let index = self.area.is_some().then(|| dir_package_index(&files));
+        let area = self.area.as_ref();
+        let regions: Option<FxHashSet<(i32, i32)>> =
+            area.map(|a| a.iter().copied().map(region_of).collect());
+        let mut seen_region = FxHashSet::default();
+        let mut seen_entities = FxHashSet::default();
+        let mut region: ChunkRead = Vec::new();
+        let mut entities: ChunkRead = Vec::new();
+        let mut over = false;
+        let mut diff: FxHashMap<&'static str, usize> = FxHashMap::default();
+        let mut rebytes: Vec<(bool, (i32, i32), u64)> = Vec::new();
+        let mut skipped_regions: FxHashSet<(i32, i32)> = FxHashSet::default();
+        let mut skipped_entities: FxHashSet<(i32, i32)> = FxHashSet::default();
+        for (name, path, is_region) in files {
+            let coords = parse_region_coords(&name).ok_or("invalid region coordinates")?;
+            if regions.as_ref().is_some_and(|r| !r.contains(&coords)) {
+                continue;
+            }
+            if self.dir_files.get(&name) == stamps.get(&name) {
+                let seen = if is_region {
+                    &mut skipped_regions
+                } else {
+                    &mut skipped_entities
+                };
+                seen.insert(coords);
+                continue;
+            }
+            let raw = read_file_limited(&path, MAX_REGION_BYTES)?;
+            if raw.is_empty() {
+                continue;
+            }
+            if raw.len() < 8192 {
+                return Err(format!("{name}: truncated region header"));
+            }
+            let sub = path.parent().unwrap_or(dir);
+            let external = |cx, cz| {
+                read_file_limited(&sub.join(format!("c.{cx}.{cz}.mcc")), MAX_EXTERNAL_BYTES)
+            };
+            let (seen, out) = if is_region {
+                (&mut seen_region, &mut region)
+            } else {
+                (&mut seen_entities, &mut entities)
+            };
+            let chunks = &self.chunks;
+            let entity_content = &self.entity_content;
+            let mut budget = NbtBudget::new(MAX_REGION_NBT);
+            parse_region_filtered(
+                &raw,
+                coords,
+                &mut budget,
+                external,
+                |cx, cz| area.is_none_or(|a| a.contains(&(cx, cz))),
+                |cx, cz, check| {
+                    seen.insert((cx, cz));
+                    let id = match check {
+                        Check::Raw(raw) => {
+                            let old = if is_region {
+                                chunks.get(&(cx, cz)).map_or(0, |c| c.content_raw)
+                            } else {
+                                entity_content.get(&(cx, cz)).map_or(0, |e| e.1)
+                            };
+                            return old != raw;
+                        }
+                        Check::Content(id) => id,
+                    };
+                    if is_region {
+                        let old = chunks.get(&(cx, cz));
+                        let changed = old.map_or(0, |c| c.content) != id.all;
+                        if !changed {
+                            rebytes.push((true, (cx, cz), id.raw));
+                        } else {
+                            let tags = old.map_or([0; 5], |c| c.content_tags);
+                            let old = ContentId {
+                                tags,
+                                ..ContentId::default()
+                            };
+                            for name in id.differing(&old) {
+                                *diff.entry(name).or_default() += 1;
+                            }
+                        }
+                        changed
+                    } else {
+                        let changed =
+                            entity_content.get(&(cx, cz)).map_or(EMPTY_CONTENT, |e| e.0) != id.all;
+                        if !changed {
+                            rebytes.push((false, (cx, cz), id.raw));
+                        } else {
+                            *diff.entry("entity chunks").or_default() += 1;
+                        }
+                        changed
+                    }
+                },
+                |cx, cz, hash, root| {
+                    out.push(((cx, cz), hash, root));
+                    over |= out.len() > MAX_INCREMENTAL_CHUNKS;
+                    !over
+                },
+            );
+            if over {
+                return Err(format!(
+                    "over {MAX_INCREMENTAL_CHUNKS} changed chunks{}",
+                    changed_tags(&diff)
+                ));
+            }
+        }
+        for (is_region, key, raw) in rebytes {
+            if is_region {
+                if let Some(ch) = self.chunks.get_mut(&key) {
+                    ch.content_raw = raw;
+                }
+            } else if let Some(e) = self.entity_content.get_mut(&key) {
+                e.1 = raw;
+            }
+        }
+        let gone_region: Vec<(i32, i32)> = self
+            .chunks
+            .iter()
+            .filter(|(k, c)| {
+                c.content != 0
+                    && !seen_region.contains(*k)
+                    && !skipped_regions.contains(&region_of(**k))
+            })
+            .map(|(k, _)| *k)
+            .collect();
+        let gone_entities: Vec<(i32, i32)> = self
+            .entity_content
+            .keys()
+            .filter(|k| !seen_entities.contains(*k) && !skipped_entities.contains(&region_of(**k)))
+            .copied()
+            .collect();
+        let region_keys: FxHashSet<(i32, i32)> = region
+            .iter()
+            .map(|(k, _, _)| *k)
+            .chain(gone_region.iter().copied())
+            .collect();
+        let entity_keys: FxHashSet<(i32, i32)> = entities
+            .iter()
+            .map(|(k, _, _)| *k)
+            .chain(gone_entities.iter().copied())
+            .collect();
+        if region_keys.len() + entity_keys.len() > MAX_INCREMENTAL_CHUNKS {
+            return Err(format!(
+                "{} changed chunks (limit {MAX_INCREMENTAL_CHUNKS}){}",
+                region_keys.len() + entity_keys.len(),
+                changed_tags(&diff)
+            ));
+        }
+        if region_keys.iter().any(|k| self.curve_chunks.contains(k))
+            || region.iter().any(|(_, _, root)| {
+                root.as_ref()
+                    .is_ok_and(|r| !crate::track_curves::parse_chunk(r).is_empty())
+            })
+        {
+            return Err("changed chunks hold track curves".into());
+        }
+        if let Some((present, extent)) = index {
+            self.present = present;
+            self.extent = extent;
+        }
+        let changed = region_keys.len() + entity_keys.len();
+        if changed == 0 {
+            return Ok(0);
+        }
+        self.apply_chunks(
+            region,
+            entities,
+            &region_keys,
+            &entity_keys,
+            &gone_entities,
+            assets,
+        );
+        self.dir_files = stamps;
         Ok(changed)
     }
 
@@ -4253,6 +4684,19 @@ impl SceneCache {
         assets: Option<&AssetPack>,
         need: Option<&Need>,
     ) -> Result<(Arc<WorldScene>, SceneSource), String> {
+        self.get_for_map_before(path, map_id, assets, need, None)
+    }
+
+    /// Like [`SceneCache::get_for_map`]; a directory package stops reading
+    /// regions once `deadline` passes and leaves the rest for the next shot.
+    pub fn get_for_map_before(
+        &self,
+        path: &Path,
+        map_id: &str,
+        assets: Option<&AssetPack>,
+        need: Option<&Need>,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<(Arc<WorldScene>, SceneSource), String> {
         let mut full = SceneSource {
             kind: "full",
             changed: None,
@@ -4296,7 +4740,7 @@ impl SceneCache {
                 let grown = entry.scene.area_len() + missing.len();
                 if grown <= MAX_LAZY_CHUNKS || need.is_none() {
                     match Arc::try_unwrap(entry.scene) {
-                        Ok(mut scene) => match scene.extend(&abs, assets, &missing) {
+                        Ok(mut scene) => match scene.extend(&abs, assets, &missing, deadline) {
                             Ok(read) => {
                                 self.hits.fetch_add(1, Ordering::Relaxed);
                                 let scene = Arc::new(scene);
@@ -4330,7 +4774,7 @@ impl SceneCache {
             Ok(Some((mut scene, mut changed))) => 'reloaded: {
                 let missing = scene.missing(need);
                 if !missing.is_empty() {
-                    match scene.extend(&abs, assets, &missing) {
+                    match scene.extend(&abs, assets, &missing, deadline) {
                         Ok(read) => changed += read,
                         Err(reason) => {
                             full.fallback = Some(reason);
@@ -4352,7 +4796,7 @@ impl SceneCache {
             Ok(None) => {}
             Err(reason) => full.fallback = Some(reason),
         }
-        match load_world_for(&abs, assets, need) {
+        match load_world_for_before(&abs, assets, need, deadline) {
             Ok(scene) => {
                 let scene = Arc::new(scene);
                 self.insert(key, map_id, scene.clone());
@@ -4383,17 +4827,14 @@ impl SceneCache {
         map_id: &str,
         assets: Option<&AssetPack>,
     ) -> Result<Option<(WorldScene, usize)>, String> {
-        if map_id.is_empty() || abs.is_dir() {
+        if map_id.is_empty() {
             return Ok(None);
         }
         let entry = {
             let Ok(mut guard) = self.entries.lock() else {
                 return Ok(None);
             };
-            let Some(pos) = guard
-                .iter()
-                .rposition(|e| e.map_id == map_id && !e.key.path.is_dir())
-            else {
+            let Some(pos) = guard.iter().rposition(|e| e.map_id == map_id) else {
                 return Ok(None);
             };
             if Arc::strong_count(&guard[pos].scene) != 1 {
