@@ -21,8 +21,8 @@ use crate::assets::{
 use crate::biome::{BiomeColors, PLAINS, biome_climate, biome_colors, redstone_color, stem_color};
 use crate::math::{Aabb, Affine3x4, Mat3, floor_div16};
 use crate::nbt::{
-    ContentId, MAX_EXTERNAL_BYTES, MAX_REGION_BYTES, MAX_REGION_NBT, NbtBudget, NbtValue,
-    decode_packed_indices, parse_region_coords, parse_region_filtered,
+    ContentId, EMPTY_CONTENT, MAX_EXTERNAL_BYTES, MAX_REGION_BYTES, MAX_REGION_NBT, NbtBudget,
+    NbtValue, decode_packed_indices, parse_region_coords, parse_region_filtered,
 };
 use crate::text::{self, FONT_SCALE};
 use crate::{block_entity, decor::Decoration};
@@ -3928,7 +3928,12 @@ impl WorldScene {
                         }
                         changed
                     } else {
-                        let changed = entity_content.get(&(cx, cz)).copied().unwrap_or(0) != id.all;
+                        // A save writes empty entity chunks the package lacked.
+                        let changed = entity_content
+                            .get(&(cx, cz))
+                            .copied()
+                            .unwrap_or(EMPTY_CONTENT)
+                            != id.all;
                         if changed {
                             *diff.entry("entity chunks").or_default() += 1;
                         }

@@ -291,6 +291,10 @@ const DRAWN_TAGS: [&[u8]; 5] = [
     b"entities",
 ];
 
+/// [`ContentId::all`] of a chunk without drawn content, such as an entity
+/// chunk with an empty list.
+pub(crate) const EMPTY_CONTENT: u64 = 1;
+
 /// Identity of a stored chunk's content as a frame sees it: the drawn root
 /// tags ([`DRAWN_TAGS`]), with compound keys in sorted order, paletted
 /// containers by their decoded cells, section light left out and of
@@ -336,12 +340,20 @@ pub(crate) fn content_id(nbt: &[u8]) -> ContentId {
             let n = c.u16()? as usize;
             let name = c.take(n)?;
             let h = c.payload(tag, 0, name)?;
-            if let Some(i) = DRAWN_TAGS.iter().position(|t| *t == name) {
+            if h != 0
+                && let Some(i) = DRAWN_TAGS.iter().position(|t| *t == name)
+            {
                 let mut t = rustc_hash::FxHasher::default();
                 t.write_u8(tag);
                 t.write_u64(h);
                 tags[i] = t.finish() | 1;
             }
+        }
+        if tags.iter().all(|&t| t == 0) {
+            return Some(ContentId {
+                all: EMPTY_CONTENT,
+                tags,
+            });
         }
         let mut h = rustc_hash::FxHasher::default();
         for (name, sub) in DRAWN_TAGS.iter().zip(tags) {
@@ -439,8 +451,16 @@ impl<'a> Skim<'a> {
                     // order; skipped objects hash to 0.
                     items.retain(|&h| h != 0);
                     items.sort_unstable();
+                    if items.is_empty() {
+                        // An empty list is no list.
+                        return Some(0);
+                    }
                 }
-                h.write_u8(inner);
+                // Empty lists are written with element type End or the
+                // element type they would hold.
+                if !items.is_empty() {
+                    h.write_u8(inner);
+                }
                 h.write_usize(items.len());
                 for item in items {
                     h.write_u64(item);
@@ -958,6 +978,20 @@ mod content_hash_tests {
             block_entity("create:copycat", 3, "Material", 4),
         ]);
         assert_eq!(c.differing(&a).collect::<Vec<_>>(), ["block_entities"]);
+        // An empty list, whatever its element type, is no list.
+        let sections_only = root(&[("sections", sections(0, 7, false))]);
+        let empty_end = root(&[
+            ("sections", sections(0, 7, false)),
+            ("block_entities", vec![9, 0, 0, 0, 0, 0]),
+        ]);
+        let empty_compound = root(&[
+            ("block_entities", vec![9, 10, 0, 0, 0, 0]),
+            ("sections", sections(0, 7, false)),
+        ]);
+        assert_eq!(content_id(&sections_only), content_id(&empty_end));
+        assert_eq!(content_id(&sections_only), content_id(&empty_compound));
+        let no_entities = root(&[("Entities", vec![9, 0, 0, 0, 0, 0])]);
+        assert_eq!(content_id(&no_entities).all, super::EMPTY_CONTENT);
         // A modded sign is drawn.
         let d = id(&[block_entity("othermod:sign", 1, "facing", 2)]);
         let e = id(&[block_entity("othermod:sign", 1, "facing", 3)]);
