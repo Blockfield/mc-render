@@ -224,21 +224,24 @@ pub(crate) fn parse_region_filtered(
     }
 }
 
-/// Root tags a frame reads from region and entity chunks. A save rewrites
-/// every loaded chunk with new timestamps, heightmaps, tick lists, status
-/// and key order; none of those change a frame.
-const DRAWN_TAGS: [&[u8]; 6] = [
+/// Root tags a frame reads from region and entity chunks. The first save
+/// after a map opens rewrites every loaded chunk: new timestamps,
+/// heightmaps, tick lists, status and key order, palettes repacked in
+/// first-use order, and light the server computed. Only blocks, biomes,
+/// block entities, attachments and entities count; light is recomputed
+/// around any changed chunk anyway.
+const DRAWN_TAGS: [&[u8]; 5] = [
     b"sections",
     b"block_entities",
-    b"isLightOn",
     b"fabric:attachments",
     b"Entities",
     b"entities",
 ];
 
 /// Identity of a stored chunk's content as a frame sees it: the drawn root
-/// tags ([`DRAWN_TAGS`]), with compound keys in sorted order, so a reloaded
-/// package keeps the meshes and parsed data of chunks a save only
+/// tags ([`DRAWN_TAGS`]), with compound keys in sorted order, paletted
+/// containers by their decoded cells and section light left out, so a
+/// reloaded package keeps the meshes and parsed data of chunks a save only
 /// re-serialized. NBT that does not parse hashes as raw bytes.
 pub(crate) fn content_hash(nbt: &[u8]) -> u64 {
     use std::hash::Hasher;
@@ -257,7 +260,7 @@ pub(crate) fn content_hash(nbt: &[u8]) -> u64 {
             }
             let n = c.u16()? as usize;
             let name = c.take(n)?;
-            let h = c.payload(tag, 0)?;
+            let h = c.payload(tag, 0, name)?;
             if DRAWN_TAGS.contains(&name) {
                 tags.push((name, tag, h));
             }
@@ -307,8 +310,9 @@ impl<'a> Skim<'a> {
             .map(|b| i32::from_be_bytes([b[0], b[1], b[2], b[3]]))
     }
 
-    /// Hash of one payload; compounds hash their entries in key order.
-    fn payload(&mut self, tag: u8, depth: usize) -> Option<u64> {
+    /// Hash of one payload under `key`; compounds hash their entries in key
+    /// order.
+    fn payload(&mut self, tag: u8, depth: usize, key: &[u8]) -> Option<u64> {
         use std::hash::Hasher;
         if depth > 512 {
             return None;
@@ -339,16 +343,17 @@ impl<'a> Skim<'a> {
                 h.write(self.take(n)?);
             }
             9 => {
-                let inner = self.u8()?;
-                let n = usize::try_from(self.i32()?).ok()?;
+                let (inner, items) = self.list(depth)?;
                 h.write_u8(inner);
-                h.write_usize(n);
-                for _ in 0..n {
-                    h.write_u64(self.payload(inner, depth + 1)?);
+                h.write_usize(items.len());
+                for item in items {
+                    h.write_u64(item);
                 }
             }
             10 => {
                 let mut entries: Vec<(&[u8], u64)> = Vec::new();
+                let mut palette = None;
+                let mut data = None;
                 loop {
                     let inner = self.u8()?;
                     if inner == 0 {
@@ -356,7 +361,24 @@ impl<'a> Skim<'a> {
                     }
                     let n = self.u16()? as usize;
                     let name = self.take(n)?;
-                    entries.push((name, self.payload(inner, depth + 1)?));
+                    if name == b"palette" && inner == 9 {
+                        palette = Some(self.list(depth)?.1);
+                    } else if name == b"data" && inner == 12 {
+                        let n = usize::try_from(self.i32()?).ok()?;
+                        data = Some(self.take(n.checked_mul(8)?)?);
+                    } else if name == b"SkyLight" || name == b"BlockLight" {
+                        self.payload(inner, depth + 1, name)?;
+                    } else {
+                        entries.push((name, self.payload(inner, depth + 1, name)?));
+                    }
+                }
+                if let Some(palette) = palette {
+                    let (cells, min_bits) = if key == b"biomes" { (64, 1) } else { (4096, 4) };
+                    entries.push((b"cells", cells_hash(&palette, data, cells, min_bits)?));
+                } else if let Some(data) = data {
+                    let mut d = rustc_hash::FxHasher::default();
+                    d.write(data);
+                    entries.push((b"data", d.finish()));
                 }
                 entries.sort_unstable();
                 for (name, sub) in entries {
@@ -368,6 +390,58 @@ impl<'a> Skim<'a> {
         }
         Some(h.finish())
     }
+
+    /// Element type and per-element hashes of a list payload.
+    fn list(&mut self, depth: usize) -> Option<(u8, Vec<u64>)> {
+        let inner = self.u8()?;
+        let n = usize::try_from(self.i32()?).ok()?;
+        let mut items = Vec::with_capacity(n.min(4096));
+        for _ in 0..n {
+            items.push(self.payload(inner, depth + 1, b"")?);
+        }
+        Some((inner, items))
+    }
+}
+
+/// Paletted container by its cells: runs of palette-entry hashes, so a
+/// repacked palette (another order or bit width) hashes the same.
+fn cells_hash(palette: &[u64], data: Option<&[u8]>, cells: usize, min_bits: u32) -> Option<u64> {
+    use std::hash::Hasher;
+    let mut h = rustc_hash::FxHasher::default();
+    let mut run = |entry: u64, len: usize| {
+        h.write_u64(entry);
+        h.write_usize(len);
+    };
+    match (palette.len(), data) {
+        (0, _) => return None,
+        (1, _) => run(palette[0], cells),
+        (len, Some(data)) => {
+            let bits = (u32::BITS - (len as u32 - 1).leading_zeros()).max(min_bits) as usize;
+            let per = 64 / bits;
+            if data.len() / 8 != cells.div_ceil(per) {
+                return None;
+            }
+            let mask = (1u64 << bits) - 1;
+            let (mut current, mut count) = (u64::MAX, 0usize);
+            for i in 0..cells {
+                let at = (i / per) * 8;
+                let word = u64::from_be_bytes(data[at..at + 8].try_into().ok()?);
+                let index = ((word >> ((i % per) * bits)) & mask) as usize;
+                let entry = *palette.get(index)?;
+                if entry == current {
+                    count += 1;
+                } else {
+                    if count > 0 {
+                        run(current, count);
+                    }
+                    (current, count) = (entry, 1);
+                }
+            }
+            run(current, count);
+        }
+        _ => return None,
+    }
+    Some(h.finish())
 }
 
 fn decompress_chunk(
@@ -675,8 +749,67 @@ mod content_hash_tests {
         assert_eq!(content_hash(&a), content_hash(&b));
         let c = root(&[("sections", sections(0, 8, false)), ("isLightOn", byte(1))]);
         assert_ne!(content_hash(&a), content_hash(&c));
+        // Light the server computed on save is not part of the identity.
         let d = root(&[("sections", sections(0, 7, false)), ("isLightOn", byte(0))]);
-        assert_ne!(content_hash(&a), content_hash(&d));
+        assert_eq!(content_hash(&a), content_hash(&d));
         assert_ne!(content_hash(&[1, 2, 3]), content_hash(&[1, 2, 4]));
+    }
+
+    /// `block_states` with a string palette and 4-bit packed `data`, the
+    /// first `n` cells pointing at `cells[i]`.
+    fn block_states(palette: &[&str], cells: &[u8], bits: usize) -> Vec<u8> {
+        let mut out = vec![10];
+        out.extend_from_slice(&[9, 0, 7]);
+        out.extend_from_slice(b"palette");
+        out.push(8);
+        out.extend_from_slice(&(palette.len() as i32).to_be_bytes());
+        for p in palette {
+            out.extend_from_slice(&(p.len() as u16).to_be_bytes());
+            out.extend_from_slice(p.as_bytes());
+        }
+        let per = 64 / bits;
+        let mut words = vec![0u64; 4096usize.div_ceil(per)];
+        for i in 0..4096 {
+            let v = u64::from(cells[i % cells.len()]);
+            words[i / per] |= v << ((i % per) * bits);
+        }
+        out.extend_from_slice(&[12, 0, 4]);
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&(words.len() as i32).to_be_bytes());
+        for w in words {
+            out.extend_from_slice(&w.to_be_bytes());
+        }
+        out.push(0);
+        out
+    }
+
+    #[test]
+    fn repacked_palettes_and_light_keep_the_hash() {
+        let wrap = |states: Vec<u8>, light: u8| {
+            let mut section = vec![9, 10, 0, 0, 0, 1];
+            section.push(10);
+            section.extend_from_slice(&[0, 12]);
+            section.extend_from_slice(b"block_states");
+            section.extend_from_slice(&states[1..]);
+            section.extend_from_slice(&[7, 0, 8]);
+            section.extend_from_slice(b"SkyLight");
+            section.extend_from_slice(&2048i32.to_be_bytes());
+            section.extend_from_slice(&[light; 2048]);
+            section.push(0);
+            root(&[("sections", section)])
+        };
+        // Stone, air, stone, ... saved with palette [air, stone], then
+        // repacked by first use as [stone, air] with new light; a palette
+        // over 16 entries packs 5 bits per cell.
+        let a = wrap(block_states(&["air", "stone"], &[1, 0], 4), 0);
+        let b = wrap(block_states(&["stone", "air", "unused"], &[0, 1], 4), 15);
+        assert_eq!(content_hash(&a), content_hash(&b));
+        let wide: Vec<String> = (0..17).map(|i| format!("x{i}")).collect();
+        let mut names: Vec<&str> = vec!["air", "stone"];
+        names.extend(wide.iter().map(String::as_str));
+        let b = wrap(block_states(&names, &[1, 0], 5), 15);
+        assert_eq!(content_hash(&a), content_hash(&b));
+        let c = wrap(block_states(&["air", "stone"], &[1, 1, 0], 4), 0);
+        assert_ne!(content_hash(&a), content_hash(&c));
     }
 }
