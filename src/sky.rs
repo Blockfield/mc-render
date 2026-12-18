@@ -42,6 +42,9 @@ pub struct Environment {
     pub weather: Weather,
 }
 
+/// `LevelData.getHorizonHeight` of a normal world.
+const HORIZON_HEIGHT: f64 = 63.0;
+
 /// Resolved sky parameters for one render.
 #[derive(Debug, Clone, Copy)]
 pub struct Sky {
@@ -254,8 +257,9 @@ impl Sky {
     /// Sky colour toward a unit direction, as the client draws it: the sky
     /// disc 16 blocks above the eye, fogged into [`Sky::fog_color`] over the
     /// render distance `view` (smoothstep from the eye), and fog colour at
-    /// and below the horizon.
-    pub(crate) fn base(&self, dx: f64, dy: f64, dz: f64, view: f64) -> Rgb {
+    /// and below the horizon. Only an eye below the horizon height (y 63)
+    /// sees the dark void disc below it.
+    pub(crate) fn base(&self, dx: f64, dy: f64, dz: f64, view: f64, eye_y: f64) -> Rgb {
         let fog = self.fog_color(view);
         let mut c = if dy > 1e-6 {
             // Distance to the disc point the ray crosses: per-vertex fog on
@@ -266,7 +270,7 @@ impl Sky {
         } else {
             fog
         };
-        if dy < 0.0 {
+        if dy < 0.0 && eye_y < HORIZON_HEIGHT {
             let d = (-dy * 2.5).clamp(0.0, 1.0) as f32;
             let void_col = mul(
                 Rgb::new(0.55, 0.68, 0.88),
@@ -441,13 +445,13 @@ mod tests {
             "{near:?}"
         );
         assert_eq!(rgb(Sky::LEGACY.fog_color(512.0)), rgb(Sky::LEGACY.horizon));
-        let up = rgb(Sky::LEGACY.base(0.0, 1.0, 0.0, 512.0));
+        let up = rgb(Sky::LEGACY.base(0.0, 1.0, 0.0, 512.0, 100.0));
         assert!(
             (up[0] - 120).abs() <= 2 && (up[1] - 167).abs() <= 2,
             "{up:?}"
         );
         assert_eq!(
-            rgb(Sky::LEGACY.base(1.0, 0.0, 0.0, 192.0)),
+            rgb(Sky::LEGACY.base(1.0, 0.0, 0.0, 192.0, 100.0)),
             rgb(Sky::LEGACY.fog_color(192.0))
         );
     }

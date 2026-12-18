@@ -3194,7 +3194,7 @@ fn requests_without_time_or_weather_keep_their_golden_frames() {
     let mut night_vision = cave;
     night_vision.night_vision = true;
     let golden = [
-        ("horizon", horizon, 0x229f_d132_e4aa_57e5_u64),
+        ("horizon", horizon, 0x8689_47bb_4844_998b_u64),
         ("up", up, 0xc33b_e06f_23af_9d8c),
         ("cave", cave, 0x7a8e_d986_a52c_4325),
         ("night_vision", night_vision, 0x73be_9364_0d08_1f25),

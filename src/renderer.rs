@@ -2283,7 +2283,7 @@ fn smooth_minecraft_light(
 /// sun, moon and stars from the requested time, + 3D Fancy blocky Minecraft clouds
 /// at `y = 192..196`.
 fn eval_sky(ctx: &SkyCtx, ox: f64, oy: f64, oz: f64, dx: f64, dy: f64, dz: f64) -> Rgb {
-    let mut c = ctx.sky.base(dx, dy, dz, ctx.view);
+    let mut c = ctx.sky.base(dx, dy, dz, ctx.view, oy);
 
     // Classic 3D Fancy Minecraft clouds: 4-block thick slabs at y = 192..196.
     const CLOUD_BOT: f64 = 192.0;
