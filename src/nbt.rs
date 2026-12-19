@@ -764,8 +764,8 @@ fn cells_hash(palette: &[u64], data: Option<&[u8]>, cells: usize, min_bits: u32)
             let mask = (1u64 << bits) - 1;
             let (mut current, mut count) = (u64::MAX, 0usize);
             let mut remaining = cells;
-            for chunk in data.chunks_exact(8) {
-                let mut word = u64::from_be_bytes(chunk.try_into().ok()?);
+            for &chunk in data.as_chunks::<8>().0 {
+                let mut word = u64::from_be_bytes(chunk);
                 let take = remaining.min(per);
                 remaining -= take;
                 for _ in 0..take {
