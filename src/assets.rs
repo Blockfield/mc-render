@@ -334,6 +334,10 @@ pub struct BakedModel {
     /// not a fallback cube.
     pub invisible: bool,
     pub full_opaque: bool,
+    /// One unrotated element fills the cell with six opaque faces, so the block
+    /// hides its neighbours' faces like vanilla's occluding shapes even when
+    /// it carries cutout overlays (grass block sides).
+    pub occludes: bool,
     pub is_full_cube: bool,
     pub transparent: bool,
     pub is_water: bool,
@@ -1052,6 +1056,7 @@ impl AssetPack {
                     tris: Vec::new(),
                     invisible: false,
                     full_opaque: false,
+                    occludes: false,
                     is_full_cube: false,
                     transparent,
                     is_water: false,
@@ -1168,6 +1173,7 @@ impl AssetPack {
             tris: Vec::new(),
             invisible: false,
             full_opaque: false,
+            occludes: false,
             is_full_cube: false,
             transparent,
             is_water: false,
@@ -1415,6 +1421,7 @@ impl AssetPack {
                     tris: Vec::new(),
                     invisible: true,
                     full_opaque: false,
+                    occludes: false,
                     is_full_cube: false,
                     transparent: false,
                     is_water: false,
@@ -1461,8 +1468,25 @@ impl AssetPack {
                 }
             }
         }
-        if is_leaves_name(clean_name) {
+        let mut occludes = full_opaque
+            || elements.iter().any(|e| {
+                let b = &e.box_aabb;
+                !e.has_rot
+                    && [b.min_x, b.min_y, b.min_z]
+                        .iter()
+                        .all(|&v| approx_eq(v, 0.0))
+                    && [b.max_x, b.max_y, b.max_z]
+                        .iter()
+                        .all(|&v| approx_eq(v, 1.0))
+                    && e.faces.iter().all(|f| {
+                        f.present
+                            && !f.translucent
+                            && f.tex.as_ref().is_some_and(|t| !t.has_transparent)
+                    })
+            });
+        if is_leaves_name(clean_name) || force_translucent {
             full_opaque = false;
+            occludes = false;
             transparent = true;
         }
         let cullface_dirs = elements.iter().fold(0u8, |mask, e| {
@@ -1478,6 +1502,7 @@ impl AssetPack {
             tris,
             invisible: false,
             full_opaque,
+            occludes,
             is_full_cube,
             transparent,
             is_water: false,
@@ -1555,6 +1580,7 @@ impl AssetPack {
             tris: Vec::new(),
             invisible: false,
             full_opaque: false,
+            occludes: false,
             is_full_cube: false,
             transparent: is_water,
             is_water,

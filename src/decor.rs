@@ -85,6 +85,7 @@ impl Decoration {
                 tris: Vec::new(),
                 invisible: false,
                 full_opaque: false,
+                occludes: false,
                 is_full_cube: false,
                 transparent: false,
                 is_water: false,

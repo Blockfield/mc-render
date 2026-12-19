@@ -124,6 +124,7 @@ fn run_oneshot(args: &[String]) -> ExitCode {
         width: 1280,
         height: 720,
         night_vision: false,
+        view_distance: None,
     };
     let mut env = Environment::default();
     let mut panorama = false;

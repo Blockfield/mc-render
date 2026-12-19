@@ -21,8 +21,9 @@ use crate::assets::{
 use crate::biome::{BiomeColors, PLAINS, biome_climate, biome_colors, redstone_color, stem_color};
 use crate::math::{Aabb, Affine3x4, Mat3, floor_div16};
 use crate::nbt::{
-    MAX_EXTERNAL_BYTES, MAX_REGION_BYTES, MAX_REGION_NBT, NbtBudget, NbtValue,
-    decode_packed_indices, parse_region, parse_region_coords,
+    Check, ContentId, EMPTY_CONTENT, MAX_EXTERNAL_BYTES, MAX_REGION_BYTES, MAX_REGION_NBT,
+    NbtBudget, NbtValue, decode_packed_indices, parse_region_coords, parse_region_file_filtered,
+    parse_region_filtered,
 };
 use crate::text::{self, FONT_SCALE};
 use crate::{block_entity, decor::Decoration};
@@ -55,6 +56,7 @@ pub struct BlockDef {
     pub opaque: bool,
     pub transparent: bool,
     pub is_water: bool,
+    pub is_leaves: bool,
     pub cull_same_neighbor: bool,
     pub light_level: u8,
     /// Water or lava in this cell: the block itself (`fluid_only`) or a waterlogged block.
@@ -130,63 +132,184 @@ pub struct DisplayEntity {
     pub tail: Affine3x4, // entity `transformation` + display/context + centering
     pub see_through: bool,
     pub(crate) item_tint: Option<(i32, [u8; 3])>,
+    /// What stored data produced it, so an incremental reload drops it with
+    /// that data.
+    pub(crate) origin: Origin,
+}
+
+/// Source of a display entity.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Origin {
+    #[default]
+    None,
+    /// A region chunk: block entities, signs, track curves, old-format entities.
+    Region(i32, i32),
+    /// An entity chunk.
+    Entities(i32, i32),
+    /// A beacon beam, which reads blocks around the beacon.
+    Beam,
 }
 
 #[derive(Debug, Default)]
 pub struct SectionData {
     pub uniform: u16,
-    pub blocks: Option<Box<[u16; 4096]>>,
-    pub sky_light: Option<Box<[u8; 2048]>>,
-    pub block_light: Option<Box<[u8; 2048]>>,
+    pub blocks: Option<Blocks>,
+    pub sky_light: Option<Nibbles>,
+    pub block_light: Option<Nibbles>,
     /// The sky channel holds saved or already computed values; missing data is rebuilt.
     pub sky_saved: bool,
+    /// The sky channel was filled by [`WorldScene::compute_lighting`], not read.
+    pub(crate) sky_computed: bool,
+    /// The block channel was filled by [`WorldScene::compute_lighting`], not read.
+    pub(crate) block_computed: bool,
     /// The block channel holds saved or already computed values; missing data is rebuilt.
     pub block_saved: bool,
     /// Biome of the whole section when `biomes` is `None`, else an index into the scene palette.
     pub biome_uniform: u8,
     /// Biomes in 4x4x4 cells, indexed `(y4 << 4) | (z4 << 2) | x4`.
     pub biomes: Option<Box<[u8; 64]>>,
+    /// Bit per 4x4x4 brick (`(y4 << 4) | (z4 << 2) | x4`) that a ray must
+    /// visit: a block, protruding geometry or a display may be there. Clear
+    /// bricks are skipped whole.
+    pub bricks: u64,
+}
+
+/// A section's light channel, four bits per cell; a section at one level
+/// throughout (open sky, solid rock) keeps a single value.
+#[derive(Debug, Clone)]
+pub enum Nibbles {
+    Uniform(u8),
+    Full(Box<[u8; 2048]>),
+}
+
+impl Nibbles {
+    #[inline]
+    pub fn get(&self, idx: usize) -> u8 {
+        match self {
+            Self::Uniform(v) => *v,
+            Self::Full(arr) => (arr[idx >> 1] >> ((idx & 1) * 4)) & 0x0f,
+        }
+    }
+
+    #[inline]
+    pub fn set(&mut self, idx: usize, lvl: u8) {
+        if let Self::Uniform(v) = *self {
+            if v == lvl & 0x0f {
+                return;
+            }
+            *self = Self::Full(Box::new([v | (v << 4); 2048]));
+        }
+        if let Self::Full(arr) = self {
+            let shift = (idx & 1) * 4;
+            arr[idx >> 1] = (arr[idx >> 1] & !(0x0f << shift)) | ((lvl & 0x0f) << shift);
+        }
+    }
+
+    /// Folds a channel at one level throughout into `Uniform`.
+    pub fn compact(&mut self) {
+        if let Self::Full(arr) = self {
+            let first = arr[0];
+            if first >> 4 == first & 0x0f && arr.iter().all(|&b| b == first) {
+                *self = Self::Uniform(first & 0x0f);
+            }
+        }
+    }
+
+    pub fn bytes(&self) -> usize {
+        match self {
+            Self::Uniform(_) => 0,
+            Self::Full(_) => 2048,
+        }
+    }
+}
+
+/// Block ids of a section, `(y << 8) | (z << 4) | x`: a byte per cell into
+/// a section palette when it has at most 256 ids, else two bytes per cell.
+#[derive(Debug, Clone)]
+pub enum Blocks {
+    Narrow {
+        palette: Box<[u16]>,
+        cells: Box<[u8; 4096]>,
+    },
+    Wide(Box<[u16; 4096]>),
+}
+
+impl Blocks {
+    pub fn pack(ids: Box<[u16; 4096]>) -> Self {
+        let mut palette: Vec<u16> = Vec::new();
+        let mut cells = Box::new([0u8; 4096]);
+        let mut last = (u16::MAX, 0u8);
+        for (cell, &id) in cells.iter_mut().zip(ids.iter()) {
+            if id != last.0 {
+                let at = match palette.iter().position(|&p| p == id) {
+                    Some(at) => at,
+                    None if palette.len() < 256 => {
+                        palette.push(id);
+                        palette.len() - 1
+                    }
+                    None => return Self::Wide(ids),
+                };
+                last = (id, at as u8);
+            }
+            *cell = last.1;
+        }
+        Self::Narrow {
+            palette: palette.into_boxed_slice(),
+            cells,
+        }
+    }
+
+    #[inline]
+    pub fn get(&self, i: usize) -> u16 {
+        match self {
+            Self::Narrow { palette, cells } => palette[usize::from(cells[i])],
+            Self::Wide(ids) => ids[i],
+        }
+    }
+
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = u16> + ExactSizeIterator + '_ {
+        (0..4096).map(|i| self.get(i))
+    }
+
+    pub fn bytes(&self) -> usize {
+        match self {
+            Self::Narrow { palette, .. } => 4096 + palette.len() * 2,
+            Self::Wide(_) => 8192,
+        }
+    }
 }
 
 impl SectionData {
     #[inline]
     pub fn block_at(&self, lx: usize, ly: usize, lz: usize) -> u16 {
         match &self.blocks {
-            Some(arr) => arr[(ly << 8) | (lz << 4) | lx],
+            Some(b) => b.get((ly << 8) | (lz << 4) | lx),
             None => self.uniform,
         }
     }
 
     #[inline]
     pub fn sky_at(&self, idx: usize) -> u8 {
-        match &self.sky_light {
-            Some(arr) => (arr[idx >> 1] >> ((idx & 1) * 4)) & 0x0f,
-            None => 0,
-        }
+        self.sky_light.as_ref().map_or(0, |n| n.get(idx))
     }
 
     #[inline]
     pub fn set_sky_at(&mut self, idx: usize, lvl: u8) {
-        let arr = self.sky_light.get_or_insert_with(|| Box::new([0u8; 2048]));
-        let shift = (idx & 1) * 4;
-        arr[idx >> 1] = (arr[idx >> 1] & !(0x0f << shift)) | ((lvl & 0x0f) << shift);
+        self.sky_light
+            .get_or_insert(Nibbles::Uniform(0))
+            .set(idx, lvl);
     }
 
     #[inline]
     pub fn block_light_at(&self, idx: usize) -> u8 {
-        match &self.block_light {
-            Some(arr) => (arr[idx >> 1] >> ((idx & 1) * 4)) & 0x0f,
-            None => 0,
-        }
+        self.block_light.as_ref().map_or(0, |n| n.get(idx))
     }
 
     #[inline]
     pub fn set_block_light_at(&mut self, idx: usize, lvl: u8) {
-        let arr = self
-            .block_light
-            .get_or_insert_with(|| Box::new([0u8; 2048]));
-        let shift = (idx & 1) * 4;
-        arr[idx >> 1] = (arr[idx >> 1] & !(0x0f << shift)) | ((lvl & 0x0f) << shift);
+        self.block_light
+            .get_or_insert(Nibbles::Uniform(0))
+            .set(idx, lvl);
     }
 }
 
@@ -197,6 +320,102 @@ pub struct ChunkData {
     pub displays: Vec<DisplayEntity>,
     pub(crate) replaced_blocks: FxHashSet<(i32, i32, i32)>,
     pub max_section_y: i32,
+    /// Section Ys a ray must walk cell by cell even without blocks: displays
+    /// or protruding neighbour geometry reach into them.
+    pub(crate) busy_sections: FxHashSet<i32>,
+    /// Section Ys without blocks that protruding neighbour geometry reaches.
+    pub(crate) overhang_sections: FxHashSet<i32>,
+    /// Hash of the stored chunk bytes; 0 when the chunk has no stored terrain.
+    pub content: u64,
+    /// Hashes per drawn root tag, to report what a save changed.
+    pub(crate) content_tags: [u64; 5],
+    /// Hash of the stored chunk bytes as read, see [`ContentId::raw`].
+    pub(crate) content_raw: u64,
+}
+
+impl ChunkData {
+    /// Recomputes brick masks and busy sections after the chunk or its
+    /// displays changed.
+    pub(crate) fn refresh_busy(&mut self) {
+        self.busy_sections.clear();
+        for de in &self.displays {
+            let lo = floor_div16(de.bounds.min_y.floor() as i32);
+            let hi = floor_div16(de.bounds.max_y.floor() as i32);
+            self.busy_sections.extend(lo..=hi);
+        }
+        self.busy_sections
+            .extend(self.overhang_sections.iter().copied());
+    }
+
+    pub(crate) fn refresh_bricks(&mut self, overhang: &OverhangIndex, key: (i32, i32)) {
+        self.overhang_sections.clear();
+        self.refresh_busy();
+        for sec in self.sections.values_mut() {
+            sec.bricks = match &sec.blocks {
+                None if sec.uniform == 0 => 0,
+                None => u64::MAX,
+                Some(Blocks::Narrow { palette, cells }) => {
+                    if palette.iter().all(|&id| id != 0) {
+                        u64::MAX
+                    } else {
+                        let mut bits = 0u64;
+                        for row in 0..256 {
+                            let base = ((row >> 6) << 4) | (((row & 15) >> 2) << 2);
+                            for bx in 0..4 {
+                                let at = row * 16 + bx * 4;
+                                if palette[usize::from(cells[at])] != 0
+                                    || palette[usize::from(cells[at + 1])] != 0
+                                    || palette[usize::from(cells[at + 2])] != 0
+                                    || palette[usize::from(cells[at + 3])] != 0
+                                {
+                                    bits |= 1 << (base | bx);
+                                }
+                            }
+                        }
+                        bits
+                    }
+                }
+                Some(Blocks::Wide(arr)) => {
+                    let mut bits = 0u64;
+                    for row in 0..256 {
+                        let base = ((row >> 6) << 4) | (((row & 15) >> 2) << 2);
+                        for bx in 0..4 {
+                            let at = row * 16 + bx * 4;
+                            if arr[at] != 0
+                                || arr[at + 1] != 0
+                                || arr[at + 2] != 0
+                                || arr[at + 3] != 0
+                            {
+                                bits |= 1 << (base | bx);
+                            }
+                        }
+                    }
+                    bits
+                }
+            };
+        }
+        if overhang.is_empty() {
+            return;
+        }
+        let (x0, z0) = (key.0 * 16, key.1 * 16);
+        for &(x, y, z) in overhang.keys() {
+            if x >> 4 != key.0 || z >> 4 != key.1 {
+                continue;
+            }
+            let cy = floor_div16(y);
+            match self.sections.get_mut(&cy) {
+                Some(sec) => {
+                    let (lx, ly, lz) =
+                        ((x - x0) as usize, (y - cy * 16) as usize, (z - z0) as usize);
+                    sec.bricks |= 1 << (((ly >> 2) << 4) | ((lz >> 2) << 2) | (lx >> 2));
+                }
+                None => {
+                    self.overhang_sections.insert(cy);
+                    self.busy_sections.insert(cy);
+                }
+            }
+        }
+    }
 }
 
 /// Voxels reached by block geometry protruding outside its own cube:
@@ -301,6 +520,26 @@ pub struct WorldScene {
     biome_colors: Vec<BiomeColors>,
     biome_index: FxHashMap<String, u8>,
     pub overhang_index: OverhangIndex,
+    /// Dense empty-space grid for rays.
+    pub(crate) accel: Accel,
+    /// Origin stamped on displays pushed now.
+    origin: Origin,
+    /// Stored-bytes hash of each entity chunk.
+    /// [`ContentId::all`] and [`ContentId::raw`] per entity chunk.
+    entity_content: FxHashMap<(i32, i32), (u64, u64)>,
+    /// Region chunks that hold static track curves.
+    curve_chunks: FxHashSet<(i32, i32)>,
+    /// Directory package file identity (size, inode, mtime ns) by package
+    /// path, so an incremental reload skips unchanged hard-linked regions.
+    dir_files: FxHashMap<String, (u64, u64, i64)>,
+    /// Region chunks this scene covers when loaded around cameras
+    /// ([`Need`]); `None` holds the whole package.
+    area: Option<FxHashSet<(i32, i32)>>,
+    /// Every region chunk of the package, from the region headers, with
+    /// its block extent `[min_x, max_x, min_z, max_z]`; kept with `area`.
+    present: FxHashSet<(i32, i32)>,
+    extent: Option<[i32; 4]>,
+
     /// Vanilla-style tint blend radius in columns (`MC_RENDER_BLEND_RADIUS`, default 2).
     blend_radius: u8,
     /// Per-column blended tints, keyed by `(x, z, section_y)`: filled lazily on the
@@ -309,6 +548,113 @@ pub struct WorldScene {
     /// Blockfield static track curves already baked: every chunk a curve crosses
     /// holds a copy of it.
     track_curves_seen: FxHashSet<String>,
+}
+
+/// Dense occupancy grid over the loaded chunks: one 4x4x4-brick mask per
+/// section and one flag per 64-block cube, so rays skip empty space without
+/// hash lookups.
+#[derive(Debug, Default)]
+pub(crate) struct Accel {
+    cx0: i32,
+    cy0: i32,
+    cz0: i32,
+    nx: i32,
+    ny: i32,
+    nz: i32,
+    bricks: Vec<u64>,
+    mx0: i32,
+    my0: i32,
+    mz0: i32,
+    mnx: i32,
+    mny: i32,
+    mnz: i32,
+    macros: Vec<bool>,
+}
+
+impl Accel {
+    pub(crate) fn build(chunks: &FxHashMap<(i32, i32), ChunkData>) -> Self {
+        let mut acc = Accel::default();
+        if chunks.is_empty() {
+            return acc;
+        }
+        let (mut x0, mut x1, mut z0, mut z1) = (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
+        let (mut y0, mut y1) = (i32::MAX, i32::MIN);
+        for (&(cx, cz), ch) in chunks {
+            x0 = x0.min(cx);
+            x1 = x1.max(cx);
+            z0 = z0.min(cz);
+            z1 = z1.max(cz);
+            for &cy in ch.sections.keys().chain(ch.busy_sections.iter()) {
+                y0 = y0.min(cy);
+                y1 = y1.max(cy);
+            }
+        }
+        if y0 > y1 {
+            return acc;
+        }
+        acc.cx0 = x0;
+        acc.cz0 = z0;
+        acc.cy0 = y0;
+        acc.nx = x1 - x0 + 1;
+        acc.nz = z1 - z0 + 1;
+        acc.ny = y1 - y0 + 1;
+        acc.bricks = vec![0; (acc.nx * acc.ny * acc.nz) as usize];
+        acc.mx0 = x0.div_euclid(4);
+        acc.my0 = y0.div_euclid(4);
+        acc.mz0 = z0.div_euclid(4);
+        acc.mnx = x1.div_euclid(4) - acc.mx0 + 1;
+        acc.mny = y1.div_euclid(4) - acc.my0 + 1;
+        acc.mnz = z1.div_euclid(4) - acc.mz0 + 1;
+        acc.macros = vec![false; (acc.mnx * acc.mny * acc.mnz) as usize];
+        for (&(cx, cz), ch) in chunks {
+            for (&cy, sec) in &ch.sections {
+                acc.mark(cx, cy, cz, sec.bricks);
+            }
+            for &cy in &ch.busy_sections {
+                acc.mark(cx, cy, cz, u64::MAX);
+            }
+        }
+        acc
+    }
+
+    fn mark(&mut self, cx: i32, cy: i32, cz: i32, bits: u64) {
+        let i = ((cy - self.cy0) * self.nz + (cz - self.cz0)) * self.nx + (cx - self.cx0);
+        self.bricks[i as usize] |= bits;
+        if bits != 0 {
+            let m = ((cy.div_euclid(4) - self.my0) * self.mnz + (cz.div_euclid(4) - self.mz0))
+                * self.mnx
+                + (cx.div_euclid(4) - self.mx0);
+            self.macros[m as usize] = true;
+        }
+    }
+
+    /// Edge in blocks of the aligned empty cube around block `(x, y, z)` that a
+    /// ray may jump over whole: 64, 16, 4, or 0 when the cell must be visited.
+    #[inline]
+    pub(crate) fn empty_span(&self, x: i32, y: i32, z: i32) -> i32 {
+        let (mx, my, mz) = (
+            x.div_euclid(64) - self.mx0,
+            y.div_euclid(64) - self.my0,
+            z.div_euclid(64) - self.mz0,
+        );
+        if mx < 0 || my < 0 || mz < 0 || mx >= self.mnx || my >= self.mny || mz >= self.mnz {
+            return 64;
+        }
+        if !self.macros[((my * self.mnz + mz) * self.mnx + mx) as usize] {
+            return 64;
+        }
+        let (cx, cy, cz) = (x >> 4, y >> 4, z >> 4);
+        let (sx, sy, sz) = (cx - self.cx0, cy - self.cy0, cz - self.cz0);
+        if sx < 0 || sy < 0 || sz < 0 || sx >= self.nx || sy >= self.ny || sz >= self.nz {
+            return 16;
+        }
+        let bits = self.bricks[((sy * self.nz + sz) * self.nx + sx) as usize];
+        if bits == 0 {
+            return 16;
+        }
+        let bit = (((y & 15) >> 2) << 4) | (((z & 15) >> 2) << 2) | ((x & 15) >> 2);
+        if bits & (1 << bit) == 0 { 4 } else { 0 }
+    }
 }
 
 /// Grass/foliage/water tints of one column after neighbour blending.
@@ -332,6 +678,7 @@ impl WorldScene {
                 opaque: false,
                 transparent: true,
                 is_water: false,
+                is_leaves: false,
                 cull_same_neighbor: false,
                 light_level: 0,
                 fluid: None,
@@ -364,6 +711,15 @@ impl WorldScene {
             biome_colors: vec![PLAINS],
             biome_index: FxHashMap::from_iter([("minecraft:plains".to_owned(), 0)]),
             overhang_index: OverhangIndex::default(),
+            accel: Accel::default(),
+            origin: Origin::None,
+            entity_content: FxHashMap::default(),
+            curve_chunks: FxHashSet::default(),
+            dir_files: FxHashMap::default(),
+            area: None,
+            present: FxHashSet::default(),
+            extent: None,
+
             blend_radius: blend_radius(),
             tint_cache: RwLock::new(FxHashMap::default()),
         }
@@ -373,28 +729,72 @@ impl WorldScene {
     /// the raymarcher can test protruding parts from the voxels they reach.
     /// Runs once after all chunks are ingested; skips sections whose palette
     /// holds no overhanging def, and models spanning over 8 voxels per axis.
-    fn build_overhang_index(&mut self) {
+    /// Brick masks for every chunk; overhang voxels outside any chunk get an
+    /// empty chunk so rays still stop there.
+    fn refresh_all_bricks(&mut self) {
+        self.refresh_bricks_of(None);
+    }
+
+    /// Brick masks of `only` (all chunks when `None`); every other chunk only
+    /// refreshes the sections its displays make busy.
+    fn refresh_bricks_of(&mut self, only: Option<&FxHashSet<(i32, i32)>>) {
+        let mut by_chunk: FxHashMap<(i32, i32), OverhangIndex> = FxHashMap::default();
+        for (&(x, y, z), refs) in &self.overhang_index {
+            by_chunk
+                .entry((x >> 4, z >> 4))
+                .or_default()
+                .insert((x, y, z), refs.clone());
+        }
+        for key in by_chunk.keys() {
+            self.chunks.entry(*key).or_insert_with(|| ChunkData {
+                max_section_y: i32::MIN,
+                ..ChunkData::default()
+            });
+        }
+        let empty = OverhangIndex::default();
+        for (key, ch) in &mut self.chunks {
+            if only.is_none_or(|o| o.contains(key)) {
+                ch.refresh_bricks(by_chunk.get(key).unwrap_or(&empty), *key);
+            } else {
+                ch.refresh_busy();
+            }
+        }
+    }
+
+    /// Beacon beams over every recorded beacon; the list stays for reloads.
+    fn add_beams(&mut self, assets: &AssetPack) {
+        self.origin = Origin::Beam;
+        for (x, y, z) in self.beacons.clone() {
+            add_beam(self, assets, x, y, z);
+        }
+        self.origin = Origin::None;
+    }
+
+    /// Indexes protruding geometry of all chunks, or only of `only`.
+    fn build_overhang_index(&mut self, only: Option<&FxHashSet<(i32, i32)>>) {
         const MAX_SPAN: i32 = 8;
         const MAX_ENTRIES: usize = 512_000;
-        let overhanging: FxHashSet<u16> = self
+        let overhanging: Vec<bool> = self
             .defs
             .iter()
-            .enumerate()
-            .filter(|(_, d)| {
+            .map(|d| {
                 d.model.as_ref().is_some_and(|m| m.overhang().is_some())
                     || d.variants
                         .as_ref()
                         .is_some_and(|v| v.combos.values().any(|m| m.overhang().is_some()))
             })
-            .map(|(i, _)| i as u16)
             .collect();
-        if overhanging.is_empty() {
+        if !overhanging.contains(&true) {
             return;
         }
-        let mut entries = 0usize;
-        'chunks: for (&(ckx, ckz), ch) in &self.chunks {
+        let mut entries = self.overhang_index.values().map(Vec::len).sum::<usize>();
+        'chunks: for (&(ckx, ckz), ch) in self
+            .chunks
+            .iter()
+            .filter(|(key, _)| only.is_none_or(|o| o.contains(key)))
+        {
             for (&sy, sec) in &ch.sections {
-                let check = |id: u16| overhanging.contains(&id);
+                let check = |id: u16| overhanging[usize::from(id)];
                 let uniform_hit = if sec.blocks.is_none() {
                     Some(check(sec.uniform))
                 } else {
@@ -406,7 +806,7 @@ impl WorldScene {
                 // Collect overhanging voxels in this section.
                 let mut hits: Vec<(usize, u16)> = Vec::new();
                 if let Some(arr) = sec.blocks.as_ref() {
-                    for (i, &id) in arr.iter().enumerate() {
+                    for (i, id) in arr.iter().enumerate() {
                         if id != 0 && check(id) {
                             hits.push((i, id));
                         }
@@ -579,7 +979,7 @@ impl WorldScene {
                 (false, water, water, false)
             }
             (Some(m), _) => (
-                m.full_opaque,
+                m.full_opaque || m.occludes,
                 m.transparent,
                 m.is_water,
                 m.cull_same_neighbor,
@@ -608,6 +1008,7 @@ impl WorldScene {
             opaque,
             transparent,
             is_water,
+            is_leaves: is_leaves_name(short),
             cull_same_neighbor,
             light_level,
             fluid,
@@ -840,12 +1241,12 @@ impl WorldScene {
         for chunk in self.chunks.values() {
             for section in chunk.sections.values() {
                 // 4096 voxel ids plus the optional packed 4-bit light planes and cells.
-                bytes += 4096 * 2;
-                if section.sky_light.is_some() {
-                    bytes += 2048;
-                }
-                if section.block_light.is_some() {
-                    bytes += 2048;
+                bytes += section.blocks.as_ref().map_or(0, Blocks::bytes) as u64;
+                for n in [&section.sky_light, &section.block_light]
+                    .into_iter()
+                    .flatten()
+                {
+                    bytes += n.bytes() as u64;
                 }
                 if section.biomes.is_some() {
                     bytes += 64;
@@ -988,8 +1389,16 @@ impl WorldScene {
 
         for ch in self.chunks.values_mut() {
             for sec in ch.sections.values_mut() {
+                sec.sky_computed |= !sec.sky_saved;
+                sec.block_computed |= !sec.block_saved;
                 sec.sky_saved = true;
                 sec.block_saved = true;
+                for n in [&mut sec.sky_light, &mut sec.block_light]
+                    .into_iter()
+                    .flatten()
+                {
+                    n.compact();
+                }
             }
         }
         self.has_light = true;
@@ -1051,7 +1460,7 @@ impl WorldScene {
                         };
                         if let Some(blocks) = &sec.blocks {
                             if let Some(idx) =
-                                blocks.iter().rposition(|&id| self.defs[id as usize].opaque)
+                                blocks.iter().rposition(|id| self.defs[id as usize].opaque)
                             {
                                 return cy * 16 + (idx >> 8) as i32;
                             }
@@ -1222,31 +1631,411 @@ impl WorldScene {
 
 /// Loads an Anvil world from either a map package `.zip` or an extracted directory.
 pub fn load_world(path: &Path, assets: Option<&AssetPack>) -> Result<WorldScene, String> {
-    if path.is_dir() {
-        load_world_dir(path, assets)
-    } else {
-        load_world_zip(path, assets)
+    load_world_for(path, assets, None)
+}
+
+/// Horizontal 2D/3D frustum planes for chunk-column culling during lazy loading.
+#[derive(Debug, Clone, Copy)]
+pub struct NeedFrustum {
+    pub eye: [f64; 3],
+    pub xz_planes: Option<[[f64; 2]; 3]>,
+    pub planes: [[f64; 3]; 5],
+    pub plane_count: usize,
+}
+
+impl NeedFrustum {
+    pub fn from_camera(
+        eye: [f64; 3],
+        yaw_deg: f64,
+        pitch_deg: f64,
+        fov_deg: f64,
+        aspect: f64,
+        avoid_solid: bool,
+    ) -> Self {
+        let yaw = yaw_deg.to_radians();
+        let pitch = pitch_deg.to_radians();
+        let cos_p = pitch.cos();
+        let f = [-yaw.sin() * cos_p, -pitch.sin(), yaw.cos() * cos_p];
+        let r = [-yaw.cos(), 0.0, -yaw.sin()];
+        let u = [
+            r[1] * f[2] - r[2] * f[1],
+            r[2] * f[0] - r[0] * f[2],
+            r[0] * f[1] - r[1] * f[0],
+        ];
+        let hh = (fov_deg.to_radians() * 0.5).tan() * 1.04;
+        let hw = hh * aspect;
+
+        let fh = [-yaw.sin(), yaw.cos()];
+        let rh = [-yaw.cos(), -yaw.sin()];
+        let mut all_forward = true;
+        let mut max_tan = 0.0f64;
+        for sx in [-1.0, 1.0] {
+            for sy in [-1.0, 1.0] {
+                let dx = f[0] + sx * hw * r[0] + sy * hh * u[0];
+                let dz = f[2] + sx * hw * r[2] + sy * hh * u[2];
+                let df = dx * fh[0] + dz * fh[1];
+                let dr = dx * rh[0] + dz * rh[1];
+                if df <= 0.05 {
+                    all_forward = false;
+                } else {
+                    max_tan = max_tan.max((dr / df).abs());
+                }
+            }
+        }
+        let xz_planes = all_forward.then(|| {
+            let k = max_tan * 1.03;
+            [
+                [-fh[0], -fh[1]],
+                [rh[0] - k * fh[0], rh[1] - k * fh[1]],
+                [-rh[0] - k * fh[0], -rh[1] - k * fh[1]],
+            ]
+        });
+
+        let plane = |a: [f64; 3], s: f64, k: f64| std::array::from_fn(|i| s * a[i] - k * f[i]);
+        Self {
+            eye,
+            xz_planes,
+            planes: [
+                plane(r, 1.0, hw),
+                plane(r, -1.0, hw),
+                f.map(|v| -v),
+                plane(u, 1.0, hh),
+                plane(u, -1.0, hh),
+            ],
+            plane_count: if avoid_solid { 3 } else { 5 },
+        }
+    }
+
+    #[inline]
+    fn sees_chunk(&self, cx: i32, cz: i32) -> bool {
+        let min_x = f64::from(cx * 16 - 16);
+        let max_x = f64::from(cx * 16 + 32);
+        let min_z = f64::from(cz * 16 - 16);
+        let max_z = f64::from(cz * 16 + 32);
+        if let Some(xz) = self.xz_planes {
+            return xz.iter().all(|n| {
+                let x = if n[0] > 0.0 { min_x } else { max_x };
+                let z = if n[1] > 0.0 { min_z } else { max_z };
+                (x - self.eye[0]) * n[0] + (z - self.eye[2]) * n[1] <= 0.0
+            });
+        }
+        let min = [min_x, -64.0, min_z];
+        let max = [max_x, 320.0, max_z];
+        self.planes[..self.plane_count].iter().all(|n| {
+            let mut d = 0.0;
+            for i in 0..3 {
+                let c = if n[i] > 0.0 { min[i] } else { max[i] };
+                d += (c - self.eye[i]) * n[i];
+            }
+            d <= 0.0
+        })
     }
 }
 
-fn load_world_zip(zip_path: &Path, assets: Option<&AssetPack>) -> Result<WorldScene, String> {
-    let file =
-        File::open(zip_path).map_err(|e| format!("open package {}: {e}", zip_path.display()))?;
-    let mut archive = ZipArchive::new(file).map_err(|e| format!("invalid package zip: {e}"))?;
+/// Cameras a scene must serve: chunks within the render distance of any
+/// eye, plus one ring for light, culling and tint blending at the edge.
+#[derive(Debug, Clone)]
+pub struct Need {
+    /// Horizontal eye positions `[x, z]`.
+    pub eyes: Vec<[f64; 2]>,
+    /// Render distance in blocks.
+    pub view: f64,
+    /// Optional perspective frustum to cull chunk columns outside the view.
+    pub frustum: Option<NeedFrustum>,
+}
 
-    let mut entries: Vec<(String, usize)> = Vec::new();
-    for i in 0..archive.len() {
-        if let Some(name) = archive.name_for_index(i)
-            && name.ends_with(".mca")
-            && (is_region_path(name) || is_entity_path(name))
-        {
-            entries.push((name.to_owned(), i));
+impl Need {
+    /// Present chunks within reach of an eye; the reach grows by the eye's
+    /// horizontal gap to `extent`, as [`crate::renderer::view_reach`] does.
+    fn wanted(
+        &self,
+        present: &FxHashSet<(i32, i32)>,
+        extent: Option<[i32; 4]>,
+    ) -> FxHashSet<(i32, i32)> {
+        let reaches: Vec<([f64; 2], f64)> = self
+            .eyes
+            .iter()
+            .map(|&eye| {
+                (
+                    eye,
+                    horizontal_reach(extent, eye[0], eye[1], self.view) + 16.0,
+                )
+            })
+            .collect();
+        const NEAR_KEEP_SQ: f64 = 32.0 * 32.0;
+        present
+            .iter()
+            .copied()
+            .filter(|&(cx, cz)| {
+                reaches.iter().any(|&([x, z], reach)| {
+                    let gap = |v: f64, c: i32| {
+                        let lo = f64::from(c * 16);
+                        (lo - v).max(v - (lo + 16.0)).max(0.0)
+                    };
+                    let d2 = gap(x, cx).powi(2) + gap(z, cz).powi(2);
+                    if d2 > reach * reach {
+                        return false;
+                    }
+                    if d2 <= NEAR_KEEP_SQ {
+                        return true;
+                    }
+                    self.frustum.is_none_or(|f| f.sees_chunk(cx, cz))
+                })
+            })
+            .collect()
+    }
+}
+
+/// `view` plus the horizontal distance from the eye to the block extent
+/// `[min_x, max_x, min_z, max_z]`.
+pub(crate) fn horizontal_reach(extent: Option<[i32; 4]>, x: f64, z: f64, view: f64) -> f64 {
+    let Some([x0, x1, z0, z1]) = extent else {
+        return view;
+    };
+    let gap = |v: f64, lo: i32, hi: i32| (f64::from(lo) - v).max(v - f64::from(hi + 1)).max(0.0);
+    let (gx, gz) = (gap(x, x0, x1), gap(z, z0, z1));
+    (gx * gx + gz * gz).sqrt() + view
+}
+
+/// [`load_world`] limited to the chunks `need` asks for (zip packages only).
+pub fn load_world_for(
+    path: &Path,
+    assets: Option<&AssetPack>,
+    need: Option<&Need>,
+) -> Result<WorldScene, String> {
+    load_world_for_before(path, assets, need, None)
+}
+
+fn load_world_for_before(
+    path: &Path,
+    assets: Option<&AssetPack>,
+    need: Option<&Need>,
+    deadline: Option<std::time::Instant>,
+) -> Result<WorldScene, String> {
+    if path.is_dir() {
+        load_world_dir(path, assets, need, deadline)
+    } else {
+        load_world_zip(path, assets, need, deadline)
+    }
+}
+
+/// Region and entity files of a package, sorted by name.
+fn package_regions(archive: &mut ZipArchive<File>) -> Vec<(String, usize)> {
+    let mut entries: Vec<(String, usize)> = (0..archive.len())
+        .filter_map(|i| {
+            let name = archive.name_for_index(i)?;
+            (name.ends_with(".mca") && (is_region_path(name) || is_entity_path(name)))
+                .then(|| (name.to_owned(), i))
+        })
+        .collect();
+    entries.sort();
+    entries
+}
+
+/// Chunks the region headers of a package list, and their block extent.
+fn package_index(
+    archive: &mut ZipArchive<File>,
+    entries: &[(String, usize)],
+) -> (FxHashSet<(i32, i32)>, Option<[i32; 4]>) {
+    let mut present = FxHashSet::default();
+    for (name, idx) in entries {
+        if !is_region_path(name) {
+            continue;
+        }
+        let Some((rx, rz)) = parse_region_coords(name) else {
+            continue;
+        };
+        let Ok(header) = archive
+            .by_index(*idx)
+            .map_err(|e| e.to_string())
+            .and_then(|f| read_limited(f.take(4096), 4096))
+        else {
+            continue;
+        };
+        if header.len() < 4096 {
+            continue;
+        }
+        for (i, entry) in header.as_chunks::<4>().0.iter().enumerate() {
+            if entry != &[0; 4] {
+                present.insert((rx * 32 + (i % 32) as i32, rz * 32 + (i / 32) as i32));
+            }
+        }
+    }
+    let extent = present
+        .iter()
+        .fold(None, |acc: Option<[i32; 4]>, &(cx, cz)| {
+            let [x0, x1, z0, z1] = acc.unwrap_or([i32::MAX, i32::MIN, i32::MAX, i32::MIN]);
+            Some([
+                x0.min(cx * 16),
+                x1.max(cx * 16 + 15),
+                z0.min(cz * 16),
+                z1.max(cz * 16 + 15),
+            ])
+        });
+    (present, extent)
+}
+
+fn region_of(chunk: (i32, i32)) -> (i32, i32) {
+    (chunk.0 >> 5, chunk.1 >> 5)
+}
+
+/// Region/entity files of a directory package, sorted by package path.
+fn dir_regions(dir: &Path) -> Vec<(String, std::path::PathBuf, bool)> {
+    let mut entries = Vec::new();
+    for (sub, is_region) in [
+        ("world/region", true),
+        ("region", true),
+        ("world/entities", false),
+        ("entities", false),
+    ] {
+        let directory = dir.join(sub);
+        let Ok(list) = std::fs::read_dir(&directory) else {
+            continue;
+        };
+        for entry in list.flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|e| e == "mca")
+                && let Ok(name) = path.strip_prefix(dir)
+            {
+                entries.push((name.to_string_lossy().replace('\\', "/"), path, is_region));
+            }
         }
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries
+}
+
+type FileStamp = (u64, u64, i64);
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((
+            meta.len(),
+            meta.ino(),
+            meta.mtime() * 1_000_000_000 + meta.mtime_nsec(),
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        let mtime = meta
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_nanos() as i64;
+        Some((meta.len(), 0, mtime))
+    }
+}
+
+fn dir_stamps(files: &[(String, std::path::PathBuf, bool)]) -> FxHashMap<String, FileStamp> {
+    files
+        .iter()
+        .filter_map(|(name, path, _)| file_stamp(path).map(|stamp| (name.clone(), stamp)))
+        .collect()
+}
+
+fn sort_regions_by_need(files: &mut [(String, std::path::PathBuf, bool)], eyes: &[[f64; 2]]) {
+    let Some(&[ex, ez]) = eyes.first() else {
+        return;
+    };
+    files.sort_by_key(|(name, _, is_region)| {
+        if !*is_region {
+            return i64::MAX;
+        }
+        let Some((rx, rz)) = parse_region_coords(name) else {
+            return i64::MAX;
+        };
+        let dx = f64::from(rx * 512 + 256) - ex;
+        let dz = f64::from(rz * 512 + 256) - ez;
+        (dx * dx + dz * dz) as i64
+    });
+}
+
+fn scan_region_header(present: &mut FxHashSet<(i32, i32)>, name: &str, header: &[u8]) {
+    if header.len() < 4096 {
+        return;
+    }
+    let Some((rx, rz)) = parse_region_coords(name) else {
+        return;
+    };
+    for (i, entry) in header.as_chunks::<4>().0.iter().enumerate() {
+        if entry != &[0; 4] {
+            present.insert((rx * 32 + (i % 32) as i32, rz * 32 + (i / 32) as i32));
+        }
+    }
+}
+
+fn extent_of(present: &FxHashSet<(i32, i32)>) -> Option<[i32; 4]> {
+    present
+        .iter()
+        .fold(None, |acc: Option<[i32; 4]>, &(cx, cz)| {
+            let [x0, x1, z0, z1] = acc.unwrap_or([i32::MAX, i32::MIN, i32::MAX, i32::MIN]);
+            Some([
+                x0.min(cx * 16),
+                x1.max(cx * 16 + 15),
+                z0.min(cz * 16),
+                z1.max(cz * 16 + 15),
+            ])
+        })
+}
+
+fn dir_package_index(
+    files: &[(String, std::path::PathBuf, bool)],
+) -> (FxHashSet<(i32, i32)>, Option<[i32; 4]>) {
+    let mut present = FxHashSet::default();
+    for (name, path, is_region) in files {
+        if !is_region {
+            continue;
+        }
+        let Ok(file) = File::open(path) else {
+            continue;
+        };
+        let Ok(header) = read_limited(file.take(4096), 4096) else {
+            continue;
+        };
+        scan_region_header(&mut present, name, &header);
+    }
+    let extent = extent_of(&present);
+    (present, extent)
+}
+
+fn load_world_zip(
+    zip_path: &Path,
+    assets: Option<&AssetPack>,
+    need: Option<&Need>,
+    deadline: Option<std::time::Instant>,
+) -> Result<WorldScene, String> {
+    let file =
+        File::open(zip_path).map_err(|e| format!("open package {}: {e}", zip_path.display()))?;
+    let mut archive = ZipArchive::new(file).map_err(|e| format!("invalid package zip: {e}"))?;
+    let entries = package_regions(&mut archive);
+    let mut wanted = None;
+    let mut index = None;
+    if let Some(need) = need {
+        let (present, extent) = package_index(&mut archive, &entries);
+        wanted = Some(need.wanted(&present, extent));
+        index = Some((present, extent));
+    }
+    let regions: Option<FxHashSet<(i32, i32)>> = wanted
+        .as_ref()
+        .map(|a| a.iter().copied().map(region_of).collect());
+    let near_eye = need.and_then(|n| n.eyes.first().copied());
 
     let mut loader = AnvilLoader::new(assets);
+    let mut processed = false;
     for (name, idx) in entries {
+        if processed && deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            break;
+        }
+        if let Some(regions) = &regions
+            && !parse_region_coords(&name).is_some_and(|c| regions.contains(&c))
+        {
+            continue;
+        }
+        processed = true;
         let raw = archive
             .by_index(idx)
             .map_err(|err| err.to_string())
@@ -1261,55 +2050,104 @@ fn load_world_zip(zip_path: &Path, assets: Option<&AssetPack>) -> Result<WorldSc
                     read_limited(file, MAX_EXTERNAL_BYTES).map_err(|err| format!("{path}: {err}"))
                 })
         };
-        loader.region(&name, is_region_path(&name), raw, external);
+        let keep = |cx, cz| wanted.as_ref().is_none_or(|a| a.contains(&(cx, cz)));
+        loader.region(
+            &name,
+            is_region_path(&name),
+            raw,
+            deadline,
+            near_eye,
+            external,
+            keep,
+        );
     }
 
-    loader.finish()
+    let visited = std::mem::take(&mut loader.visited);
+    let mut scene = loader.finish()?;
+    if let Some((present, extent)) = index {
+        scene.area = Some(visited);
+        scene.present = present;
+        scene.extent = extent;
+    }
+    Ok(scene)
 }
 
-fn load_world_dir(dir: &Path, assets: Option<&AssetPack>) -> Result<WorldScene, String> {
+fn load_world_dir(
+    dir: &Path,
+    assets: Option<&AssetPack>,
+    need: Option<&Need>,
+    deadline: Option<std::time::Instant>,
+) -> Result<WorldScene, String> {
     let mut loader = AnvilLoader::new(assets);
-    for (name, is_region) in [
-        ("world/region", true),
-        ("region", true),
-        ("world/entities", false),
-        ("entities", false),
-    ] {
-        let sub = dir.join(name);
-        let entries = match std::fs::read_dir(&sub) {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => {
-                loader
-                    .scene
-                    .warn(format!("{name}: cannot read directory: {err}"));
-                continue;
+    let mut files = dir_regions(dir);
+    if let Some(need) = need {
+        sort_regions_by_need(&mut files, &need.eyes);
+    }
+    let stamps = dir_stamps(&files);
+    let mut seen = FxHashMap::default();
+    let mut index = None;
+    let lazy = need.map(|need| {
+        let (present, extent) = dir_package_index(&files);
+        (need, present, extent)
+    });
+    let near_eye = need.and_then(|n| n.eyes.first().copied());
+    if let Some((need, present, extent)) = lazy
+        && !present.is_empty()
+    {
+        index = Some((present, extent));
+        let wanted = need.wanted(&index.as_ref().unwrap().0, extent);
+        let regions: FxHashSet<(i32, i32)> = wanted.iter().copied().map(region_of).collect();
+        let mut processed = false;
+        for (name, path, is_region) in &files {
+            if processed && deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                break;
             }
-        };
-        let mut files = Vec::new();
-        for entry in entries {
-            match entry {
-                Ok(entry) if entry.path().extension().is_some_and(|e| e == "mca") => {
-                    files.push(entry.path())
+            if parse_region_coords(name).is_some_and(|c| regions.contains(&c)) {
+                processed = true;
+                if let Some(stamp) = stamps.get(name) {
+                    seen.insert(name.clone(), *stamp);
                 }
-                Ok(_) => {}
-                Err(err) => loader
-                    .scene
-                    .warn(format!("{name}: cannot list region: {err}")),
+                let sub = path.parent().unwrap_or(dir);
+                let external = |cx, cz| {
+                    read_file_limited(&sub.join(format!("c.{cx}.{cz}.mcc")), MAX_EXTERNAL_BYTES)
+                };
+                let keep = |cx, cz| wanted.contains(&(cx, cz));
+                loader.region_file(name, path, *is_region, deadline, near_eye, external, keep);
             }
         }
-        files.sort();
-        for path in files {
-            let raw = read_file_limited(&path, MAX_REGION_BYTES);
+    } else {
+        for (name, path, is_region) in &files {
+            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                break;
+            }
+            if let Some(stamp) = stamps.get(name) {
+                seen.insert(name.clone(), *stamp);
+            }
+            let sub = path.parent().unwrap_or(dir);
             let external = |cx, cz| {
                 read_file_limited(&sub.join(format!("c.{cx}.{cz}.mcc")), MAX_EXTERNAL_BYTES)
             };
-            let name = path.strip_prefix(dir).unwrap_or(&path).to_string_lossy();
-            loader.region(&name, is_region, raw, external);
+            loader.region_file(
+                name,
+                path,
+                *is_region,
+                deadline,
+                near_eye,
+                external,
+                |_, _| true,
+            );
         }
     }
 
-    loader.finish()
+    let visited = std::mem::take(&mut loader.visited);
+    let mut scene = loader.finish()?;
+    scene.dir_files = seen;
+    if let Some((present, extent)) = index {
+        scene.area = Some(visited);
+        scene.present = present;
+        scene.extent = extent;
+    }
+    Ok(scene)
 }
 
 fn read_limited(reader: impl Read, limit: usize) -> Result<Vec<u8>, String> {
@@ -1335,6 +2173,7 @@ struct AnvilLoader<'a> {
     assets: Option<&'a AssetPack>,
     scene: WorldScene,
     chunks_read: usize,
+    visited: FxHashSet<(i32, i32)>,
 }
 
 impl<'a> AnvilLoader<'a> {
@@ -1343,18 +2182,124 @@ impl<'a> AnvilLoader<'a> {
             assets,
             scene: WorldScene::new(),
             chunks_read: 0,
+            visited: FxHashSet::default(),
         }
     }
 
+    fn ingest_chunk(
+        &mut self,
+        name: &str,
+        is_region: bool,
+        cx: i32,
+        cz: i32,
+        content: ContentId,
+        root: Result<FxHashMap<String, NbtValue>, String>,
+    ) -> bool {
+        if is_region {
+            self.visited.insert((cx, cz));
+        }
+        let mut root = match root {
+            Ok(root) => root,
+            Err(err) => {
+                self.scene
+                    .warn(format!("{name}, chunk ({cx}, {cz}): {err}"));
+                return true;
+            }
+        };
+        if let Some(version) = root.get("DataVersion")
+            && !version
+                .as_i32()
+                .is_some_and(|id| (2860..=3955).contains(&id))
+        {
+            let version = version
+                .as_i32()
+                .map_or_else(|| "invalid".to_owned(), |v| v.to_string());
+            self.scene.warn(format!(
+                "{name}, chunk ({cx}, {cz}): unknown DataVersion {version}"
+            ));
+        }
+        if is_region {
+            if self.chunks_read >= MAX_SCENE_CHUNKS {
+                self.scene.warn(format!(
+                    "{name}, chunk ({cx}, {cz}): scene chunk limit exceeded"
+                ));
+                return false;
+            }
+            self.scene.origin = Origin::Region(cx, cz);
+            if ingest_region_chunk(&mut self.scene, cx, cz, &mut root, self.assets) {
+                self.chunks_read += 1;
+            }
+            self.scene.origin = Origin::None;
+            if let Some(ch) = self.scene.chunks.get_mut(&(cx, cz)) {
+                ch.content = content.all;
+                ch.content_tags = content.tags;
+                ch.content_raw = content.raw;
+            }
+        } else if root
+            .get("Entities")
+            .or_else(|| root.get("entities"))
+            .and_then(NbtValue::as_list)
+            .is_none()
+        {
+            self.scene.warn(format!(
+                "{name}, chunk ({cx}, {cz}): missing or invalid entity list"
+            ));
+        } else {
+            self.scene.origin = Origin::Entities(cx, cz);
+            ingest_entity_chunk(&mut self.scene, &root, self.assets);
+            self.scene.origin = Origin::None;
+            self.scene
+                .entity_content
+                .insert((cx, cz), (content.all, content.raw));
+        }
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn region_file(
+        &mut self,
+        name: &str,
+        path: &Path,
+        is_region: bool,
+        deadline: Option<std::time::Instant>,
+        near_eye: Option<[f64; 2]>,
+        external: impl FnMut(i32, i32) -> Result<Vec<u8>, String>,
+        keep: impl FnMut(i32, i32) -> bool,
+    ) {
+        let Some(coords) = parse_region_coords(name) else {
+            self.scene
+                .warn(format!("{name}: invalid region coordinates"));
+            return;
+        };
+        let mut budget = NbtBudget::new(MAX_REGION_NBT);
+        if let Err(err) = parse_region_file_filtered(
+            path,
+            coords,
+            &mut budget,
+            deadline,
+            near_eye,
+            external,
+            keep,
+            |_, _, _| true,
+            |cx, cz, content, root| self.ingest_chunk(name, is_region, cx, cz, content, root),
+        ) {
+            self.scene
+                .warn(format!("{name}: cannot read region: {err}"));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn region(
         &mut self,
         name: &str,
         is_region: bool,
         raw: Result<Vec<u8>, String>,
+        deadline: Option<std::time::Instant>,
+        near_eye: Option<[f64; 2]>,
         external: impl FnMut(i32, i32) -> Result<Vec<u8>, String>,
+        keep: impl FnMut(i32, i32) -> bool,
     ) {
         let raw = match raw {
-            // Minecraft leaves 0-byte region files where nothing was saved.
             Ok(raw) if raw.is_empty() => return,
             Ok(raw) if raw.len() >= 8192 => raw,
             Ok(_) => {
@@ -1373,52 +2318,17 @@ impl<'a> AnvilLoader<'a> {
             return;
         };
         let mut budget = NbtBudget::new(MAX_REGION_NBT);
-        parse_region(&raw, coords, &mut budget, external, |cx, cz, root| {
-            let mut root = match root {
-                Ok(root) => root,
-                Err(err) => {
-                    self.scene
-                        .warn(format!("{name}, chunk ({cx}, {cz}): {err}"));
-                    return true;
-                }
-            };
-            // Modern root-level sections start in 1.18. The renderer is tested through 1.21.1.
-            if let Some(version) = root.get("DataVersion")
-                && !version
-                    .as_i32()
-                    .is_some_and(|id| (2860..=3955).contains(&id))
-            {
-                let version = version
-                    .as_i32()
-                    .map_or_else(|| "invalid".to_owned(), |v| v.to_string());
-                self.scene.warn(format!(
-                    "{name}, chunk ({cx}, {cz}): unknown DataVersion {version}"
-                ));
-            }
-            if is_region {
-                if self.chunks_read >= MAX_SCENE_CHUNKS {
-                    self.scene.warn(format!(
-                        "{name}, chunk ({cx}, {cz}): scene chunk limit exceeded"
-                    ));
-                    return false;
-                }
-                if ingest_region_chunk(&mut self.scene, cx, cz, &mut root, self.assets) {
-                    self.chunks_read += 1;
-                }
-            } else if root
-                .get("Entities")
-                .or_else(|| root.get("entities"))
-                .and_then(NbtValue::as_list)
-                .is_none()
-            {
-                self.scene.warn(format!(
-                    "{name}, chunk ({cx}, {cz}): missing or invalid entity list"
-                ));
-            } else {
-                ingest_entity_chunk(&mut self.scene, &root, self.assets);
-            }
-            true
-        });
+        parse_region_filtered(
+            &raw,
+            coords,
+            &mut budget,
+            deadline,
+            near_eye,
+            external,
+            keep,
+            |_, _, _| true,
+            |cx, cz, content, root| self.ingest_chunk(name, is_region, cx, cz, content, root),
+        );
     }
 
     fn finish(mut self) -> Result<WorldScene, String> {
@@ -1450,11 +2360,11 @@ impl<'a> AnvilLoader<'a> {
         if let Some(assets) = self.assets {
             self.scene.apply_biome_colormaps(assets);
             // A base can cross a chunk boundary. Resolve it only after all terrain is loaded.
-            for (x, y, z) in std::mem::take(&mut self.scene.beacons) {
-                add_beam(&mut self.scene, assets, x, y, z);
-            }
+            self.scene.add_beams(assets);
         }
-        self.scene.build_overhang_index();
+        self.scene.build_overhang_index(None);
+        self.scene.refresh_all_bricks();
+        self.scene.accel = Accel::build(&self.scene.chunks);
         Ok(self.scene)
     }
 }
@@ -1613,10 +2523,17 @@ fn ingest_region_chunk(
             scene.warn(format!("chunk ({cx}, {cz}): duplicate section Y={sy}"));
             continue;
         }
-        let sky_l = sm.get_mut("SkyLight").and_then(NbtValue::take_light_array);
-        let blk_l = sm
+        let mut sky_l = sm
+            .get_mut("SkyLight")
+            .and_then(NbtValue::take_light_array)
+            .map(Nibbles::Full);
+        let mut blk_l = sm
             .get_mut("BlockLight")
-            .and_then(NbtValue::take_light_array);
+            .and_then(NbtValue::take_light_array)
+            .map(Nibbles::Full);
+        for n in [&mut sky_l, &mut blk_l].into_iter().flatten() {
+            n.compact();
+        }
         let (sky_saved, block_saved) = (sky_l.is_some() || trusted, blk_l.is_some() || trusted);
         if sky_l.is_some() || blk_l.is_some() {
             scene.has_light = true;
@@ -1702,6 +2619,8 @@ fn ingest_region_chunk(
                             block_saved,
                             biome_uniform,
                             biomes,
+                            bricks: u64::MAX,
+                            ..Default::default()
                         },
                     ));
                 }
@@ -1721,6 +2640,8 @@ fn ingest_region_chunk(
                             block_saved,
                             biome_uniform,
                             biomes,
+                            bricks: u64::MAX,
+                            ..Default::default()
                         },
                     ));
                     added_any = true;
@@ -1729,54 +2650,123 @@ fn ingest_region_chunk(
                 continue;
             }
 
-            let mut blocks = Box::new([0u16; 4096]);
-            let mut non_empty = false;
-            for (i, &pi_u16) in unpacked.iter().enumerate() {
-                let pi = pi_u16 as usize;
-                if invisible_lights[pi] > 0 {
-                    if pending_lights.len() < MAX_CHUNK_LIGHTS {
-                        let (ly, lz, lx) = ((i >> 8) & 15, (i >> 4) & 15, i & 15);
-                        pending_lights.push((
-                            cx * 16 + lx as i32,
-                            sy * 16 + ly as i32,
-                            cz * 16 + lz as i32,
-                            invisible_lights[pi],
-                        ));
-                    } else {
-                        dropped_lights += 1;
+            let any_light = has_light_block
+                || pal_ids
+                    .iter()
+                    .any(|&id| id != 0 && scene.defs[id as usize].light_level > 0);
+            let (packed, non_empty) = if pal_ids.len() <= 256 {
+                let mut cells = Box::new([0u8; 4096]);
+                let mut non_empty = false;
+                if any_light {
+                    for (i, &pi_u16) in unpacked.iter().enumerate() {
+                        let pi = pi_u16 as usize;
+                        cells[i] = pi as u8;
+                        if invisible_lights[pi] > 0 {
+                            if pending_lights.len() < MAX_CHUNK_LIGHTS {
+                                let (ly, lz, lx) = ((i >> 8) & 15, (i >> 4) & 15, i & 15);
+                                pending_lights.push((
+                                    cx * 16 + lx as i32,
+                                    sy * 16 + ly as i32,
+                                    cz * 16 + lz as i32,
+                                    invisible_lights[pi],
+                                ));
+                            } else {
+                                dropped_lights += 1;
+                            }
+                        }
+                        let id = pal_ids[pi];
+                        if id == 0 {
+                            continue;
+                        }
+                        non_empty = true;
+                        let lvl = scene.defs[id as usize].light_level;
+                        if lvl > 0 {
+                            if pending_lights.len() < MAX_CHUNK_LIGHTS {
+                                let (ly, lz, lx) = ((i >> 8) & 15, (i >> 4) & 15, i & 15);
+                                pending_lights.push((
+                                    cx * 16 + lx as i32,
+                                    sy * 16 + ly as i32,
+                                    cz * 16 + lz as i32,
+                                    lvl,
+                                ));
+                            } else {
+                                dropped_lights += 1;
+                            }
+                        }
+                    }
+                } else {
+                    let mut seen_non_air = false;
+                    for (dst, &pi_u16) in cells.iter_mut().zip(unpacked.iter()) {
+                        let pi = pi_u16 as usize;
+                        *dst = pi as u8;
+                        seen_non_air |= pal_ids[pi] != 0;
+                    }
+                    non_empty = seen_non_air;
+                }
+                (
+                    non_empty.then(|| Blocks::Narrow {
+                        palette: pal_ids.clone().into_boxed_slice(),
+                        cells,
+                    }),
+                    non_empty,
+                )
+            } else {
+                let mut blocks = Box::new([0u16; 4096]);
+                let mut non_empty = false;
+                for (i, &pi_u16) in unpacked.iter().enumerate() {
+                    let pi = pi_u16 as usize;
+                    if invisible_lights[pi] > 0 {
+                        if pending_lights.len() < MAX_CHUNK_LIGHTS {
+                            let (ly, lz, lx) = ((i >> 8) & 15, (i >> 4) & 15, i & 15);
+                            pending_lights.push((
+                                cx * 16 + lx as i32,
+                                sy * 16 + ly as i32,
+                                cz * 16 + lz as i32,
+                                invisible_lights[pi],
+                            ));
+                        } else {
+                            dropped_lights += 1;
+                        }
+                    }
+                    let id = pal_ids[pi];
+                    if id == 0 {
+                        continue;
+                    }
+                    blocks[i] = id;
+                    non_empty = true;
+                    if any_light {
+                        let lvl = scene.defs[id as usize].light_level;
+                        if lvl > 0 {
+                            if pending_lights.len() < MAX_CHUNK_LIGHTS {
+                                let (ly, lz, lx) = ((i >> 8) & 15, (i >> 4) & 15, i & 15);
+                                pending_lights.push((
+                                    cx * 16 + lx as i32,
+                                    sy * 16 + ly as i32,
+                                    cz * 16 + lz as i32,
+                                    lvl,
+                                ));
+                            } else {
+                                dropped_lights += 1;
+                            }
+                        }
                     }
                 }
-                let id = pal_ids[pi];
-                if id == 0 {
-                    continue;
-                }
-                blocks[i] = id;
-                non_empty = true;
-                let lvl = scene.defs[id as usize].light_level;
-                if lvl > 0 && pending_lights.len() < MAX_CHUNK_LIGHTS {
-                    let (ly, lz, lx) = ((i >> 8) & 15, (i >> 4) & 15, i & 15);
-                    pending_lights.push((
-                        cx * 16 + lx as i32,
-                        sy * 16 + ly as i32,
-                        cz * 16 + lz as i32,
-                        lvl,
-                    ));
-                } else if lvl > 0 {
-                    dropped_lights += 1;
-                }
-            }
+                (non_empty.then(|| Blocks::pack(blocks)), non_empty)
+            };
             if non_empty {
                 pending_sections.push((
                     sy,
                     SectionData {
                         uniform: 0,
-                        blocks: Some(blocks),
+                        blocks: packed,
                         sky_light: sky_l,
                         block_light: blk_l,
                         sky_saved,
                         block_saved,
                         biome_uniform,
                         biomes,
+                        bricks: u64::MAX,
+                        ..Default::default()
                     },
                 ));
                 added_any = true;
@@ -1793,6 +2783,8 @@ fn ingest_region_chunk(
                         block_saved,
                         biome_uniform,
                         biomes,
+                        bricks: u64::MAX,
+                        ..Default::default()
                     },
                 ));
             }
@@ -1812,8 +2804,10 @@ fn ingest_region_chunk(
         ch.lights.extend(pending_lights);
     }
     ingest_block_entities(scene, cx, cz, root, assets);
-    if let Some(assets) = assets {
-        ingest_track_curves(scene, root, assets);
+    if let Some(assets) = assets
+        && ingest_track_curves(scene, root, assets)
+    {
+        scene.curve_chunks.insert((cx, cz));
     }
     ingest_signs(scene, root, assets);
     ingest_entity_chunk(scene, root, assets);
@@ -1821,12 +2815,15 @@ fn ingest_region_chunk(
 }
 
 /// Blockfield Decor static track curves (`fabric:attachments`), see [`crate::track_curves`].
+/// Bakes the chunk's curves; true when the chunk holds any.
 fn ingest_track_curves(
     scene: &mut WorldScene,
     root: &FxHashMap<String, NbtValue>,
     assets: &AssetPack,
-) {
-    for curve in crate::track_curves::parse_chunk(root) {
+) -> bool {
+    let curves = crate::track_curves::parse_chunk(root);
+    let any = !curves.is_empty();
+    for curve in curves {
         if !scene.track_curves_seen.insert(curve.key()) {
             continue;
         }
@@ -1868,6 +2865,7 @@ fn ingest_track_curves(
             }
         }
     }
+    any
 }
 
 fn ingest_block_entities(
@@ -2197,6 +3195,7 @@ fn ingest_signs(
                 tris: Vec::new(),
                 invisible: false,
                 full_opaque: false,
+                occludes: false,
                 is_full_cube: false,
                 transparent: true,
                 is_water: false,
@@ -2852,6 +3851,7 @@ fn push_display(
         tail,
         see_through,
         item_tint,
+        origin: scene.origin,
     };
     if see_through {
         scene.overlays.push(de);
@@ -3034,6 +4034,7 @@ fn bake_text_display(
             tris: Vec::new(),
             invisible: false,
             full_opaque: false,
+            occludes: false,
             is_full_cube: false,
             transparent: true,
             is_water: false,
@@ -3147,6 +4148,7 @@ struct CacheKey {
 
 struct CacheEntry {
     key: CacheKey,
+    map_id: String,
     scene: Arc<WorldScene>,
     bytes: u64,
     last_used: Instant,
@@ -3173,6 +4175,709 @@ pub struct CacheStats {
 /// an idle TTL refreshed on every hit, and a short negative cache so a failed
 /// load is not retried (re-read from disk) until the negative TTL lapses.
 /// A second shot of the same map is served from memory without touching the disk.
+/// Most chunks one incremental reload re-reads; past it a full load is
+/// about as fast and simpler.
+const MAX_INCREMENTAL_CHUNKS: usize = 512;
+
+/// Most chunks a scene loaded around cameras grows to before the next
+/// camera far from them reloads only its own surroundings: about four
+/// default render distances, so memory stays bounded on large maps.
+const MAX_LAZY_CHUNKS: usize = 1024;
+
+type ChunkRoot = Result<FxHashMap<String, NbtValue>, String>;
+
+type ChunkRead = Vec<((i32, i32), ContentId, ChunkRoot)>;
+
+/// ` (sections 12, entity chunks 3)`: changed chunks per drawn tag, for
+/// the reason of a full reload.
+fn changed_tags(diff: &FxHashMap<&'static str, usize>) -> String {
+    if diff.is_empty() {
+        return String::new();
+    }
+    let mut parts: Vec<_> = diff.iter().map(|(k, v)| (*k, *v)).collect();
+    parts.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    let parts: Vec<String> = parts.iter().map(|(k, v)| format!("{k} {v}")).collect();
+    format!(" ({})", parts.join(", "))
+}
+
+impl WorldScene {
+    /// Chunks `need` asks for that this scene does not hold yet; `None`
+    /// asks for the whole package.
+    fn missing(&self, need: Option<&Need>) -> FxHashSet<(i32, i32)> {
+        let Some(area) = &self.area else {
+            return FxHashSet::default();
+        };
+        let wanted = match need {
+            Some(need) => need.wanted(&self.present, self.extent),
+            None => self.present.clone(),
+        };
+        wanted.into_iter().filter(|k| !area.contains(k)).collect()
+    }
+
+    /// Whether chunks `need` reaches are not read yet.
+    pub(crate) fn has_missing(&self, need: &Need) -> bool {
+        !self.missing(Some(need)).is_empty()
+    }
+
+    /// Chunks covered once `missing` is added.
+    fn area_len(&self) -> usize {
+        self.area.as_ref().map_or(self.chunks.len(), FxHashSet::len)
+    }
+
+    /// Horizontal block extent `[min_x, max_x, min_z, max_z]` of the whole
+    /// package, also when only part of it is loaded.
+    pub(crate) fn horizontal_extent(&self) -> Option<[i32; 4]> {
+        self.extent.or_else(|| {
+            self.has_data
+                .then_some([self.min_x, self.max_x, self.min_z, self.max_z])
+        })
+    }
+
+    /// Reads the `missing` chunks of the package at `zip_path` into this
+    /// scene. `Err` leaves the scene untouched.
+    fn extend(
+        &mut self,
+        zip_path: &Path,
+        assets: Option<&AssetPack>,
+        missing: &FxHashSet<(i32, i32)>,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<usize, String> {
+        if zip_path.is_dir() {
+            let mut files = dir_regions(zip_path);
+            if let Some(need_eyes) = missing.iter().next() {
+                let eye = [[f64::from(need_eyes.0 * 16), f64::from(need_eyes.1 * 16)]];
+                sort_regions_by_need(&mut files, &eye);
+            }
+            let stamps = dir_stamps(&files);
+            let regions: FxHashSet<(i32, i32)> = missing.iter().copied().map(region_of).collect();
+            let mut processed_names: Vec<String> = Vec::new();
+            let mut region: ChunkRead = Vec::new();
+            let mut entities: ChunkRead = Vec::new();
+            let mut processed = false;
+            for (name, path, is_region) in files {
+                if processed && deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                    break;
+                }
+                let Some(coords) = parse_region_coords(&name) else {
+                    continue;
+                };
+                if !regions.contains(&coords) {
+                    continue;
+                }
+                processed = true;
+                processed_names.push(name.clone());
+                let sub = path.parent().unwrap_or(zip_path);
+                let external = |cx, cz| {
+                    read_file_limited(&sub.join(format!("c.{cx}.{cz}.mcc")), MAX_EXTERNAL_BYTES)
+                };
+                let out = if is_region {
+                    &mut region
+                } else {
+                    &mut entities
+                };
+                let mut budget = NbtBudget::new(MAX_REGION_NBT);
+                parse_region_file_filtered(
+                    &path,
+                    coords,
+                    &mut budget,
+                    deadline,
+                    None,
+                    external,
+                    |cx, cz| missing.contains(&(cx, cz)),
+                    |_, _, _| true,
+                    |cx, cz, hash, root| {
+                        out.push(((cx, cz), hash, root));
+                        true
+                    },
+                )
+                .map_err(|err| format!("{name}: {err}"))?;
+            }
+            let region_keys: FxHashSet<(i32, i32)> = region.iter().map(|(k, _, _)| *k).collect();
+            let entity_keys: FxHashSet<(i32, i32)> = entities.iter().map(|(k, _, _)| *k).collect();
+            let read = region_keys.len() + entity_keys.len();
+            self.apply_chunks(region, entities, &region_keys, &entity_keys, &[], assets);
+            for name in processed_names {
+                if let Some(stamp) = stamps.get(&name) {
+                    self.dir_files.insert(name, *stamp);
+                }
+            }
+            if let Some(area) = &mut self.area {
+                area.extend(
+                    region_keys
+                        .iter()
+                        .copied()
+                        .chain(entity_keys.iter().copied()),
+                );
+            }
+            return Ok(read);
+        }
+        let file = File::open(zip_path).map_err(|e| e.to_string())?;
+        let mut archive = ZipArchive::new(file).map_err(|e| e.to_string())?;
+        let names = package_regions(&mut archive);
+        let regions: FxHashSet<(i32, i32)> = missing.iter().copied().map(region_of).collect();
+        let mut region: ChunkRead = Vec::new();
+        let mut entities: ChunkRead = Vec::new();
+        for (name, idx) in names {
+            let Some(coords) = parse_region_coords(&name) else {
+                continue;
+            };
+            if !regions.contains(&coords) {
+                continue;
+            }
+            let raw = archive
+                .by_index(idx)
+                .map_err(|e| e.to_string())
+                .and_then(|f| read_limited(f, MAX_REGION_BYTES))?;
+            if raw.is_empty() {
+                continue;
+            }
+            if raw.len() < 8192 {
+                return Err(format!("{name}: truncated region header"));
+            }
+            let (prefix, _) = name.rsplit_once('/').expect("region path has a directory");
+            let external = |cx, cz| {
+                let path = format!("{prefix}/c.{cx}.{cz}.mcc");
+                archive
+                    .by_name(&path)
+                    .map_err(|err| format!("{path}: {err}"))
+                    .and_then(|f| read_limited(f, MAX_EXTERNAL_BYTES))
+            };
+            let out = if is_region_path(&name) {
+                &mut region
+            } else {
+                &mut entities
+            };
+            let mut budget = NbtBudget::new(MAX_REGION_NBT);
+            parse_region_filtered(
+                &raw,
+                coords,
+                &mut budget,
+                deadline,
+                None,
+                external,
+                |cx, cz| missing.contains(&(cx, cz)),
+                |_, _, _| true,
+                |cx, cz, hash, root| {
+                    out.push(((cx, cz), hash, root));
+                    true
+                },
+            );
+        }
+        let region_keys: FxHashSet<(i32, i32)> = region.iter().map(|(k, _, _)| *k).collect();
+        let entity_keys: FxHashSet<(i32, i32)> = entities.iter().map(|(k, _, _)| *k).collect();
+        let read = region_keys.len() + entity_keys.len();
+        self.apply_chunks(region, entities, &region_keys, &entity_keys, &[], assets);
+        if let Some(area) = &mut self.area {
+            area.extend(missing.iter().copied());
+        }
+        Ok(read)
+    }
+
+    /// Re-reads only the chunks of the package at `zip_path` whose content
+    /// differs from this scene's, in place, within the scene's area. `Err`
+    /// leaves the scene untouched and asks for a full load.
+    fn reload_changed(
+        &mut self,
+        zip_path: &Path,
+        assets: Option<&AssetPack>,
+    ) -> Result<usize, String> {
+        if zip_path.is_dir() {
+            return self.reload_changed_dir(zip_path, assets);
+        }
+        let file = File::open(zip_path).map_err(|e| e.to_string())?;
+        let mut archive = ZipArchive::new(file).map_err(|e| e.to_string())?;
+        let names = package_regions(&mut archive);
+        let index = self
+            .area
+            .is_some()
+            .then(|| package_index(&mut archive, &names));
+        let area = self.area.as_ref();
+        let regions: Option<FxHashSet<(i32, i32)>> =
+            area.map(|a| a.iter().copied().map(region_of).collect());
+        // Phase 1: hash every stored chunk, decode only the changed ones.
+        let mut seen_region = FxHashSet::default();
+        let mut seen_entities = FxHashSet::default();
+        let mut region: ChunkRead = Vec::new();
+        let mut entities: ChunkRead = Vec::new();
+        let mut over = false;
+        let mut diff: FxHashMap<&'static str, usize> = FxHashMap::default();
+        // Re-serialized chunks: new stored bytes, the same content.
+        let mut rebytes: Vec<(bool, (i32, i32), u64)> = Vec::new();
+        for (name, idx) in names {
+            let is_region = is_region_path(&name);
+            let coords = parse_region_coords(&name).ok_or("invalid region coordinates")?;
+            if regions.as_ref().is_some_and(|r| !r.contains(&coords)) {
+                continue;
+            }
+            let raw = archive
+                .by_index(idx)
+                .map_err(|e| e.to_string())
+                .and_then(|f| read_limited(f, MAX_REGION_BYTES))?;
+            if raw.is_empty() {
+                continue;
+            }
+            if raw.len() < 8192 {
+                return Err(format!("{name}: truncated region header"));
+            }
+            let (prefix, _) = name.rsplit_once('/').expect("region path has a directory");
+            let external = |cx, cz| {
+                let path = format!("{prefix}/c.{cx}.{cz}.mcc");
+                archive
+                    .by_name(&path)
+                    .map_err(|err| format!("{path}: {err}"))
+                    .and_then(|f| read_limited(f, MAX_EXTERNAL_BYTES))
+            };
+            let (seen, out) = if is_region {
+                (&mut seen_region, &mut region)
+            } else {
+                (&mut seen_entities, &mut entities)
+            };
+            let chunks = &self.chunks;
+            let entity_content = &self.entity_content;
+            let mut budget = NbtBudget::new(MAX_REGION_NBT);
+            parse_region_filtered(
+                &raw,
+                coords,
+                &mut budget,
+                None,
+                None,
+                external,
+                |cx, cz| area.is_none_or(|a| a.contains(&(cx, cz))),
+                |cx, cz, check| {
+                    seen.insert((cx, cz));
+                    let id = match check {
+                        // Bytes a save did not rewrite hold the same content.
+                        Check::Raw(raw) => {
+                            let old = if is_region {
+                                chunks.get(&(cx, cz)).map_or(0, |c| c.content_raw)
+                            } else {
+                                entity_content.get(&(cx, cz)).map_or(0, |e| e.1)
+                            };
+                            return old != raw;
+                        }
+                        Check::Content(id) => id,
+                    };
+                    if is_region {
+                        let old = chunks.get(&(cx, cz));
+                        let changed = old.map_or(0, |c| c.content) != id.all;
+                        if !changed {
+                            rebytes.push((true, (cx, cz), id.raw));
+                        } else {
+                            let tags = old.map_or([0; 5], |c| c.content_tags);
+                            let old = ContentId {
+                                tags,
+                                ..ContentId::default()
+                            };
+                            for name in id.differing(&old) {
+                                *diff.entry(name).or_default() += 1;
+                            }
+                        }
+                        changed
+                    } else {
+                        // A save writes empty entity chunks the package lacked.
+                        let changed =
+                            entity_content.get(&(cx, cz)).map_or(EMPTY_CONTENT, |e| e.0) != id.all;
+                        if !changed {
+                            rebytes.push((false, (cx, cz), id.raw));
+                        } else {
+                            *diff.entry("entity chunks").or_default() += 1;
+                        }
+                        changed
+                    }
+                },
+                |cx, cz, hash, root| {
+                    out.push(((cx, cz), hash, root));
+                    over |= out.len() > MAX_INCREMENTAL_CHUNKS;
+                    !over
+                },
+            );
+            if over {
+                return Err(format!(
+                    "over {MAX_INCREMENTAL_CHUNKS} changed chunks{}",
+                    changed_tags(&diff)
+                ));
+            }
+        }
+        for (is_region, key, raw) in rebytes {
+            if is_region {
+                if let Some(ch) = self.chunks.get_mut(&key) {
+                    ch.content_raw = raw;
+                }
+            } else if let Some(e) = self.entity_content.get_mut(&key) {
+                e.1 = raw;
+            }
+        }
+        let gone_region: Vec<(i32, i32)> = self
+            .chunks
+            .iter()
+            .filter(|(k, c)| c.content != 0 && !seen_region.contains(*k))
+            .map(|(k, _)| *k)
+            .collect();
+        let gone_entities: Vec<(i32, i32)> = self
+            .entity_content
+            .keys()
+            .filter(|k| !seen_entities.contains(*k))
+            .copied()
+            .collect();
+        let region_keys: FxHashSet<(i32, i32)> = region
+            .iter()
+            .map(|(k, _, _)| *k)
+            .chain(gone_region.iter().copied())
+            .collect();
+        let entity_keys: FxHashSet<(i32, i32)> = entities
+            .iter()
+            .map(|(k, _, _)| *k)
+            .chain(gone_entities.iter().copied())
+            .collect();
+        if region_keys.len() + entity_keys.len() > MAX_INCREMENTAL_CHUNKS {
+            return Err(format!(
+                "{} changed chunks (limit {MAX_INCREMENTAL_CHUNKS}){}",
+                region_keys.len() + entity_keys.len(),
+                changed_tags(&diff)
+            ));
+        }
+        // Curves are deduplicated across the chunks they cross.
+        if region_keys.iter().any(|k| self.curve_chunks.contains(k))
+            || region.iter().any(|(_, _, root)| {
+                root.as_ref()
+                    .is_ok_and(|r| !crate::track_curves::parse_chunk(r).is_empty())
+            })
+        {
+            return Err("changed chunks hold track curves".into());
+        }
+
+        // Phase 2: swap the changed chunks in place; nothing fails from here.
+        if let Some((present, extent)) = index {
+            self.present = present;
+            self.extent = extent;
+        }
+        let changed = region_keys.len() + entity_keys.len();
+        if changed == 0 {
+            return Ok(0);
+        }
+        self.apply_chunks(
+            region,
+            entities,
+            &region_keys,
+            &entity_keys,
+            &gone_entities,
+            assets,
+        );
+        Ok(changed)
+    }
+
+    /// Incremental reload of an extracted directory package (same content
+    /// identity and in-place chunk replacement as the ZIP path).
+    fn reload_changed_dir(
+        &mut self,
+        dir: &Path,
+        assets: Option<&AssetPack>,
+    ) -> Result<usize, String> {
+        let files = dir_regions(dir);
+        let stamps = dir_stamps(&files);
+        let index = self.area.is_some().then(|| dir_package_index(&files));
+        let area = self.area.as_ref();
+        let regions: Option<FxHashSet<(i32, i32)>> =
+            area.map(|a| a.iter().copied().map(region_of).collect());
+        let mut seen_region = FxHashSet::default();
+        let mut seen_entities = FxHashSet::default();
+        let mut region: ChunkRead = Vec::new();
+        let mut entities: ChunkRead = Vec::new();
+        let mut over = false;
+        let mut diff: FxHashMap<&'static str, usize> = FxHashMap::default();
+        let mut rebytes: Vec<(bool, (i32, i32), u64)> = Vec::new();
+        let mut skipped_regions: FxHashSet<(i32, i32)> = FxHashSet::default();
+        let mut skipped_entities: FxHashSet<(i32, i32)> = FxHashSet::default();
+        for (name, path, is_region) in files {
+            let coords = parse_region_coords(&name).ok_or("invalid region coordinates")?;
+            if regions.as_ref().is_some_and(|r| !r.contains(&coords)) {
+                continue;
+            }
+            if self.dir_files.get(&name) == stamps.get(&name) {
+                let seen = if is_region {
+                    &mut skipped_regions
+                } else {
+                    &mut skipped_entities
+                };
+                seen.insert(coords);
+                continue;
+            }
+            let sub = path.parent().unwrap_or(dir);
+            let external = |cx, cz| {
+                read_file_limited(&sub.join(format!("c.{cx}.{cz}.mcc")), MAX_EXTERNAL_BYTES)
+            };
+            let (seen, out) = if is_region {
+                (&mut seen_region, &mut region)
+            } else {
+                (&mut seen_entities, &mut entities)
+            };
+            let chunks = &self.chunks;
+            let entity_content = &self.entity_content;
+            let mut budget = NbtBudget::new(MAX_REGION_NBT);
+            parse_region_file_filtered(
+                &path,
+                coords,
+                &mut budget,
+                None,
+                None,
+                external,
+                |cx, cz| area.is_none_or(|a| a.contains(&(cx, cz))),
+                |cx, cz, check| {
+                    seen.insert((cx, cz));
+                    let id = match check {
+                        Check::Raw(raw) => {
+                            let old = if is_region {
+                                chunks.get(&(cx, cz)).map_or(0, |c| c.content_raw)
+                            } else {
+                                entity_content.get(&(cx, cz)).map_or(0, |e| e.1)
+                            };
+                            return old != raw;
+                        }
+                        Check::Content(id) => id,
+                    };
+                    if is_region {
+                        let old = chunks.get(&(cx, cz));
+                        let changed = old.map_or(0, |c| c.content) != id.all;
+                        if !changed {
+                            rebytes.push((true, (cx, cz), id.raw));
+                        } else {
+                            let tags = old.map_or([0; 5], |c| c.content_tags);
+                            let old = ContentId {
+                                tags,
+                                ..ContentId::default()
+                            };
+                            for name in id.differing(&old) {
+                                *diff.entry(name).or_default() += 1;
+                            }
+                        }
+                        changed
+                    } else {
+                        let changed =
+                            entity_content.get(&(cx, cz)).map_or(EMPTY_CONTENT, |e| e.0) != id.all;
+                        if !changed {
+                            rebytes.push((false, (cx, cz), id.raw));
+                        } else {
+                            *diff.entry("entity chunks").or_default() += 1;
+                        }
+                        changed
+                    }
+                },
+                |cx, cz, hash, root| {
+                    out.push(((cx, cz), hash, root));
+                    over |= out.len() > MAX_INCREMENTAL_CHUNKS;
+                    !over
+                },
+            )
+            .map_err(|err| format!("{name}: {err}"))?;
+            if over {
+                return Err(format!(
+                    "over {MAX_INCREMENTAL_CHUNKS} changed chunks{}",
+                    changed_tags(&diff)
+                ));
+            }
+        }
+        for (is_region, key, raw) in rebytes {
+            if is_region {
+                if let Some(ch) = self.chunks.get_mut(&key) {
+                    ch.content_raw = raw;
+                }
+            } else if let Some(e) = self.entity_content.get_mut(&key) {
+                e.1 = raw;
+            }
+        }
+        let gone_region: Vec<(i32, i32)> = self
+            .chunks
+            .iter()
+            .filter(|(k, c)| {
+                c.content != 0
+                    && !seen_region.contains(*k)
+                    && !skipped_regions.contains(&region_of(**k))
+            })
+            .map(|(k, _)| *k)
+            .collect();
+        let gone_entities: Vec<(i32, i32)> = self
+            .entity_content
+            .keys()
+            .filter(|k| !seen_entities.contains(*k) && !skipped_entities.contains(&region_of(**k)))
+            .copied()
+            .collect();
+        let region_keys: FxHashSet<(i32, i32)> = region
+            .iter()
+            .map(|(k, _, _)| *k)
+            .chain(gone_region.iter().copied())
+            .collect();
+        let entity_keys: FxHashSet<(i32, i32)> = entities
+            .iter()
+            .map(|(k, _, _)| *k)
+            .chain(gone_entities.iter().copied())
+            .collect();
+        if region_keys.len() + entity_keys.len() > MAX_INCREMENTAL_CHUNKS {
+            return Err(format!(
+                "{} changed chunks (limit {MAX_INCREMENTAL_CHUNKS}){}",
+                region_keys.len() + entity_keys.len(),
+                changed_tags(&diff)
+            ));
+        }
+        if region_keys.iter().any(|k| self.curve_chunks.contains(k))
+            || region.iter().any(|(_, _, root)| {
+                root.as_ref()
+                    .is_ok_and(|r| !crate::track_curves::parse_chunk(r).is_empty())
+            })
+        {
+            return Err("changed chunks hold track curves".into());
+        }
+        if let Some((present, extent)) = index {
+            self.present = present;
+            self.extent = extent;
+        }
+        let changed = region_keys.len() + entity_keys.len();
+        if changed == 0 {
+            return Ok(0);
+        }
+        self.apply_chunks(
+            region,
+            entities,
+            &region_keys,
+            &entity_keys,
+            &gone_entities,
+            assets,
+        );
+        self.dir_files = stamps;
+        Ok(changed)
+    }
+
+    /// Replaces the `region_keys` and `entity_keys` chunks with the decoded
+    /// `region` and `entities` (a key without data empties the chunk), then
+    /// relights and reindexes around them.
+    fn apply_chunks(
+        &mut self,
+        region: ChunkRead,
+        entities: ChunkRead,
+        region_keys: &FxHashSet<(i32, i32)>,
+        entity_keys: &FxHashSet<(i32, i32)>,
+        gone_entities: &[(i32, i32)],
+        assets: Option<&AssetPack>,
+    ) {
+        if region_keys.is_empty() && entity_keys.is_empty() {
+            return;
+        }
+        let stale = |o: Origin| match o {
+            Origin::Region(x, z) => region_keys.contains(&(x, z)),
+            Origin::Entities(x, z) => entity_keys.contains(&(x, z)),
+            Origin::Beam => !region_keys.is_empty(),
+            Origin::None => false,
+        };
+        for ch in self.chunks.values_mut() {
+            ch.displays.retain(|d| !stale(d.origin));
+        }
+        self.overlays.retain(|d| !stale(d.origin));
+        for key in region_keys {
+            if let Some(ch) = self.chunks.get_mut(key) {
+                ch.sections.clear();
+                ch.lights.clear();
+                ch.replaced_blocks.clear();
+                ch.content = 0;
+                ch.content_tags = [0; 5];
+                ch.content_raw = 0;
+            }
+        }
+        if !region_keys.is_empty() {
+            self.beacons
+                .retain(|&(x, _, z)| !region_keys.contains(&(floor_div16(x), floor_div16(z))));
+        }
+        for ((cx, cz), hash, root) in region {
+            match root {
+                Ok(mut root) => {
+                    self.origin = Origin::Region(cx, cz);
+                    ingest_region_chunk(self, cx, cz, &mut root, assets);
+                    self.origin = Origin::None;
+                }
+                Err(err) => self.warn(format!("chunk ({cx}, {cz}): {err}")),
+            }
+            let ch = self.chunks.entry((cx, cz)).or_default();
+            ch.content = hash.all;
+            ch.content_tags = hash.tags;
+            ch.content_raw = hash.raw;
+        }
+        for key in gone_entities {
+            self.entity_content.remove(key);
+        }
+        for ((cx, cz), hash, root) in entities {
+            match root {
+                Ok(root) => {
+                    self.origin = Origin::Entities(cx, cz);
+                    ingest_entity_chunk(self, &root, assets);
+                    self.origin = Origin::None;
+                }
+                Err(err) => self.warn(format!("entity chunk ({cx}, {cz}): {err}")),
+            }
+            self.entity_content.insert((cx, cz), (hash.all, hash.raw));
+        }
+        // Protruding geometry and computed light reach one chunk around.
+        let near: FxHashSet<(i32, i32)> = region_keys
+            .iter()
+            .flat_map(|&(x, z)| {
+                (-1..=1).flat_map(move |dx| (-1..=1).map(move |dz| (x + dx, z + dz)))
+            })
+            .collect();
+        for key in region_keys {
+            if let Some(ch) = self.chunks.get_mut(key) {
+                ch.max_section_y = ch.sections.keys().copied().max().unwrap_or(i32::MIN);
+            }
+        }
+        for key in &near {
+            let Some(ch) = self.chunks.get_mut(key) else {
+                continue;
+            };
+            for sec in ch.sections.values_mut() {
+                if sec.sky_computed {
+                    (sec.sky_light, sec.sky_saved, sec.sky_computed) = (None, false, false);
+                }
+                if sec.block_computed {
+                    (sec.block_light, sec.block_saved, sec.block_computed) = (None, false, false);
+                }
+            }
+        }
+        if self.needs_light() {
+            self.compute_lighting();
+        }
+        self.has_light |= self.has_data;
+        if let Ok(mut cache) = self.tint_cache.write() {
+            cache.clear();
+        }
+        if let Some(assets) = assets {
+            self.apply_biome_colormaps(assets);
+            if !region_keys.is_empty() {
+                self.add_beams(assets);
+            }
+        }
+        self.display_references = self.overlays.len()
+            + self
+                .chunks
+                .values()
+                .map(|c| c.displays.len())
+                .sum::<usize>();
+        self.overhang_index.retain(|_, refs| {
+            refs.retain(|&(x, _, z)| !region_keys.contains(&(floor_div16(x), floor_div16(z))));
+            !refs.is_empty()
+        });
+        self.build_overhang_index(Some(region_keys));
+        self.refresh_bricks_of(Some(&near));
+        self.accel = Accel::build(&self.chunks);
+    }
+}
+
+/// How [`SceneCache::get_for_map`] produced a scene.
+#[derive(Debug, Clone)]
+pub struct SceneSource {
+    /// `hit`, `incremental` or `full`.
+    pub kind: &'static str,
+    /// Chunks re-read by an incremental load.
+    pub changed: Option<usize>,
+    /// Why a cached scene of the same map could not be updated in place.
+    pub fallback: Option<String>,
+}
+
 pub struct SceneCache {
     entries: Mutex<Vec<CacheEntry>>,
     negative: Mutex<Vec<NegativeEntry>>,
@@ -3230,6 +4935,48 @@ impl SceneCache {
     }
 
     pub fn get(&self, path: &Path, assets: Option<&AssetPack>) -> Result<Arc<WorldScene>, String> {
+        self.get_for_map(path, "", assets, None)
+            .map(|(scene, _)| scene)
+    }
+
+    /// Like [`SceneCache::get`], and says how the scene was obtained.
+    /// `need` limits a zip package to the chunks around its cameras; a
+    /// cached scene missing some of them reads them in place.
+    pub fn get_for_map(
+        &self,
+        path: &Path,
+        map_id: &str,
+        assets: Option<&AssetPack>,
+        need: Option<&Need>,
+    ) -> Result<(Arc<WorldScene>, SceneSource), String> {
+        self.get_for_map_before(path, map_id, assets, need, None)
+    }
+
+    /// Like [`SceneCache::get_for_map`]; a directory package stops reading
+    /// regions once `deadline` passes and leaves the rest for the next shot.
+    pub fn get_for_map_before(
+        &self,
+        path: &Path,
+        map_id: &str,
+        assets: Option<&AssetPack>,
+        need: Option<&Need>,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<(Arc<WorldScene>, SceneSource), String> {
+        let mut full = SceneSource {
+            kind: "full",
+            changed: None,
+            fallback: None,
+        };
+        let hit = SceneSource {
+            kind: "hit",
+            changed: None,
+            fallback: None,
+        };
+        let extended = |changed| SceneSource {
+            kind: "extended",
+            changed: Some(changed),
+            fallback: None,
+        };
         let abs = std::fs::canonicalize(path)
             .map_err(|e| format!("package path {}: {e}", path.display()))?;
         let meta =
@@ -3247,12 +4994,34 @@ impl SceneCache {
             if now.duration_since(guard[pos].last_used) <= self.ttl {
                 let mut entry = guard.remove(pos);
                 entry.last_used = now;
-                let scene = entry.scene.clone();
-                guard.push(entry);
-                self.hits.fetch_add(1, Ordering::Relaxed);
-                return Ok(scene);
+                let missing = entry.scene.missing(need);
+                if missing.is_empty() {
+                    let scene = entry.scene.clone();
+                    guard.push(entry);
+                    self.hits.fetch_add(1, Ordering::Relaxed);
+                    return Ok((scene, hit));
+                }
+                drop(guard);
+                let grown = entry.scene.area_len() + missing.len();
+                if grown <= MAX_LAZY_CHUNKS || need.is_none() {
+                    match Arc::try_unwrap(entry.scene) {
+                        Ok(mut scene) => match scene.extend(&abs, assets, &missing, deadline) {
+                            Ok(read) => {
+                                self.hits.fetch_add(1, Ordering::Relaxed);
+                                let scene = Arc::new(scene);
+                                self.insert(key.clone(), map_id, scene.clone());
+                                return Ok((scene, extended(read)));
+                            }
+                            Err(reason) => full.fallback = Some(reason),
+                        },
+                        Err(scene) => self.put_back(entry.key, entry.map_id, scene),
+                    }
+                }
+                // Too far from the chunks held, or held elsewhere: load
+                // only what these cameras need.
+            } else {
+                guard.remove(pos);
             }
-            guard.remove(pos);
         }
 
         if let Ok(mut guard) = self.negative.lock()
@@ -3266,30 +5035,37 @@ impl SceneCache {
         self.misses.fetch_add(1, Ordering::Relaxed);
 
         self.load_attempts.fetch_add(1, Ordering::Relaxed);
-        match load_world(&abs, assets) {
-            Ok(scene) => {
-                let scene = Arc::new(scene);
-                if let Ok(mut guard) = self.entries.lock() {
-                    let bytes = scene.estimated_bytes();
-                    if let Some(pos) = guard.iter().position(|e| e.key == key) {
-                        guard.remove(pos);
-                    }
-                    guard.push(CacheEntry {
-                        key,
-                        scene: scene.clone(),
-                        bytes,
-                        last_used: Instant::now(),
-                    });
-                    // LRU eviction: drop the oldest while over budget or over the
-                    // world cap, always keeping the just-loaded world.
-                    while (guard.iter().map(|e| e.bytes).sum::<u64>() > self.max_bytes
-                        || guard.len() > MAX_CACHE_WORLDS)
-                        && guard.len() > 1
-                    {
-                        guard.remove(0);
+        match self.reload_previous(&abs, map_id, assets) {
+            Ok(Some((mut scene, mut changed))) => 'reloaded: {
+                let missing = scene.missing(need);
+                if !missing.is_empty() {
+                    match scene.extend(&abs, assets, &missing, deadline) {
+                        Ok(read) => changed += read,
+                        Err(reason) => {
+                            full.fallback = Some(reason);
+                            break 'reloaded;
+                        }
                     }
                 }
-                Ok(scene)
+                let scene = Arc::new(scene);
+                self.insert(key, map_id, scene.clone());
+                return Ok((
+                    scene,
+                    SceneSource {
+                        kind: "incremental",
+                        changed: Some(changed),
+                        fallback: None,
+                    },
+                ));
+            }
+            Ok(None) => {}
+            Err(reason) => full.fallback = Some(reason),
+        }
+        match load_world_for_before(&abs, assets, need, deadline) {
+            Ok(scene) => {
+                let scene = Arc::new(scene);
+                self.insert(key, map_id, scene.clone());
+                Ok((scene, full))
             }
             Err(err) => {
                 if let Ok(mut guard) = self.negative.lock() {
@@ -3304,6 +5080,86 @@ impl SceneCache {
                 }
                 Err(err)
             }
+        }
+    }
+
+    /// The newest cached scene of `map_id`, updated in place to the package
+    /// at `abs`. Only a scene nobody else holds can change in place; it
+    /// leaves the cache under its old key either way.
+    fn reload_previous(
+        &self,
+        abs: &Path,
+        map_id: &str,
+        assets: Option<&AssetPack>,
+    ) -> Result<Option<(WorldScene, usize)>, String> {
+        if map_id.is_empty() {
+            return Ok(None);
+        }
+        let entry = {
+            let Ok(mut guard) = self.entries.lock() else {
+                return Ok(None);
+            };
+            let Some(pos) = guard.iter().rposition(|e| e.map_id == map_id) else {
+                return Ok(None);
+            };
+            if Arc::strong_count(&guard[pos].scene) != 1 {
+                return Err("previous scene still in use".into());
+            }
+            guard.remove(pos)
+        };
+        let mut scene = match Arc::try_unwrap(entry.scene) {
+            Ok(scene) => scene,
+            Err(scene) => {
+                self.put_back(entry.key, entry.map_id, scene);
+                return Err("previous scene still in use".into());
+            }
+        };
+        // On failure the old scene is dropped, not kept: a newer package of
+        // the same map supersedes it, and two resident copies of one map
+        // would double the worker's memory.
+        scene
+            .reload_changed(abs, assets)
+            .map(|changed| Some((scene, changed)))
+    }
+
+    fn put_back(&self, key: CacheKey, map_id: String, scene: Arc<WorldScene>) {
+        if let Ok(mut guard) = self.entries.lock() {
+            let bytes = scene.estimated_bytes();
+            guard.insert(
+                0,
+                CacheEntry {
+                    key,
+                    map_id,
+                    scene,
+                    bytes,
+                    last_used: Instant::now(),
+                },
+            );
+        }
+    }
+
+    fn insert(&self, key: CacheKey, map_id: &str, scene: Arc<WorldScene>) {
+        let Ok(mut guard) = self.entries.lock() else {
+            return;
+        };
+        let bytes = scene.estimated_bytes();
+        if let Some(pos) = guard.iter().position(|e| e.key == key) {
+            guard.remove(pos);
+        }
+        guard.push(CacheEntry {
+            key,
+            map_id: map_id.to_owned(),
+            scene,
+            bytes,
+            last_used: Instant::now(),
+        });
+        // LRU eviction: drop the oldest while over budget or over the
+        // world cap, always keeping the just-loaded world.
+        while (guard.iter().map(|e| e.bytes).sum::<u64>() > self.max_bytes
+            || guard.len() > MAX_CACHE_WORLDS)
+            && guard.len() > 1
+        {
+            guard.remove(0);
         }
     }
 }
