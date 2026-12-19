@@ -1154,6 +1154,8 @@ fn block_cull_mask(
     };
     if let Some(dirs) = model.map(|m| m.cullface_dirs).filter(|&d| d != 0) {
         mask |= opaque_neighbor_mask(w, vx, vy, vz, dirs) << 6;
+    } else if model.is_none() {
+        mask |= opaque_neighbor_mask(w, vx, vy, vz, 63) << 6;
     }
     mask
 }
@@ -2186,6 +2188,95 @@ fn shade_hit(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+fn smooth_minecraft_light_corners(
+    w: &WorldScene,
+    lut: &[[Rgb; 16]; 16],
+    vx: i32,
+    vy: i32,
+    vz: i32,
+    nx: i32,
+    ny: i32,
+    nz: i32,
+) -> [Rgb; 4] {
+    let (px, py, pz) = (vx + nx, vy + ny, vz + nz);
+    let (t1x, t1y, t1z, t2x, t2y, t2z) = if ny != 0 {
+        (1, 0, 0, 0, 0, -1)
+    } else if nx != 0 {
+        (0, 0, 1, 0, 1, 0)
+    } else {
+        (1, 0, 0, 0, 1, 0)
+    };
+
+    let (base_sky, base_blk, _) = w.light_at(px, py, pz);
+    const AO_CURVE: [f32; 4] = [1.00, 0.80, 0.60, 0.40];
+
+    let sample_edge = |dx: i32, dy: i32, dz: i32| -> (bool, u8, u8, bool) {
+        let (x, y, z) = (px + dx, py + dy, pz + dz);
+        let opaque = w.is_opaque(x, y, z);
+        if opaque {
+            (true, 0, 0, false)
+        } else {
+            let (sk, bl, ok) = w.light_at(x, y, z);
+            (false, sk, bl, ok)
+        }
+    };
+
+    let u_neg = sample_edge(-t1x, -t1y, -t1z);
+    let u_pos = sample_edge(t1x, t1y, t1z);
+    let v_neg = sample_edge(-t2x, -t2y, -t2z);
+    let v_pos = sample_edge(t2x, t2y, t2z);
+
+    let corner = |su: i32, sv: i32, e1: (bool, u8, u8, bool), e2: (bool, u8, u8, bool)| -> Rgb {
+        let mut sky_sum = f32::from(base_sky);
+        let mut blk_sum = f32::from(base_blk);
+        let mut cnt = 1.0f32;
+
+        if !e1.0 && e1.3 {
+            sky_sum += f32::from(e1.1);
+            blk_sum += f32::from(e1.2);
+            cnt += 1.0;
+        }
+        if !e2.0 && e2.3 {
+            sky_sum += f32::from(e2.1);
+            blk_sum += f32::from(e2.2);
+            cnt += 1.0;
+        }
+        let occ = if e1.0 && e2.0 {
+            3
+        } else {
+            let (xc, yc, zc) = (
+                px + su * t1x + sv * t2x,
+                py + su * t1y + sv * t2y,
+                pz + su * t1z + sv * t2z,
+            );
+            let oc = w.is_opaque(xc, yc, zc);
+            if !oc {
+                let (sk, bl, ok) = w.light_at(xc, yc, zc);
+                if ok {
+                    sky_sum += f32::from(sk);
+                    blk_sum += f32::from(bl);
+                    cnt += 1.0;
+                }
+            }
+            usize::from(e1.0) + usize::from(e2.0) + usize::from(oc)
+        };
+
+        let s_avg = (sky_sum / cnt).round().clamp(0.0, 15.0) as usize;
+        let b_avg = (blk_sum / cnt).round().clamp(0.0, 15.0) as usize;
+        let ao = AO_CURVE[occ];
+        let l = lut[s_avg][b_avg];
+        Rgb::new(l.r * ao, l.g * ao, l.b * ao)
+    };
+
+    [
+        corner(-1, -1, u_neg, v_neg),
+        corner(1, -1, u_pos, v_neg),
+        corner(-1, 1, u_neg, v_pos),
+        corner(1, 1, u_pos, v_pos),
+    ]
+}
+
 /// Mojang `ModelBlockRenderer.AmbientOcclusionFace` 4-corner smooth lighting & vertex AO.
 /// Each corner averages the light and shade-brightness (`0.2` opaque / `1.0` non-opaque)
 /// of the 4 adjacent cells around the vertex -> AO `[1.0, 0.8, 0.6, 0.4]`.
@@ -2202,78 +2293,7 @@ fn smooth_minecraft_light(
     u: f32,
     v: f32,
 ) -> Rgb {
-    let (px, py, pz) = (vx + nx, vy + ny, vz + nz);
-    let (t1x, t1y, t1z, t2x, t2y, t2z) = if ny != 0 {
-        (1, 0, 0, 0, 0, -1)
-    } else if nx != 0 {
-        (0, 0, 1, 0, 1, 0)
-    } else {
-        (1, 0, 0, 0, 1, 0)
-    };
-
-    let (base_sky, base_blk, _) = w.light_at(px, py, pz);
-    const AO_CURVE: [f32; 4] = [1.00, 0.80, 0.60, 0.40];
-
-    let corner = |su: i32, sv: i32| -> Rgb {
-        let (x1, y1, z1) = (px + su * t1x, py + su * t1y, pz + su * t1z);
-        let (x2, y2, z2) = (px + sv * t2x, py + sv * t2y, pz + sv * t2z);
-        let (xc, yc, zc) = (
-            px + su * t1x + sv * t2x,
-            py + su * t1y + sv * t2y,
-            pz + su * t1z + sv * t2z,
-        );
-
-        let o1 = w.is_opaque(x1, y1, z1);
-        let o2 = w.is_opaque(x2, y2, z2);
-        let oc = w.is_opaque(xc, yc, zc);
-
-        let mut sky_sum = f32::from(base_sky);
-        let mut blk_sum = f32::from(base_blk);
-        let mut cnt = 1.0f32;
-
-        if !o1 {
-            let (sk, bl, ok) = w.light_at(x1, y1, z1);
-            if ok {
-                sky_sum += f32::from(sk);
-                blk_sum += f32::from(bl);
-                cnt += 1.0;
-            }
-        }
-        if !o2 {
-            let (sk, bl, ok) = w.light_at(x2, y2, z2);
-            if ok {
-                sky_sum += f32::from(sk);
-                blk_sum += f32::from(bl);
-                cnt += 1.0;
-            }
-        }
-        if !(o1 && o2) && !oc {
-            let (sk, bl, ok) = w.light_at(xc, yc, zc);
-            if ok {
-                sky_sum += f32::from(sk);
-                blk_sum += f32::from(bl);
-                cnt += 1.0;
-            }
-        }
-
-        let s_avg = (sky_sum / cnt).round().clamp(0.0, 15.0) as usize;
-        let b_avg = (blk_sum / cnt).round().clamp(0.0, 15.0) as usize;
-
-        let occ = if o1 && o2 {
-            3
-        } else {
-            usize::from(o1) + usize::from(o2) + usize::from(oc)
-        };
-        let ao = AO_CURVE[occ];
-        let l = lut[s_avg][b_avg];
-        Rgb::new(l.r * ao, l.g * ao, l.b * ao)
-    };
-
-    let c00 = corner(-1, -1);
-    let c10 = corner(1, -1);
-    let c01 = corner(-1, 1);
-    let c11 = corner(1, 1);
-
+    let [c00, c10, c01, c11] = smooth_minecraft_light_corners(w, lut, vx, vy, vz, nx, ny, nz);
     let bot = c00.lerp(c10, u);
     let top = c01.lerp(c11, u);
     bot.lerp(top, v)

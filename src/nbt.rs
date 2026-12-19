@@ -1,6 +1,8 @@
 //! Size-capped Minecraft Anvil (.mca) and NBT parser.
 
-use std::io::Read;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
 
 use flate2::read::{GzDecoder, ZlibDecoder};
 use rustc_hash::FxHashMap;
@@ -148,19 +150,73 @@ impl NbtBudget {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn decode_region_chunk(
+    chunk: &[u8],
+    cx: i32,
+    cz: i32,
+    budget: &mut NbtBudget,
+    decomp_buf: &mut Vec<u8>,
+    external: &mut impl FnMut(i32, i32) -> Result<Vec<u8>, String>,
+    want: &mut impl FnMut(i32, i32, Check<'_>) -> bool,
+) -> (ContentId, Result<FxHashMap<String, NbtValue>, String>) {
+    let mut content = ContentId::default();
+    let root = (|| {
+        let (compression, inline) = (chunk[0], &chunk[1..]);
+        let sidecar;
+        let payload = if compression & 0x80 != 0 {
+            if !inline.is_empty() {
+                return Err("external chunk has an inline payload".to_owned());
+            }
+            sidecar = external(cx, cz)?;
+            sidecar.as_slice()
+        } else {
+            inline
+        };
+        content.raw = raw_hash(compression, payload);
+        if !want(cx, cz, Check::Raw(content.raw)) {
+            return Err(String::new());
+        }
+        decomp_buf.clear();
+        decompress_chunk(compression & 0x7f, payload, budget, decomp_buf)
+            .map_err(|reason| format!("{reason} (compression {})", compression & 0x7f))?;
+        content = ContentId {
+            raw: content.raw,
+            ..content_id(decomp_buf)
+        };
+        if !want(cx, cz, Check::Content(&content)) {
+            return Err(String::new());
+        }
+        let root = parse_chunk_nbt(decomp_buf, budget)
+            .map_err(|reason| format!("invalid NBT: {reason}"))?;
+        for (key, expected) in [("xPos", cx), ("zPos", cz)] {
+            if let Some(value) = root.get(key)
+                && value.as_i32() != Some(expected)
+            {
+                return Err(format!("{key} does not match the region slot"));
+            }
+        }
+        Ok(root)
+    })();
+    (content, root)
+}
+
 /// Walks the chunks of one region file. Skips chunks `keep` rejects by
 /// position before reading them, and decodes only chunks `want` accepts by position and
 /// content identity; unreadable slots reach `want` with a zero identity.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn parse_region_filtered(
     data: &[u8],
     (rx, rz): (i32, i32),
     budget: &mut NbtBudget,
+    deadline: Option<std::time::Instant>,
+    near_eye: Option<[f64; 2]>,
     mut external: impl FnMut(i32, i32) -> Result<Vec<u8>, String>,
     mut keep: impl FnMut(i32, i32) -> bool,
     mut want: impl FnMut(i32, i32, Check<'_>) -> bool,
     mut ingest: impl FnMut(i32, i32, ContentId, Result<FxHashMap<String, NbtValue>, String>) -> bool,
 ) {
-    let mut decomp_buf = Vec::with_capacity(65536);
+    let mut slots: Vec<(usize, usize, i32, i32)> = Vec::new();
     for (i, entry) in data[..4096].as_chunks::<4>().0.iter().enumerate() {
         let offset = u32::from_be_bytes([0, entry[0], entry[1], entry[2]]) as usize;
         let sectors = usize::from(entry[3]);
@@ -169,66 +225,184 @@ pub(crate) fn parse_region_filtered(
         }
         let cx = rx * 32 + (i % 32) as i32;
         let cz = rz * 32 + (i / 32) as i32;
-        if !keep(cx, cz) {
-            continue;
+        if keep(cx, cz) {
+            slots.push((offset, sectors, cx, cz));
         }
-        let mut content = ContentId::default();
-        let root = (|| {
+    }
+    if let Some([ex, ez]) = near_eye {
+        slots.sort_unstable_by_key(|&(_, _, cx, cz)| {
+            let dx = f64::from(cx * 16 + 8) - ex;
+            let dz = f64::from(cz * 16 + 8) - ez;
+            (dx * dx + dz * dz).to_bits()
+        });
+    }
+    let mut decomp_buf = Vec::with_capacity(65536);
+    let mut done = 0usize;
+    for (offset, sectors, cx, cz) in slots {
+        if done > 0 && deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            break;
+        }
+        let (content, root) = if offset < 2 || sectors == 0 {
+            (
+                ContentId::default(),
+                Err("invalid region sector location".to_owned()),
+            )
+        } else {
             let start = offset * 4096;
-            if offset < 2 || sectors == 0 {
-                return Err("invalid region sector location".to_owned());
-            }
-            let len_bytes = data.get(start..start + 4).ok_or("missing chunk length")?;
-            let length = u32::from_be_bytes(len_bytes.try_into().unwrap()) as usize;
-            if length == 0 || length > sectors * 4096 - 4 {
-                return Err("invalid chunk length".to_owned());
-            }
-            let chunk = data
-                .get(start + 4..start + 4 + length)
-                .ok_or("truncated chunk payload")?;
-            let (compression, inline) = (chunk[0], &chunk[1..]);
-            let sidecar;
-            let payload = if compression & 0x80 != 0 {
-                if !inline.is_empty() {
-                    return Err("external chunk has an inline payload".to_owned());
-                }
-                sidecar = external(cx, cz)?;
-                sidecar.as_slice()
-            } else {
-                inline
-            };
-            content.raw = raw_hash(compression, payload);
-            if !want(cx, cz, Check::Raw(content.raw)) {
-                return Err(String::new());
-            }
-            decomp_buf.clear();
-            decompress_chunk(compression & 0x7f, payload, budget, &mut decomp_buf)
-                .map_err(|reason| format!("{reason} (compression {})", compression & 0x7f))?;
-            content = ContentId {
-                raw: content.raw,
-                ..content_id(&decomp_buf)
-            };
-            if !want(cx, cz, Check::Content(&content)) {
-                return Err(String::new());
-            }
-            let root = parse_nbt(&decomp_buf, budget)
-                .map_err(|reason| format!("invalid NBT: {reason}"))?;
-            for (key, expected) in [("xPos", cx), ("zPos", cz)] {
-                if let Some(value) = root.get(key)
-                    && value.as_i32() != Some(expected)
-                {
-                    return Err(format!("{key} does not match the region slot"));
+            match data.get(start..start + 4) {
+                None => (ContentId::default(), Err("missing chunk length".to_owned())),
+                Some(len_bytes) => {
+                    let length = u32::from_be_bytes(len_bytes.try_into().unwrap()) as usize;
+                    if length == 0 || length > sectors * 4096 - 4 {
+                        (ContentId::default(), Err("invalid chunk length".to_owned()))
+                    } else {
+                        match data.get(start + 4..start + 4 + length) {
+                            None => (
+                                ContentId::default(),
+                                Err("truncated chunk payload".to_owned()),
+                            ),
+                            Some(chunk) => decode_region_chunk(
+                                chunk,
+                                cx,
+                                cz,
+                                budget,
+                                &mut decomp_buf,
+                                &mut external,
+                                &mut want,
+                            ),
+                        }
+                    }
                 }
             }
-            Ok(root)
-        })();
+        };
         if matches!(&root, Err(e) if e.is_empty()) {
             continue;
         }
+        done += 1;
         if !ingest(cx, cz, content, root) || budget.left == 0 {
             break;
         }
     }
+}
+
+/// Walks the chunks of an on-disk region file, reading only the 4 KiB offset table
+/// and the sectors of chunks `keep` accepts.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn parse_region_file_filtered(
+    path: &Path,
+    (rx, rz): (i32, i32),
+    budget: &mut NbtBudget,
+    deadline: Option<std::time::Instant>,
+    near_eye: Option<[f64; 2]>,
+    mut external: impl FnMut(i32, i32) -> Result<Vec<u8>, String>,
+    mut keep: impl FnMut(i32, i32) -> bool,
+    mut want: impl FnMut(i32, i32, Check<'_>) -> bool,
+    mut ingest: impl FnMut(i32, i32, ContentId, Result<FxHashMap<String, NbtValue>, String>) -> bool,
+) -> Result<(), String> {
+    let mut file = File::open(path).map_err(|err| format!("{}: {err}", path.display()))?;
+    let file_len = file
+        .metadata()
+        .map_err(|err| format!("{}: {err}", path.display()))?
+        .len() as usize;
+    if file_len == 0 {
+        return Ok(());
+    }
+    if file_len > MAX_REGION_BYTES {
+        return Err(format!(
+            "{}: file exceeds {MAX_REGION_BYTES} bytes",
+            path.display()
+        ));
+    }
+    if file_len < 8192 {
+        return Err("truncated region header".to_owned());
+    }
+    let mut header = [0u8; 4096];
+    file.read_exact(&mut header)
+        .map_err(|err| format!("{}: {err}", path.display()))?;
+    let mut slots: Vec<(usize, usize, i32, i32)> = Vec::new();
+    for (i, entry) in header.as_chunks::<4>().0.iter().enumerate() {
+        let offset = u32::from_be_bytes([0, entry[0], entry[1], entry[2]]) as usize;
+        let sectors = usize::from(entry[3]);
+        if offset == 0 && sectors == 0 {
+            continue;
+        }
+        let cx = rx * 32 + (i % 32) as i32;
+        let cz = rz * 32 + (i / 32) as i32;
+        if keep(cx, cz) {
+            slots.push((offset, sectors, cx, cz));
+        }
+    }
+    if let Some([ex, ez]) = near_eye
+        && deadline.is_some()
+    {
+        slots.sort_unstable_by_key(|&(_, _, cx, cz)| {
+            let dx = f64::from(cx * 16 + 8) - ex;
+            let dz = f64::from(cz * 16 + 8) - ez;
+            (dx * dx + dz * dz).to_bits()
+        });
+    } else {
+        slots.sort_unstable_by_key(|&(offset, _, _, _)| offset);
+    }
+    let mut sector_buf = Vec::with_capacity(65536);
+    let mut decomp_buf = Vec::with_capacity(65536);
+    let mut done = 0usize;
+    for (offset, sectors, cx, cz) in slots {
+        if done > 0 && deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            break;
+        }
+        let (content, root) = if offset < 2 || sectors == 0 {
+            (
+                ContentId::default(),
+                Err("invalid region sector location".to_owned()),
+            )
+        } else {
+            let start = offset * 4096;
+            if start + 4 > file_len {
+                (ContentId::default(), Err("missing chunk length".to_owned()))
+            } else {
+                let mut len_bytes = [0u8; 4];
+                if let Err(err) = file
+                    .seek(SeekFrom::Start(start as u64))
+                    .and_then(|_| file.read_exact(&mut len_bytes))
+                {
+                    (ContentId::default(), Err(err.to_string()))
+                } else {
+                    let length = u32::from_be_bytes(len_bytes) as usize;
+                    if length == 0 || length > sectors * 4096 - 4 {
+                        (ContentId::default(), Err("invalid chunk length".to_owned()))
+                    } else if start + 4 + length > file_len {
+                        (
+                            ContentId::default(),
+                            Err("truncated chunk payload".to_owned()),
+                        )
+                    } else {
+                        sector_buf.resize(length, 0);
+                        if let Err(err) = file.read_exact(&mut sector_buf) {
+                            (ContentId::default(), Err(err.to_string()))
+                        } else {
+                            decode_region_chunk(
+                                &sector_buf,
+                                cx,
+                                cz,
+                                budget,
+                                &mut decomp_buf,
+                                &mut external,
+                                &mut want,
+                            )
+                        }
+                    }
+                }
+            }
+        };
+        if matches!(&root, Err(e) if e.is_empty()) {
+            continue;
+        }
+        done += 1;
+        if !ingest(cx, cz, content, root) || budget.left == 0 {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// Root tags a frame reads from region and entity chunks. The first save
@@ -589,18 +763,23 @@ fn cells_hash(palette: &[u64], data: Option<&[u8]>, cells: usize, min_bits: u32)
             }
             let mask = (1u64 << bits) - 1;
             let (mut current, mut count) = (u64::MAX, 0usize);
-            for i in 0..cells {
-                let at = (i / per) * 8;
-                let word = u64::from_be_bytes(data[at..at + 8].try_into().ok()?);
-                let index = ((word >> ((i % per) * bits)) & mask) as usize;
-                let entry = *palette.get(index)?;
-                if entry == current {
-                    count += 1;
-                } else {
-                    if count > 0 {
-                        run(current, count);
+            let mut remaining = cells;
+            for chunk in data.chunks_exact(8) {
+                let mut word = u64::from_be_bytes(chunk.try_into().ok()?);
+                let take = remaining.min(per);
+                remaining -= take;
+                for _ in 0..take {
+                    let index = (word & mask) as usize;
+                    word >>= bits;
+                    let entry = *palette.get(index)?;
+                    if entry == current {
+                        count += 1;
+                    } else {
+                        if count > 0 {
+                            run(current, count);
+                        }
+                        (current, count) = (entry, 1);
                     }
-                    (current, count) = (entry, 1);
                 }
             }
             run(current, count);
@@ -798,6 +977,150 @@ impl<'a, 'b> Cursor<'a, 'b> {
             _ => Err("unknown nbt tag"),
         }
     }
+
+    fn read_str_bytes(&mut self) -> Result<&'a [u8], &'static str> {
+        let len = self.read_u16()? as usize;
+        self.need(len)?;
+        let bytes = &self.b[self.off..self.off + len];
+        self.off += len;
+        Ok(bytes)
+    }
+
+    fn skip_payload(&mut self, tag: u8, depth: usize) -> Result<(), &'static str> {
+        if depth > MAX_NBT_DEPTH {
+            return Err("nbt depth exceeded");
+        }
+        match tag {
+            1 => {
+                self.need(1)?;
+                self.off += 1;
+            }
+            2 => {
+                self.need(2)?;
+                self.off += 2;
+            }
+            3 | 5 => {
+                self.need(4)?;
+                self.off += 4;
+            }
+            4 | 6 => {
+                self.need(8)?;
+                self.off += 8;
+            }
+            7 => {
+                let n = self.read_i32()?;
+                if !(0..=16_777_216).contains(&n) {
+                    return Err("bad byte array");
+                }
+                let n = n as usize;
+                self.need(n)?;
+                self.off += n;
+            }
+            8 => {
+                let _ = self.read_str_bytes()?;
+            }
+            9 => {
+                let elem = self.read_u8()?;
+                let n = self.read_i32()?;
+                if !(0..=1_048_576).contains(&n) {
+                    return Err("bad list");
+                }
+                let n = n as usize;
+                let fixed = match elem {
+                    0 => Some(0),
+                    1 => Some(1),
+                    2 => Some(2),
+                    3 | 5 => Some(4),
+                    4 | 6 => Some(8),
+                    _ => None,
+                };
+                if let Some(stride) = fixed {
+                    let bytes = n.checked_mul(stride).ok_or("bad list")?;
+                    self.need(bytes)?;
+                    self.off += bytes;
+                } else {
+                    for _ in 0..n {
+                        self.skip_payload(elem, depth + 1)?;
+                    }
+                }
+            }
+            10 => loop {
+                let t = self.read_u8()?;
+                if t == 0 {
+                    break;
+                }
+                let _ = self.read_str_bytes()?;
+                self.skip_payload(t, depth + 1)?;
+            },
+            11 => {
+                let n = self.read_i32()?;
+                if !(0..=4_194_304).contains(&n) {
+                    return Err("bad int array");
+                }
+                let bytes = (n as usize) * 4;
+                self.need(bytes)?;
+                self.off += bytes;
+            }
+            12 => {
+                let n = self.read_i32()?;
+                if !(0..=4_194_304).contains(&n) {
+                    return Err("bad long array");
+                }
+                let bytes = (n as usize) * 8;
+                self.need(bytes)?;
+                self.off += bytes;
+            }
+            _ => return Err("unknown nbt tag"),
+        }
+        Ok(())
+    }
+}
+
+fn keep_chunk_root_key(key: &[u8]) -> bool {
+    matches!(
+        key,
+        b"DataVersion"
+            | b"xPos"
+            | b"zPos"
+            | b"isLightOn"
+            | b"sections"
+            | b"block_entities"
+            | b"fabric:attachments"
+            | b"Entities"
+            | b"entities"
+    )
+}
+
+fn parse_chunk_nbt(
+    data: &[u8],
+    budget: &mut NbtBudget,
+) -> Result<FxHashMap<String, NbtValue>, &'static str> {
+    let mut c = Cursor {
+        b: data,
+        off: 0,
+        budget,
+    };
+    if c.read_u8()? != 10 {
+        return Err("root not compound");
+    }
+    let _ = c.read_str_bytes()?;
+    let mut map = FxHashMap::default();
+    loop {
+        let t = c.read_u8()?;
+        if t == 0 {
+            return Ok(map);
+        }
+        let key_bytes = c.read_str_bytes()?;
+        if keep_chunk_root_key(key_bytes) {
+            c.budget.take(key_bytes.len())?;
+            let name = std::str::from_utf8(key_bytes)
+                .map_or_else(|_| decode_modified_utf8(key_bytes), str::to_owned);
+            let val = c.read_payload(t, 1)?;
+            map.insert(name, val);
+        } else {
+            c.skip_payload(t, 1)?;
+        }
+    }
 }
 
 pub fn parse_nbt(
@@ -831,12 +1154,20 @@ pub(crate) fn decode_packed_indices(
         return Err("wrong packed data length");
     }
     let mask = (1u64 << bits) - 1;
-    for (i, index) in out.iter_mut().enumerate() {
-        let value = ((data[i / per] as u64 >> ((i % per) * bits)) & mask) as u16;
-        if usize::from(value) >= palette_len {
-            return Err("packed index is outside the palette");
+    let mut pos = 0usize;
+    let total = out.len();
+    for &raw in data {
+        let mut word = raw as u64;
+        let end = (pos + per).min(total);
+        for dst in &mut out[pos..end] {
+            let value = (word & mask) as u16;
+            word >>= bits;
+            if usize::from(value) >= palette_len {
+                return Err("packed index is outside the palette");
+            }
+            *dst = value;
         }
-        *index = value;
+        pos = end;
     }
     Ok(())
 }

@@ -5977,11 +5977,11 @@ fn a_shot_past_its_deadline_is_partial_and_the_next_one_completes_it() {
         .start_file("world/region/r.0.0.mca", SimpleFileOptions::default())
         .unwrap();
     let stone = uniform_chunk_nbt("minecraft:stone");
-    // Chunk (9, 0) lies past the near disc a deadline-bound shot reads first,
-    // within the 12-chunk view.
-    writer
-        .write_all(&multi_chunk_mca(&[(0, stone.clone()), (9, stone)]))
-        .unwrap();
+    let chunks: Vec<(usize, Vec<u8>)> = (0..12)
+        .flat_map(|cx| (0..4).map(move |cz| cz * 32 + cx))
+        .map(|slot| (slot, stone.clone()))
+        .collect();
+    writer.write_all(&multi_chunk_mca(&chunks)).unwrap();
     writer.finish().unwrap();
     let shot = |id: &str, deadline: Option<u64>| {
         let mut req = serde_json::json!({

@@ -22,7 +22,8 @@ use crate::biome::{BiomeColors, PLAINS, biome_climate, biome_colors, redstone_co
 use crate::math::{Aabb, Affine3x4, Mat3, floor_div16};
 use crate::nbt::{
     Check, ContentId, EMPTY_CONTENT, MAX_EXTERNAL_BYTES, MAX_REGION_BYTES, MAX_REGION_NBT,
-    NbtBudget, NbtValue, decode_packed_indices, parse_region_coords, parse_region_filtered,
+    NbtBudget, NbtValue, decode_packed_indices, parse_region_coords, parse_region_file_filtered,
+    parse_region_filtered,
 };
 use crate::text::{self, FONT_SCALE};
 use crate::{block_entity, decor::Decoration};
@@ -55,6 +56,7 @@ pub struct BlockDef {
     pub opaque: bool,
     pub transparent: bool,
     pub is_water: bool,
+    pub is_leaves: bool,
     pub cull_same_neighbor: bool,
     pub light_level: u8,
     /// Water or lava in this cell: the block itself (`fluid_only`) or a waterlogged block.
@@ -352,14 +354,38 @@ impl ChunkData {
             sec.bricks = match &sec.blocks {
                 None if sec.uniform == 0 => 0,
                 None => u64::MAX,
-                Some(arr) => {
+                Some(Blocks::Narrow { palette, cells }) => {
+                    if palette.iter().all(|&id| id != 0) {
+                        u64::MAX
+                    } else {
+                        let mut bits = 0u64;
+                        for row in 0..256 {
+                            let base = ((row >> 6) << 4) | (((row & 15) >> 2) << 2);
+                            for bx in 0..4 {
+                                let at = row * 16 + bx * 4;
+                                if palette[usize::from(cells[at])] != 0
+                                    || palette[usize::from(cells[at + 1])] != 0
+                                    || palette[usize::from(cells[at + 2])] != 0
+                                    || palette[usize::from(cells[at + 3])] != 0
+                                {
+                                    bits |= 1 << (base | bx);
+                                }
+                            }
+                        }
+                        bits
+                    }
+                }
+                Some(Blocks::Wide(arr)) => {
                     let mut bits = 0u64;
-                    // One row of 16 cells is four bricks along x.
                     for row in 0..256 {
                         let base = ((row >> 6) << 4) | (((row & 15) >> 2) << 2);
                         for bx in 0..4 {
                             let at = row * 16 + bx * 4;
-                            if (at..at + 4).any(|i| arr.get(i) != 0) {
+                            if arr[at] != 0
+                                || arr[at + 1] != 0
+                                || arr[at + 2] != 0
+                                || arr[at + 3] != 0
+                            {
                                 bits |= 1 << (base | bx);
                             }
                         }
@@ -652,6 +678,7 @@ impl WorldScene {
                 opaque: false,
                 transparent: true,
                 is_water: false,
+                is_leaves: false,
                 cull_same_neighbor: false,
                 light_level: 0,
                 fluid: None,
@@ -981,6 +1008,7 @@ impl WorldScene {
             opaque,
             transparent,
             is_water,
+            is_leaves: is_leaves_name(short),
             cull_same_neighbor,
             light_level,
             fluid,
@@ -1606,6 +1634,104 @@ pub fn load_world(path: &Path, assets: Option<&AssetPack>) -> Result<WorldScene,
     load_world_for(path, assets, None)
 }
 
+/// Horizontal 2D/3D frustum planes for chunk-column culling during lazy loading.
+#[derive(Debug, Clone, Copy)]
+pub struct NeedFrustum {
+    pub eye: [f64; 3],
+    pub xz_planes: Option<[[f64; 2]; 3]>,
+    pub planes: [[f64; 3]; 5],
+    pub plane_count: usize,
+}
+
+impl NeedFrustum {
+    pub fn from_camera(
+        eye: [f64; 3],
+        yaw_deg: f64,
+        pitch_deg: f64,
+        fov_deg: f64,
+        aspect: f64,
+        avoid_solid: bool,
+    ) -> Self {
+        let yaw = yaw_deg.to_radians();
+        let pitch = pitch_deg.to_radians();
+        let cos_p = pitch.cos();
+        let f = [-yaw.sin() * cos_p, -pitch.sin(), yaw.cos() * cos_p];
+        let r = [-yaw.cos(), 0.0, -yaw.sin()];
+        let u = [
+            r[1] * f[2] - r[2] * f[1],
+            r[2] * f[0] - r[0] * f[2],
+            r[0] * f[1] - r[1] * f[0],
+        ];
+        let hh = (fov_deg.to_radians() * 0.5).tan() * 1.04;
+        let hw = hh * aspect;
+
+        let fh = [-yaw.sin(), yaw.cos()];
+        let rh = [-yaw.cos(), -yaw.sin()];
+        let mut all_forward = true;
+        let mut max_tan = 0.0f64;
+        for sx in [-1.0, 1.0] {
+            for sy in [-1.0, 1.0] {
+                let dx = f[0] + sx * hw * r[0] + sy * hh * u[0];
+                let dz = f[2] + sx * hw * r[2] + sy * hh * u[2];
+                let df = dx * fh[0] + dz * fh[1];
+                let dr = dx * rh[0] + dz * rh[1];
+                if df <= 0.05 {
+                    all_forward = false;
+                } else {
+                    max_tan = max_tan.max((dr / df).abs());
+                }
+            }
+        }
+        let xz_planes = all_forward.then(|| {
+            let k = max_tan * 1.03;
+            [
+                [-fh[0], -fh[1]],
+                [rh[0] - k * fh[0], rh[1] - k * fh[1]],
+                [-rh[0] - k * fh[0], -rh[1] - k * fh[1]],
+            ]
+        });
+
+        let plane = |a: [f64; 3], s: f64, k: f64| std::array::from_fn(|i| s * a[i] - k * f[i]);
+        Self {
+            eye,
+            xz_planes,
+            planes: [
+                plane(r, 1.0, hw),
+                plane(r, -1.0, hw),
+                f.map(|v| -v),
+                plane(u, 1.0, hh),
+                plane(u, -1.0, hh),
+            ],
+            plane_count: if avoid_solid { 3 } else { 5 },
+        }
+    }
+
+    #[inline]
+    fn sees_chunk(&self, cx: i32, cz: i32) -> bool {
+        let min_x = f64::from(cx * 16 - 16);
+        let max_x = f64::from(cx * 16 + 32);
+        let min_z = f64::from(cz * 16 - 16);
+        let max_z = f64::from(cz * 16 + 32);
+        if let Some(xz) = self.xz_planes {
+            return xz.iter().all(|n| {
+                let x = if n[0] > 0.0 { min_x } else { max_x };
+                let z = if n[1] > 0.0 { min_z } else { max_z };
+                (x - self.eye[0]) * n[0] + (z - self.eye[2]) * n[1] <= 0.0
+            });
+        }
+        let min = [min_x, -64.0, min_z];
+        let max = [max_x, 320.0, max_z];
+        self.planes[..self.plane_count].iter().all(|n| {
+            let mut d = 0.0;
+            for i in 0..3 {
+                let c = if n[i] > 0.0 { min[i] } else { max[i] };
+                d += (c - self.eye[i]) * n[i];
+            }
+            d <= 0.0
+        })
+    }
+}
+
 /// Cameras a scene must serve: chunks within the render distance of any
 /// eye, plus one ring for light, culling and tint blending at the edge.
 #[derive(Debug, Clone)]
@@ -1614,6 +1740,8 @@ pub struct Need {
     pub eyes: Vec<[f64; 2]>,
     /// Render distance in blocks.
     pub view: f64,
+    /// Optional perspective frustum to cull chunk columns outside the view.
+    pub frustum: Option<NeedFrustum>,
 }
 
 impl Need {
@@ -1634,6 +1762,7 @@ impl Need {
                 )
             })
             .collect();
+        const NEAR_KEEP_SQ: f64 = 32.0 * 32.0;
         present
             .iter()
             .copied()
@@ -1643,7 +1772,14 @@ impl Need {
                         let lo = f64::from(c * 16);
                         (lo - v).max(v - (lo + 16.0)).max(0.0)
                     };
-                    gap(x, cx).powi(2) + gap(z, cz).powi(2) <= reach * reach
+                    let d2 = gap(x, cx).powi(2) + gap(z, cz).powi(2);
+                    if d2 > reach * reach {
+                        return false;
+                    }
+                    if d2 <= NEAR_KEEP_SQ {
+                        return true;
+                    }
+                    self.frustum.is_none_or(|f| f.sees_chunk(cx, cz))
                 })
             })
             .collect()
@@ -1679,7 +1815,7 @@ fn load_world_for_before(
     if path.is_dir() {
         load_world_dir(path, assets, need, deadline)
     } else {
-        load_world_zip(path, assets, need)
+        load_world_zip(path, assets, need, deadline)
     }
 }
 
@@ -1870,29 +2006,36 @@ fn load_world_zip(
     zip_path: &Path,
     assets: Option<&AssetPack>,
     need: Option<&Need>,
+    deadline: Option<std::time::Instant>,
 ) -> Result<WorldScene, String> {
     let file =
         File::open(zip_path).map_err(|e| format!("open package {}: {e}", zip_path.display()))?;
     let mut archive = ZipArchive::new(file).map_err(|e| format!("invalid package zip: {e}"))?;
     let entries = package_regions(&mut archive);
-    let mut area = None;
+    let mut wanted = None;
     let mut index = None;
     if let Some(need) = need {
         let (present, extent) = package_index(&mut archive, &entries);
-        area = Some(need.wanted(&present, extent));
+        wanted = Some(need.wanted(&present, extent));
         index = Some((present, extent));
     }
-    let regions: Option<FxHashSet<(i32, i32)>> = area
+    let regions: Option<FxHashSet<(i32, i32)>> = wanted
         .as_ref()
         .map(|a| a.iter().copied().map(region_of).collect());
+    let near_eye = need.and_then(|n| n.eyes.first().copied());
 
     let mut loader = AnvilLoader::new(assets);
+    let mut processed = false;
     for (name, idx) in entries {
+        if processed && deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            break;
+        }
         if let Some(regions) = &regions
             && !parse_region_coords(&name).is_some_and(|c| regions.contains(&c))
         {
             continue;
         }
+        processed = true;
         let raw = archive
             .by_index(idx)
             .map_err(|err| err.to_string())
@@ -1907,13 +2050,22 @@ fn load_world_zip(
                     read_limited(file, MAX_EXTERNAL_BYTES).map_err(|err| format!("{path}: {err}"))
                 })
         };
-        let keep = |cx, cz| area.as_ref().is_none_or(|a| a.contains(&(cx, cz)));
-        loader.region(&name, is_region_path(&name), raw, external, keep);
+        let keep = |cx, cz| wanted.as_ref().is_none_or(|a| a.contains(&(cx, cz)));
+        loader.region(
+            &name,
+            is_region_path(&name),
+            raw,
+            deadline,
+            near_eye,
+            external,
+            keep,
+        );
     }
 
+    let visited = std::mem::take(&mut loader.visited);
     let mut scene = loader.finish()?;
     if let Some((present, extent)) = index {
-        scene.area = area;
+        scene.area = Some(visited);
         scene.present = present;
         scene.extent = extent;
     }
@@ -1933,19 +2085,18 @@ fn load_world_dir(
     }
     let stamps = dir_stamps(&files);
     let mut seen = FxHashMap::default();
-    let mut area = None;
     let mut index = None;
     let lazy = need.map(|need| {
         let (present, extent) = dir_package_index(&files);
         (need, present, extent)
     });
+    let near_eye = need.and_then(|n| n.eyes.first().copied());
     if let Some((need, present, extent)) = lazy
         && !present.is_empty()
     {
         index = Some((present, extent));
         let wanted = need.wanted(&index.as_ref().unwrap().0, extent);
         let regions: FxHashSet<(i32, i32)> = wanted.iter().copied().map(region_of).collect();
-        let mut loaded = FxHashSet::default();
         let mut processed = false;
         for (name, path, is_region) in &files {
             if processed && deadline.is_some_and(|d| std::time::Instant::now() >= d) {
@@ -1956,22 +2107,14 @@ fn load_world_dir(
                 if let Some(stamp) = stamps.get(name) {
                     seen.insert(name.clone(), *stamp);
                 }
-                let raw = read_file_limited(path, MAX_REGION_BYTES);
                 let sub = path.parent().unwrap_or(dir);
                 let external = |cx, cz| {
                     read_file_limited(&sub.join(format!("c.{cx}.{cz}.mcc")), MAX_EXTERNAL_BYTES)
                 };
-                let keep = |cx, cz| {
-                    let ok = wanted.contains(&(cx, cz));
-                    if ok {
-                        loaded.insert((cx, cz));
-                    }
-                    ok
-                };
-                loader.region(name, *is_region, raw, external, keep);
+                let keep = |cx, cz| wanted.contains(&(cx, cz));
+                loader.region_file(name, path, *is_region, deadline, near_eye, external, keep);
             }
         }
-        area = Some(loaded);
     } else {
         for (name, path, is_region) in &files {
             if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
@@ -1980,19 +2123,27 @@ fn load_world_dir(
             if let Some(stamp) = stamps.get(name) {
                 seen.insert(name.clone(), *stamp);
             }
-            let raw = read_file_limited(path, MAX_REGION_BYTES);
             let sub = path.parent().unwrap_or(dir);
             let external = |cx, cz| {
                 read_file_limited(&sub.join(format!("c.{cx}.{cz}.mcc")), MAX_EXTERNAL_BYTES)
             };
-            loader.region(name, *is_region, raw, external, |_, _| true);
+            loader.region_file(
+                name,
+                path,
+                *is_region,
+                deadline,
+                near_eye,
+                external,
+                |_, _| true,
+            );
         }
     }
 
+    let visited = std::mem::take(&mut loader.visited);
     let mut scene = loader.finish()?;
     scene.dir_files = seen;
     if let Some((present, extent)) = index {
-        scene.area = area;
+        scene.area = Some(visited);
         scene.present = present;
         scene.extent = extent;
     }
@@ -2022,6 +2173,7 @@ struct AnvilLoader<'a> {
     assets: Option<&'a AssetPack>,
     scene: WorldScene,
     chunks_read: usize,
+    visited: FxHashSet<(i32, i32)>,
 }
 
 impl<'a> AnvilLoader<'a> {
@@ -2030,19 +2182,124 @@ impl<'a> AnvilLoader<'a> {
             assets,
             scene: WorldScene::new(),
             chunks_read: 0,
+            visited: FxHashSet::default(),
         }
     }
 
+    fn ingest_chunk(
+        &mut self,
+        name: &str,
+        is_region: bool,
+        cx: i32,
+        cz: i32,
+        content: ContentId,
+        root: Result<FxHashMap<String, NbtValue>, String>,
+    ) -> bool {
+        if is_region {
+            self.visited.insert((cx, cz));
+        }
+        let mut root = match root {
+            Ok(root) => root,
+            Err(err) => {
+                self.scene
+                    .warn(format!("{name}, chunk ({cx}, {cz}): {err}"));
+                return true;
+            }
+        };
+        if let Some(version) = root.get("DataVersion")
+            && !version
+                .as_i32()
+                .is_some_and(|id| (2860..=3955).contains(&id))
+        {
+            let version = version
+                .as_i32()
+                .map_or_else(|| "invalid".to_owned(), |v| v.to_string());
+            self.scene.warn(format!(
+                "{name}, chunk ({cx}, {cz}): unknown DataVersion {version}"
+            ));
+        }
+        if is_region {
+            if self.chunks_read >= MAX_SCENE_CHUNKS {
+                self.scene.warn(format!(
+                    "{name}, chunk ({cx}, {cz}): scene chunk limit exceeded"
+                ));
+                return false;
+            }
+            self.scene.origin = Origin::Region(cx, cz);
+            if ingest_region_chunk(&mut self.scene, cx, cz, &mut root, self.assets) {
+                self.chunks_read += 1;
+            }
+            self.scene.origin = Origin::None;
+            if let Some(ch) = self.scene.chunks.get_mut(&(cx, cz)) {
+                ch.content = content.all;
+                ch.content_tags = content.tags;
+                ch.content_raw = content.raw;
+            }
+        } else if root
+            .get("Entities")
+            .or_else(|| root.get("entities"))
+            .and_then(NbtValue::as_list)
+            .is_none()
+        {
+            self.scene.warn(format!(
+                "{name}, chunk ({cx}, {cz}): missing or invalid entity list"
+            ));
+        } else {
+            self.scene.origin = Origin::Entities(cx, cz);
+            ingest_entity_chunk(&mut self.scene, &root, self.assets);
+            self.scene.origin = Origin::None;
+            self.scene
+                .entity_content
+                .insert((cx, cz), (content.all, content.raw));
+        }
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn region_file(
+        &mut self,
+        name: &str,
+        path: &Path,
+        is_region: bool,
+        deadline: Option<std::time::Instant>,
+        near_eye: Option<[f64; 2]>,
+        external: impl FnMut(i32, i32) -> Result<Vec<u8>, String>,
+        keep: impl FnMut(i32, i32) -> bool,
+    ) {
+        let Some(coords) = parse_region_coords(name) else {
+            self.scene
+                .warn(format!("{name}: invalid region coordinates"));
+            return;
+        };
+        let mut budget = NbtBudget::new(MAX_REGION_NBT);
+        if let Err(err) = parse_region_file_filtered(
+            path,
+            coords,
+            &mut budget,
+            deadline,
+            near_eye,
+            external,
+            keep,
+            |_, _, _| true,
+            |cx, cz, content, root| self.ingest_chunk(name, is_region, cx, cz, content, root),
+        ) {
+            self.scene
+                .warn(format!("{name}: cannot read region: {err}"));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn region(
         &mut self,
         name: &str,
         is_region: bool,
         raw: Result<Vec<u8>, String>,
+        deadline: Option<std::time::Instant>,
+        near_eye: Option<[f64; 2]>,
         external: impl FnMut(i32, i32) -> Result<Vec<u8>, String>,
         keep: impl FnMut(i32, i32) -> bool,
     ) {
         let raw = match raw {
-            // Minecraft leaves 0-byte region files where nothing was saved.
             Ok(raw) if raw.is_empty() => return,
             Ok(raw) if raw.len() >= 8192 => raw,
             Ok(_) => {
@@ -2065,67 +2322,12 @@ impl<'a> AnvilLoader<'a> {
             &raw,
             coords,
             &mut budget,
+            deadline,
+            near_eye,
             external,
             keep,
             |_, _, _| true,
-            |cx, cz, content, root| {
-                let mut root = match root {
-                    Ok(root) => root,
-                    Err(err) => {
-                        self.scene
-                            .warn(format!("{name}, chunk ({cx}, {cz}): {err}"));
-                        return true;
-                    }
-                };
-                // Modern root-level sections start in 1.18. The renderer is tested through 1.21.1.
-                if let Some(version) = root.get("DataVersion")
-                    && !version
-                        .as_i32()
-                        .is_some_and(|id| (2860..=3955).contains(&id))
-                {
-                    let version = version
-                        .as_i32()
-                        .map_or_else(|| "invalid".to_owned(), |v| v.to_string());
-                    self.scene.warn(format!(
-                        "{name}, chunk ({cx}, {cz}): unknown DataVersion {version}"
-                    ));
-                }
-                if is_region {
-                    if self.chunks_read >= MAX_SCENE_CHUNKS {
-                        self.scene.warn(format!(
-                            "{name}, chunk ({cx}, {cz}): scene chunk limit exceeded"
-                        ));
-                        return false;
-                    }
-                    self.scene.origin = Origin::Region(cx, cz);
-                    if ingest_region_chunk(&mut self.scene, cx, cz, &mut root, self.assets) {
-                        self.chunks_read += 1;
-                    }
-                    self.scene.origin = Origin::None;
-                    if let Some(ch) = self.scene.chunks.get_mut(&(cx, cz)) {
-                        ch.content = content.all;
-                        ch.content_tags = content.tags;
-                        ch.content_raw = content.raw;
-                    }
-                } else if root
-                    .get("Entities")
-                    .or_else(|| root.get("entities"))
-                    .and_then(NbtValue::as_list)
-                    .is_none()
-                {
-                    self.scene.warn(format!(
-                        "{name}, chunk ({cx}, {cz}): missing or invalid entity list"
-                    ));
-                } else {
-                    self.scene.origin = Origin::Entities(cx, cz);
-                    ingest_entity_chunk(&mut self.scene, &root, self.assets);
-                    self.scene.origin = Origin::None;
-                    self.scene
-                        .entity_content
-                        .insert((cx, cz), (content.all, content.raw));
-                }
-                true
-            },
+            |cx, cz, content, root| self.ingest_chunk(name, is_region, cx, cz, content, root),
         );
     }
 
@@ -2448,48 +2650,115 @@ fn ingest_region_chunk(
                 continue;
             }
 
-            let mut blocks = Box::new([0u16; 4096]);
-            let mut non_empty = false;
-            for (i, &pi_u16) in unpacked.iter().enumerate() {
-                let pi = pi_u16 as usize;
-                if invisible_lights[pi] > 0 {
-                    if pending_lights.len() < MAX_CHUNK_LIGHTS {
-                        let (ly, lz, lx) = ((i >> 8) & 15, (i >> 4) & 15, i & 15);
-                        pending_lights.push((
-                            cx * 16 + lx as i32,
-                            sy * 16 + ly as i32,
-                            cz * 16 + lz as i32,
-                            invisible_lights[pi],
-                        ));
-                    } else {
-                        dropped_lights += 1;
+            let any_light = has_light_block
+                || pal_ids
+                    .iter()
+                    .any(|&id| id != 0 && scene.defs[id as usize].light_level > 0);
+            let (packed, non_empty) = if pal_ids.len() <= 256 {
+                let mut cells = Box::new([0u8; 4096]);
+                let mut non_empty = false;
+                if any_light {
+                    for (i, &pi_u16) in unpacked.iter().enumerate() {
+                        let pi = pi_u16 as usize;
+                        cells[i] = pi as u8;
+                        if invisible_lights[pi] > 0 {
+                            if pending_lights.len() < MAX_CHUNK_LIGHTS {
+                                let (ly, lz, lx) = ((i >> 8) & 15, (i >> 4) & 15, i & 15);
+                                pending_lights.push((
+                                    cx * 16 + lx as i32,
+                                    sy * 16 + ly as i32,
+                                    cz * 16 + lz as i32,
+                                    invisible_lights[pi],
+                                ));
+                            } else {
+                                dropped_lights += 1;
+                            }
+                        }
+                        let id = pal_ids[pi];
+                        if id == 0 {
+                            continue;
+                        }
+                        non_empty = true;
+                        let lvl = scene.defs[id as usize].light_level;
+                        if lvl > 0 {
+                            if pending_lights.len() < MAX_CHUNK_LIGHTS {
+                                let (ly, lz, lx) = ((i >> 8) & 15, (i >> 4) & 15, i & 15);
+                                pending_lights.push((
+                                    cx * 16 + lx as i32,
+                                    sy * 16 + ly as i32,
+                                    cz * 16 + lz as i32,
+                                    lvl,
+                                ));
+                            } else {
+                                dropped_lights += 1;
+                            }
+                        }
+                    }
+                } else {
+                    let mut seen_non_air = false;
+                    for (dst, &pi_u16) in cells.iter_mut().zip(unpacked.iter()) {
+                        let pi = pi_u16 as usize;
+                        *dst = pi as u8;
+                        seen_non_air |= pal_ids[pi] != 0;
+                    }
+                    non_empty = seen_non_air;
+                }
+                (
+                    non_empty.then(|| Blocks::Narrow {
+                        palette: pal_ids.clone().into_boxed_slice(),
+                        cells,
+                    }),
+                    non_empty,
+                )
+            } else {
+                let mut blocks = Box::new([0u16; 4096]);
+                let mut non_empty = false;
+                for (i, &pi_u16) in unpacked.iter().enumerate() {
+                    let pi = pi_u16 as usize;
+                    if invisible_lights[pi] > 0 {
+                        if pending_lights.len() < MAX_CHUNK_LIGHTS {
+                            let (ly, lz, lx) = ((i >> 8) & 15, (i >> 4) & 15, i & 15);
+                            pending_lights.push((
+                                cx * 16 + lx as i32,
+                                sy * 16 + ly as i32,
+                                cz * 16 + lz as i32,
+                                invisible_lights[pi],
+                            ));
+                        } else {
+                            dropped_lights += 1;
+                        }
+                    }
+                    let id = pal_ids[pi];
+                    if id == 0 {
+                        continue;
+                    }
+                    blocks[i] = id;
+                    non_empty = true;
+                    if any_light {
+                        let lvl = scene.defs[id as usize].light_level;
+                        if lvl > 0 {
+                            if pending_lights.len() < MAX_CHUNK_LIGHTS {
+                                let (ly, lz, lx) = ((i >> 8) & 15, (i >> 4) & 15, i & 15);
+                                pending_lights.push((
+                                    cx * 16 + lx as i32,
+                                    sy * 16 + ly as i32,
+                                    cz * 16 + lz as i32,
+                                    lvl,
+                                ));
+                            } else {
+                                dropped_lights += 1;
+                            }
+                        }
                     }
                 }
-                let id = pal_ids[pi];
-                if id == 0 {
-                    continue;
-                }
-                blocks[i] = id;
-                non_empty = true;
-                let lvl = scene.defs[id as usize].light_level;
-                if lvl > 0 && pending_lights.len() < MAX_CHUNK_LIGHTS {
-                    let (ly, lz, lx) = ((i >> 8) & 15, (i >> 4) & 15, i & 15);
-                    pending_lights.push((
-                        cx * 16 + lx as i32,
-                        sy * 16 + ly as i32,
-                        cz * 16 + lz as i32,
-                        lvl,
-                    ));
-                } else if lvl > 0 {
-                    dropped_lights += 1;
-                }
-            }
+                (non_empty.then(|| Blocks::pack(blocks)), non_empty)
+            };
             if non_empty {
                 pending_sections.push((
                     sy,
                     SectionData {
                         uniform: 0,
-                        blocks: Some(Blocks::pack(blocks)),
+                        blocks: packed,
                         sky_light: sky_l,
                         block_light: blk_l,
                         sky_saved,
@@ -3913,7 +4182,7 @@ const MAX_INCREMENTAL_CHUNKS: usize = 512;
 /// Most chunks a scene loaded around cameras grows to before the next
 /// camera far from them reloads only its own surroundings: about four
 /// default render distances, so memory stays bounded on large maps.
-const MAX_LAZY_CHUNKS: usize = 800;
+const MAX_LAZY_CHUNKS: usize = 1024;
 
 type ChunkRoot = Result<FxHashMap<String, NbtValue>, String>;
 
@@ -3997,13 +4266,6 @@ impl WorldScene {
                 }
                 processed = true;
                 processed_names.push(name.clone());
-                let raw = read_file_limited(&path, MAX_REGION_BYTES)?;
-                if raw.is_empty() {
-                    continue;
-                }
-                if raw.len() < 8192 {
-                    return Err(format!("{name}: truncated region header"));
-                }
                 let sub = path.parent().unwrap_or(zip_path);
                 let external = |cx, cz| {
                     read_file_limited(&sub.join(format!("c.{cx}.{cz}.mcc")), MAX_EXTERNAL_BYTES)
@@ -4014,10 +4276,12 @@ impl WorldScene {
                     &mut entities
                 };
                 let mut budget = NbtBudget::new(MAX_REGION_NBT);
-                parse_region_filtered(
-                    &raw,
+                parse_region_file_filtered(
+                    &path,
                     coords,
                     &mut budget,
+                    deadline,
+                    None,
                     external,
                     |cx, cz| missing.contains(&(cx, cz)),
                     |_, _, _| true,
@@ -4025,7 +4289,8 @@ impl WorldScene {
                         out.push(((cx, cz), hash, root));
                         true
                     },
-                );
+                )
+                .map_err(|err| format!("{name}: {err}"))?;
             }
             let region_keys: FxHashSet<(i32, i32)> = region.iter().map(|(k, _, _)| *k).collect();
             let entity_keys: FxHashSet<(i32, i32)> = entities.iter().map(|(k, _, _)| *k).collect();
@@ -4087,6 +4352,8 @@ impl WorldScene {
                 &raw,
                 coords,
                 &mut budget,
+                deadline,
+                None,
                 external,
                 |cx, cz| missing.contains(&(cx, cz)),
                 |_, _, _| true,
@@ -4172,6 +4439,8 @@ impl WorldScene {
                 &raw,
                 coords,
                 &mut budget,
+                None,
+                None,
                 external,
                 |cx, cz| area.is_none_or(|a| a.contains(&(cx, cz))),
                 |cx, cz, check| {
@@ -4333,13 +4602,6 @@ impl WorldScene {
                 seen.insert(coords);
                 continue;
             }
-            let raw = read_file_limited(&path, MAX_REGION_BYTES)?;
-            if raw.is_empty() {
-                continue;
-            }
-            if raw.len() < 8192 {
-                return Err(format!("{name}: truncated region header"));
-            }
             let sub = path.parent().unwrap_or(dir);
             let external = |cx, cz| {
                 read_file_limited(&sub.join(format!("c.{cx}.{cz}.mcc")), MAX_EXTERNAL_BYTES)
@@ -4352,10 +4614,12 @@ impl WorldScene {
             let chunks = &self.chunks;
             let entity_content = &self.entity_content;
             let mut budget = NbtBudget::new(MAX_REGION_NBT);
-            parse_region_filtered(
-                &raw,
+            parse_region_file_filtered(
+                &path,
                 coords,
                 &mut budget,
+                None,
+                None,
                 external,
                 |cx, cz| area.is_none_or(|a| a.contains(&(cx, cz))),
                 |cx, cz, check| {
@@ -4403,7 +4667,8 @@ impl WorldScene {
                     over |= out.len() > MAX_INCREMENTAL_CHUNKS;
                     !over
                 },
-            );
+            )
+            .map_err(|err| format!("{name}: {err}"))?;
             if over {
                 return Err(format!(
                     "over {MAX_INCREMENTAL_CHUNKS} changed chunks{}",

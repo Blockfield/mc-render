@@ -23,6 +23,7 @@ const TRI: u8 = 16;
 const FLIP: u8 = 32;
 /// Display faces keep the colour computed when the frame built them.
 const ENTITY: u8 = 64;
+const AXIS_ALIGNED: u8 = 128;
 /// Corner colour byte that marks a face not lit yet.
 const UNLIT: u8 = u8::MAX;
 const UNLIT_CORNERS: Corners = [[UNLIT; 3]; 4];
@@ -160,12 +161,37 @@ impl SectionMesh {
     }
 }
 
+struct PrebakedFace {
+    cull_mask: u16,
+    o: Point,
+    e1: Point,
+    e2: Point,
+    uv: [f32; 2],
+    du: [f32; 2],
+    dv: [f32; 2],
+    tex: u32,
+    tint: [u8; 3],
+    axis: [i8; 3],
+    tint_kind: TintKind,
+    flags: u8,
+}
+
+struct PrebakedModel {
+    owner: Weak<BakedModel>,
+    faces: Vec<PrebakedFace>,
+    has_slow: bool,
+}
+
 /// Cached section meshes; see the module docs.
 pub(crate) struct Cache {
     scene: Weak<WorldScene>,
     lighting: Option<(Environment, bool)>,
     textures: Textures,
+    prebaked: FxHashMap<usize, PrebakedModel>,
     sections: FxHashMap<(i32, i32, i32), SectionMesh>,
+    padded: Box<[u16; PAD * PAD * PAD]>,
+    replaced: Box<[bool; PAD * PAD * PAD]>,
+    scratch_faces: Vec<Face>,
     bytes: usize,
     budget: usize,
     clock: u64,
@@ -192,7 +218,7 @@ pub struct Stats {
     pub mesh_mib: usize,
 }
 
-const DEFAULT_MESH_BYTES: usize = 72 << 20;
+const DEFAULT_MESH_BYTES: usize = 96 << 20;
 /// Textures (baked display text and block faces) kept between shots; older
 /// caches are dropped whole with their section meshes once this grows past.
 const TEXTURE_BUDGET_BYTES: usize = 12 << 20;
@@ -211,7 +237,11 @@ impl Default for Cache {
             scene: Weak::new(),
             lighting: None,
             textures: Textures::default(),
+            prebaked: FxHashMap::default(),
             sections: FxHashMap::default(),
+            padded: Box::new([0u16; PAD * PAD * PAD]),
+            replaced: Box::new([false; PAD * PAD * PAD]),
+            scratch_faces: Vec::new(),
             bytes: 0,
             budget,
             clock: 0,
@@ -230,6 +260,7 @@ struct Builder<'a> {
     world: &'a WorldScene,
     lut: &'a [[Rgb; 16]; 16],
     textures: &'a mut Textures,
+    prebaked: &'a mut FxHashMap<usize, PrebakedModel>,
     faces: Vec<Face>,
 }
 
@@ -237,8 +268,13 @@ struct Builder<'a> {
 /// neighbours, so culling reads plain arrays.
 const PAD: usize = 18;
 
-fn padded_ids(world: &WorldScene, cx: i32, sy: i32, cz: i32) -> Box<[u16; PAD * PAD * PAD]> {
-    let mut grid = Box::new([0u16; PAD * PAD * PAD]);
+fn fill_padded_ids(
+    grid: &mut [u16; PAD * PAD * PAD],
+    world: &WorldScene,
+    cx: i32,
+    sy: i32,
+    cz: i32,
+) {
     let at = |x: i32, y: i32, z: i32| {
         ((y + 1) as usize * PAD + (z + 1) as usize) * PAD + (x + 1) as usize
     };
@@ -249,15 +285,45 @@ fn padded_ids(world: &WorldScene, cx: i32, sy: i32, cz: i32) -> Box<[u16; PAD * 
             .and_then(|ch| ch.sections.get(&sy))
     };
     if let Some(sec) = section(cx, sy, cz) {
-        for y in 0..16 {
-            for z in 0..16 {
-                for x in 0..16 {
-                    grid[at(x, y, z)] = sec.block_at(x as usize, y as usize, z as usize);
+        match &sec.blocks {
+            Some(crate::world::Blocks::Narrow { palette, cells }) => {
+                for y in 0..16usize {
+                    for z in 0..16usize {
+                        let src = (y << 8) | (z << 4);
+                        let dst = ((y + 1) * PAD + (z + 1)) * PAD + 1;
+                        for x in 0..16usize {
+                            grid[dst + x] = palette[usize::from(cells[src + x])];
+                        }
+                    }
+                }
+            }
+            Some(crate::world::Blocks::Wide(ids)) => {
+                for y in 0..16usize {
+                    for z in 0..16usize {
+                        let src = (y << 8) | (z << 4);
+                        let dst = ((y + 1) * PAD + (z + 1)) * PAD + 1;
+                        grid[dst..dst + 16].copy_from_slice(&ids[src..src + 16]);
+                    }
+                }
+            }
+            None => {
+                let u = sec.uniform;
+                for y in 0..16usize {
+                    for z in 0..16usize {
+                        let dst = ((y + 1) * PAD + (z + 1)) * PAD + 1;
+                        grid[dst..dst + 16].fill(u);
+                    }
                 }
             }
         }
+    } else {
+        for y in 0..16usize {
+            for z in 0..16usize {
+                let dst = ((y + 1) * PAD + (z + 1)) * PAD + 1;
+                grid[dst..dst + 16].fill(0);
+            }
+        }
     }
-    // Neighbour layers: (offset of the neighbour section, its cell, our cell).
     type Cell3 = fn(i32, i32) -> (i32, i32, i32);
     let faces: [((i32, i32, i32), Cell3, Cell3); 6] = [
         ((0, -1, 0), |a, b| (a, 15, b), |a, b| (a, -1, b)),
@@ -268,23 +334,35 @@ fn padded_ids(world: &WorldScene, cx: i32, sy: i32, cz: i32) -> Box<[u16; PAD * 
         ((1, 0, 0), |a, b| (0, a, b), |a, b| (16, a, b)),
     ];
     for ((dx, dy, dz), theirs, ours) in faces {
-        let Some(sec) = section(cx + dx, sy + dy, cz + dz) else {
-            continue;
-        };
-        for a in 0..16 {
-            for b in 0..16 {
-                let (x, y, z) = theirs(a, b);
-                let (px, py, pz) = ours(a, b);
-                grid[at(px, py, pz)] = sec.block_at(x as usize, y as usize, z as usize);
+        if let Some(sec) = section(cx + dx, sy + dy, cz + dz) {
+            for a in 0..16 {
+                for b in 0..16 {
+                    let (x, y, z) = theirs(a, b);
+                    let (px, py, pz) = ours(a, b);
+                    grid[at(px, py, pz)] = sec.block_at(x as usize, y as usize, z as usize);
+                }
+            }
+        } else {
+            for a in 0..16 {
+                for b in 0..16 {
+                    let (px, py, pz) = ours(a, b);
+                    grid[at(px, py, pz)] = 0;
+                }
             }
         }
     }
-    grid
 }
 
 impl Builder<'_> {
     /// Faces of one section, in the shared frame of block coordinates.
-    fn section(&mut self, cx: i32, sy: i32, cz: i32) {
+    fn section(
+        &mut self,
+        grid: &mut [u16; PAD * PAD * PAD],
+        replaced: &mut [bool; PAD * PAD * PAD],
+        cx: i32,
+        sy: i32,
+        cz: i32,
+    ) {
         let w = self.world;
         let Some(chunk) = w.chunks.get(&(cx, cz)) else {
             return;
@@ -295,15 +373,56 @@ impl Builder<'_> {
         if sec.blocks.is_none() && sec.uniform == 0 {
             return;
         }
-        // Replaced cells read as non-opaque through the world lookups.
-        let exact = (-1..=1).any(|dx| {
-            (-1..=1).any(|dz| {
+        let x0 = cx * 16 - 1;
+        let x1 = cx * 16 + 16;
+        let y0 = sy * 16 - 1;
+        let y1 = sy * 16 + 16;
+        let z0 = cz * 16 - 1;
+        let z1 = cz * 16 + 16;
+        let mut replaced_indices: Vec<usize> = Vec::new();
+        for (dx, dz) in [(0, 0), (-1, 0), (1, 0), (0, -1), (0, 1)] {
+            if let Some(ch) = w.chunks.get(&(cx + dx, cz + dz))
+                && !ch.replaced_blocks.is_empty()
+            {
+                for &(rx, ry, rz) in &ch.replaced_blocks {
+                    if rx >= x0 && rx <= x1 && ry >= y0 && ry <= y1 && rz >= z0 && rz <= z1 {
+                        let p = ((ry - y0) as usize * PAD + (rz - z0) as usize) * PAD
+                            + (rx - x0) as usize;
+                        replaced[p] = true;
+                        replaced_indices.push(p);
+                    }
+                }
+            }
+        }
+        let has_replaced = !replaced_indices.is_empty();
+        if !has_replaced
+            && sec.blocks.is_none()
+            && sec.uniform != 0
+            && w.defs[sec.uniform as usize].opaque
+            && w.defs[sec.uniform as usize].fluid.is_none()
+        {
+            let all_opaque_neighbors = [
+                (0, -1, 0),
+                (0, 1, 0),
+                (0, 0, -1),
+                (0, 0, 1),
+                (-1, 0, 0),
+                (1, 0, 0),
+            ]
+            .into_iter()
+            .all(|(dx, dy, dz)| {
                 w.chunks
                     .get(&(cx + dx, cz + dz))
-                    .is_some_and(|ch| !ch.replaced_blocks.is_empty())
-            })
-        });
-        let grid = padded_ids(w, cx, sy, cz);
+                    .and_then(|ch| ch.sections.get(&(sy + dy)))
+                    .is_some_and(|n| {
+                        n.blocks.is_none() && n.uniform != 0 && w.defs[n.uniform as usize].opaque
+                    })
+            });
+            if all_opaque_neighbors {
+                return;
+            }
+        }
+        fill_padded_ids(grid, w, cx, sy, cz);
         const STRIDE: [isize; 6] = [
             -((PAD * PAD) as isize),
             (PAD * PAD) as isize,
@@ -320,32 +439,37 @@ impl Builder<'_> {
                     if id == 0 {
                         continue;
                     }
+                    if has_replaced && replaced[p] {
+                        continue;
+                    }
+                    let def = &w.defs[id as usize];
+                    let mut ob = 0u16;
+                    if has_replaced {
+                        for (dir, &stride) in STRIDE.iter().enumerate() {
+                            let np = (p as isize + stride) as usize;
+                            let n = grid[np];
+                            if n != 0 && w.defs[n as usize].opaque && !replaced[np] {
+                                ob |= 1 << dir;
+                            }
+                        }
+                    } else {
+                        for (dir, &stride) in STRIDE.iter().enumerate() {
+                            let n = grid[(p as isize + stride) as usize];
+                            if n != 0 && w.defs[n as usize].opaque {
+                                ob |= 1 << dir;
+                            }
+                        }
+                    }
+                    if def.opaque && def.fluid.is_none() && ob == 63 {
+                        continue;
+                    }
                     let (x, y, z) = (
                         cx * 16 + lx as i32,
                         sy * 16 + ly as i32,
                         cz * 16 + lz as i32,
                     );
-                    if exact && chunk.replaced_blocks.contains(&(x, y, z)) {
-                        continue;
-                    }
-                    let def = &w.defs[id as usize];
-                    let neighbour = |dir: usize| grid[(p as isize + STRIDE[dir]) as usize];
-                    let opaque_bits = || {
-                        (0..6).fold(0u16, |bits, dir| {
-                            let n = neighbour(dir);
-                            if n != 0 && w.defs[n as usize].opaque {
-                                bits | 1 << dir
-                            } else {
-                                bits
-                            }
-                        })
-                    };
-                    // Most cells are buried opaque blocks: reject them first.
-                    if def.opaque && def.fluid.is_none() && !exact && opaque_bits() == 63 {
-                        continue;
-                    }
                     if let Some(fluid) = &def.fluid {
-                        self.fluid(x, y, z, fluid);
+                        self.fluid(grid, lx, ly, lz, x, y, z, fluid);
                     }
                     if def.fluid_only {
                         continue;
@@ -354,27 +478,24 @@ impl Builder<'_> {
                     if model.is_none() && def.first_invisible {
                         continue;
                     }
-                    let mut mask = if exact {
-                        block_cull_mask(w, def, model, x, y, z, id)
-                    } else {
-                        let mut mask = 0;
-                        if def.cull_same_neighbor {
-                            for dir in 0..6 {
-                                let n = neighbour(dir);
-                                if n == id || (def.is_water && w.defs[n as usize].is_water) {
-                                    mask |= 1 << dir;
-                                }
+                    let mut mask = 0u16;
+                    if def.cull_same_neighbor {
+                        for (dir, &stride) in STRIDE.iter().enumerate() {
+                            let n = grid[(p as isize + stride) as usize];
+                            if n == id || (def.is_water && w.defs[n as usize].is_water) {
+                                mask |= 1 << dir;
                             }
                         }
-                        if let Some(dirs) = model.map(|m| m.cullface_dirs).filter(|&d| d != 0) {
-                            mask |= (opaque_bits() & u16::from(dirs)) << 6;
-                        }
-                        mask
-                    };
-                    // Cull interior leaf faces so a forest stays small.
-                    if crate::assets::is_leaves_name(&def.name) {
-                        for dir in 0..6 {
-                            if neighbour(dir) == id {
+                    }
+                    if let Some(dirs) = model.map(|m| m.cullface_dirs).filter(|&d| d != 0) {
+                        mask |= (ob & u16::from(dirs)) << 6;
+                    } else if model.is_none() {
+                        mask |= ob << 6;
+                    }
+                    if def.is_leaves {
+                        for (dir, &stride) in STRIDE.iter().enumerate() {
+                            let n = grid[(p as isize + stride) as usize];
+                            if n != 0 && w.defs[n as usize].is_leaves {
                                 mask |= 1 << dir;
                             }
                         }
@@ -383,36 +504,36 @@ impl Builder<'_> {
                         continue;
                     }
                     match model {
-                        Some(model) => self.model(
-                            model,
-                            Affine3x4::translation(x as f64, y as f64, z as f64),
-                            [x, y, z],
-                            mask,
-                            None,
-                        ),
+                        Some(model) => self.block_model(model, [x, y, z], mask),
                         None => self.fallback_cube(def, [x, y, z], mask),
                     }
                 }
             }
         }
-        // Down faces of the lowest loaded layer face the void.
+        for p in replaced_indices {
+            replaced[p] = false;
+        }
         let bottom = w.min_y;
-        self.faces.retain(|f| {
-            !(f.axis[1] < 0
-                && f.flags & ENTITY == 0
-                && f.o[1] <= bottom as f32 + 1e-3
-                && f.e1[1] == 0.
-                && f.e2[1] == 0.)
-        });
+        if sy * 16 <= bottom {
+            self.faces.retain(|f| {
+                !(f.axis[1] < 0
+                    && f.flags & ENTITY == 0
+                    && f.o[1] <= bottom as f32 + 1e-3
+                    && f.e1[1] == 0.
+                    && f.e2[1] == 0.)
+            });
+        }
     }
 
     fn fallback_cube(&mut self, def: &crate::world::BlockDef, [x, y, z]: [i32; 3], mask: u16) {
         let tex = self.textures.plain(def.fallback_color);
-        let flags = if def.light_level >= 12 {
-            EMISSIVE
-        } else {
-            SHADE
-        } | if def.transparent { TRANSLUCENT } else { 0 };
+        let flags = AXIS_ALIGNED
+            | if def.light_level >= 12 {
+                EMISSIVE
+            } else {
+                SHADE
+            }
+            | if def.transparent { TRANSLUCENT } else { 0 };
         for fi in 0..6 {
             if mask & (1 << fi) != 0 || mask & (1 << (fi + 6)) != 0 {
                 continue;
@@ -499,10 +620,32 @@ impl Builder<'_> {
         (self.faces.len() <= MAX_ENTITY_FACES).then_some(())
     }
 
-    /// Water or lava in one cell, shaped like the ray path's `intersect_fluid`.
-    fn fluid(&mut self, x: i32, y: i32, z: i32, fluid: &FluidDef) {
+    #[allow(clippy::too_many_arguments)]
+    fn fluid(
+        &mut self,
+        grid: &[u16; PAD * PAD * PAD],
+        lx: usize,
+        ly: usize,
+        lz: usize,
+        x: i32,
+        y: i32,
+        z: i32,
+        fluid: &FluidDef,
+    ) {
         let w = self.world;
-        let at = |dx, dy, dz| &w.defs[w.block_id_at(x + dx, y + dy, z + dz) as usize];
+        let at = |dx: i32, dy: i32, dz: i32| {
+            let nx = lx as i32 + dx;
+            let ny = ly as i32 + dy;
+            let nz = lz as i32 + dz;
+            let in_face_pad = (dx == 0) as u8 + (dy == 0) as u8 + (dz == 0) as u8 >= 2;
+            let in_core = (0..16).contains(&nx) && (0..16).contains(&ny) && (0..16).contains(&nz);
+            let id = if in_core || in_face_pad {
+                grid[((ny + 1) as usize * PAD + (nz + 1) as usize) * PAD + (nx + 1) as usize]
+            } else {
+                w.block_id_at(x + dx, y + dy, z + dz)
+            };
+            &w.defs[id as usize]
+        };
         let same =
             |def: &crate::world::BlockDef| def.fluid.as_ref().is_some_and(|f| f.lava == fluid.lava);
         let capped = same(at(0, 1, 0));
@@ -521,6 +664,11 @@ impl Builder<'_> {
             }
         };
         let (north, south, west, east) = (height(0, -1), height(0, 1), height(-1, 0), height(1, 0));
+        let below = at(0, -1, 0);
+        let draw_bottom = !below.solid && !same(below);
+        if capped && north != 0.0 && south != 0.0 && west != 0.0 && east != 0.0 && !draw_bottom {
+            return;
+        }
         let [nw, ne, sw, se] = if capped {
             [1.0; 4]
         } else {
@@ -578,7 +726,6 @@ impl Builder<'_> {
                 this.faces.push(face);
             };
         if !capped {
-            // Flow depends on neighbouring levels before corner smoothing.
             let drop_to = |dx, dz| {
                 let neighbor = at(dx, 0, dz);
                 if let Some(f) = &neighbor.fluid {
@@ -596,37 +743,60 @@ impl Builder<'_> {
             let fx = drop_to(1, 0) - drop_to(-1, 0);
             let fz = drop_to(0, 1) - drop_to(0, -1);
             let len = (fx * fx + fz * fz).sqrt();
-            type Uv = Box<dyn Fn(f64, f64) -> [f64; 2]>;
-            let (tex, uv): (u32, Uv) = if len > 1e-7 {
-                (
-                    flow,
-                    Box::new(move |px, pz| {
+            let flat = (nw - ne).abs() < 1e-6 && (nw - sw).abs() < 1e-6 && (nw - se).abs() < 1e-6;
+            if flat && len <= 1e-7 {
+                let flags = flags | AXIS_ALIGNED;
+                self.faces.push(Face {
+                    o: [base[0], base[1] + nw as f32, base[2]],
+                    e1: [0., 0., 1.],
+                    e2: [1., 0., 0.],
+                    uv: [0., 0.],
+                    du: [0., 1.],
+                    dv: [1., 0.],
+                    color: Cell::new(UNLIT_CORNERS),
+                    block: [x, y, z],
+                    tex: still,
+                    tint: [255; 3],
+                    axis: [0, 1, 0],
+                    tint_kind,
+                    flags,
+                });
+            } else {
+                type FluidUv = fn(f64, f64, f64, f64, f64) -> [f64; 2];
+                let (tex, uv_at): (u32, FluidUv) = if len > 1e-7 {
+                    (flow, |px, pz, fx, fz, len| {
                         let (a, b) = ((px - 0.5) * 0.5 / len, (pz - 0.5) * 0.5 / len);
                         [0.5 + a * fz - b * fx, 0.5 + a * fx + b * fz]
-                    }),
-                )
-            } else {
-                (still, Box::new(|px, pz| [px, pz]))
-            };
-            // Two planes share the NW-SE diagonal, as in the ray path.
-            let (pnw, pne, pse, psw) = ([0., nw, 0.], [1., ne, 0.], [1., se, 1.], [0., sw, 1.]);
-            let up = [0, 1, 0];
-            tri(
-                self,
-                [pnw, pse, pne],
-                [uv(0., 0.), uv(1., 1.), uv(1., 0.)],
-                tex,
-                up,
-            );
-            tri(
-                self,
-                [pnw, psw, pse],
-                [uv(0., 0.), uv(0., 1.), uv(1., 1.)],
-                tex,
-                up,
-            );
+                    })
+                } else {
+                    (still, |px, pz, _, _, _| [px, pz])
+                };
+                let (pnw, pne, pse, psw) = ([0., nw, 0.], [1., ne, 0.], [1., se, 1.], [0., sw, 1.]);
+                let up = [0, 1, 0];
+                tri(
+                    self,
+                    [pnw, pse, pne],
+                    [
+                        uv_at(0., 0., fx, fz, len),
+                        uv_at(1., 1., fx, fz, len),
+                        uv_at(1., 0., fx, fz, len),
+                    ],
+                    tex,
+                    up,
+                );
+                tri(
+                    self,
+                    [pnw, psw, pse],
+                    [
+                        uv_at(0., 0., fx, fz, len),
+                        uv_at(0., 1., fx, fz, len),
+                        uv_at(1., 1., fx, fz, len),
+                    ],
+                    tex,
+                    up,
+                );
+            }
         }
-        // Exposed sides up to the interpolated top, flow texture.
         for (neighbor, axis, start, end, a0, a1) in [
             (north, [0, 0, -1], nw, ne, [0., 0., 0.], [1., 0., 0.]),
             (south, [0, 0, 1], sw, se, [0., 0., 1.], [1., 0., 1.]),
@@ -669,27 +839,150 @@ impl Builder<'_> {
                 axis,
             );
         }
-        let below = at(0, -1, 0);
-        if !below.solid && !same(below) {
-            let down = [0, -1, 0];
-            tri(
-                self,
-                [[0., 0., 0.], [1., 0., 0.], [1., 0., 1.]],
-                [[0., 0.], [1., 0.], [1., 1.]],
-                still,
-                down,
+        if draw_bottom {
+            self.faces.push(Face {
+                o: base,
+                e1: [1., 0., 0.],
+                e2: [0., 0., 1.],
+                uv: [0., 0.],
+                du: [1., 0.],
+                dv: [0., 1.],
+                color: Cell::new(UNLIT_CORNERS),
+                block: [x, y, z],
+                tex: still,
+                tint: [255; 3],
+                axis: [0, -1, 0],
+                tint_kind,
+                flags,
+            });
+        }
+    }
+
+    fn block_model(&mut self, model: &Arc<BakedModel>, [x, y, z]: [i32; 3], mask: u16) {
+        let key = Arc::as_ptr(model) as usize;
+        let hit = self
+            .prebaked
+            .get(&key)
+            .is_some_and(|e| e.owner.strong_count() > 0);
+        if !hit {
+            if self.prebaked.len() > 8192 {
+                self.prebaked.clear();
+            }
+            let block_ao = model.full_opaque;
+            let mut faces = Vec::new();
+            let mut has_slow = !model.tris.is_empty();
+            for el in &model.elements {
+                if el.has_rot {
+                    has_slow = true;
+                    continue;
+                }
+                let b = &el.box_aabb;
+                let min = [b.min_x, b.min_y, b.min_z];
+                let max = [b.max_x, b.max_y, b.max_z];
+                for (fi, f) in el.faces.iter().enumerate() {
+                    if !f.present {
+                        continue;
+                    }
+                    let Some(tex) = &f.tex else {
+                        continue;
+                    };
+                    let axis = [1, 2, 0][fi / 2];
+                    let sign = if fi % 2 == 0 { -1.0f32 } else { 1.0f32 };
+                    let mut normal = [0.0f32; 3];
+                    normal[axis] = sign;
+                    let mut axis_i8 = [0i8; 3];
+                    axis_i8[axis] = sign as i8;
+                    let mut uv = [[0.; 2]; 4];
+                    let corners: [Point; 4] = std::array::from_fn(|i| {
+                        let mut p = min;
+                        if fi % 2 == 1 {
+                            p[axis] = max[axis];
+                        }
+                        for a in 1..=2 {
+                            if if a == 1 { i == 1 || i == 2 } else { i >= 2 } {
+                                let j = (axis + a) % 3;
+                                p[j] = max[j];
+                            }
+                        }
+                        uv[i] = f.uv_at(fi, p[0], p[1], p[2], b);
+                        [p[0] as f32, p[1] as f32, p[2] as f32]
+                    });
+                    let e1 = sub(corners[1], corners[0]);
+                    let e2 = sub(corners[3], corners[0]);
+                    let cross = [
+                        e1[1] * e2[2] - e1[2] * e2[1],
+                        e1[2] * e2[0] - e1[0] * e2[2],
+                        e1[0] * e2[1] - e1[1] * e2[0],
+                    ];
+                    let mut flags = AXIS_ALIGNED
+                        | if f.shade { SHADE } else { 0 }
+                        | if f.emissive { EMISSIVE } else { 0 }
+                        | if f.translucent { TRANSLUCENT } else { 0 }
+                        | if block_ao { AO } else { 0 };
+                    if cross[0] * normal[0] + cross[1] * normal[1] + cross[2] * normal[2] < 0. {
+                        flags |= FLIP;
+                    }
+                    let cull_mask =
+                        (1u16 << fi) | f.cullface.map_or(0, |dir| 1u16 << (6 + u16::from(dir)));
+                    faces.push(PrebakedFace {
+                        cull_mask,
+                        o: corners[0],
+                        e1,
+                        e2,
+                        uv: uv[0],
+                        du: [uv[1][0] - uv[0][0], uv[1][1] - uv[0][1]],
+                        dv: [uv[3][0] - uv[0][0], uv[3][1] - uv[0][1]],
+                        tex: self.textures.id(tex),
+                        tint: tint_bytes(f.tint),
+                        axis: axis_i8,
+                        tint_kind: f.tint_kind,
+                        flags,
+                    });
+                }
+            }
+            self.prebaked.insert(
+                key,
+                PrebakedModel {
+                    owner: Arc::downgrade(model),
+                    faces,
+                    has_slow,
+                },
             );
-            tri(
-                self,
-                [[0., 0., 0.], [1., 0., 1.], [0., 0., 1.]],
-                [[0., 0.], [1., 1.], [0., 1.]],
-                still,
-                down,
+        }
+        let entry = &self.prebaked[&key];
+        let (bx, by, bz) = (x as f32, y as f32, z as f32);
+        for pf in &entry.faces {
+            if mask & pf.cull_mask != 0 {
+                continue;
+            }
+            self.faces.push(Face {
+                o: [bx + pf.o[0], by + pf.o[1], bz + pf.o[2]],
+                e1: pf.e1,
+                e2: pf.e2,
+                uv: pf.uv,
+                du: pf.du,
+                dv: pf.dv,
+                color: Cell::new(UNLIT_CORNERS),
+                block: [x, y, z],
+                tex: pf.tex,
+                tint: pf.tint,
+                axis: pf.axis,
+                tint_kind: pf.tint_kind,
+                flags: pf.flags,
+            });
+        }
+        if entry.has_slow {
+            self.model_slow(
+                model,
+                Affine3x4::translation(x as f64, y as f64, z as f64),
+                [x, y, z],
+                mask,
+                None,
             );
         }
     }
 
-    fn model(
+    fn model_slow(
         &mut self,
         model: &BakedModel,
         transform: Affine3x4,
@@ -699,6 +992,12 @@ impl Builder<'_> {
     ) {
         let block_ao = model.full_opaque && entity.is_none();
         for el in &model.elements {
+            if entity.is_none() && !el.has_rot {
+                continue;
+            }
+            let b = &el.box_aabb;
+            let min = [b.min_x, b.min_y, b.min_z];
+            let max = [b.max_x, b.max_y, b.max_z];
             let pose = if el.has_rot {
                 match el.inv_mat.invert() {
                     Some(m) => transform.mul(&m),
@@ -711,9 +1010,6 @@ impl Builder<'_> {
                 continue;
             };
             let normals = Affine3x4::normal_matrix_from_inverse(&inv_pose);
-            let b = &el.box_aabb;
-            let min = [b.min_x, b.min_y, b.min_z];
-            let max = [b.max_x, b.max_y, b.max_z];
             for (fi, f) in el.faces.iter().enumerate() {
                 if !f.present || face_culled(f, mask) || (!el.has_rot && mask & (1 << fi) != 0) {
                     continue;
@@ -796,6 +1092,17 @@ impl Builder<'_> {
                 None,
             );
         }
+    }
+
+    fn model(
+        &mut self,
+        model: &BakedModel,
+        transform: Affine3x4,
+        pos: [i32; 3],
+        mask: u16,
+        entity: Option<&DisplayEntity>,
+    ) {
+        self.model_slow(model, transform, pos, mask, entity);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -929,6 +1236,29 @@ impl Vertex {
     }
 }
 
+#[inline(always)]
+fn ceil_usize(v: f32, max: usize) -> usize {
+    if v <= 0.0 {
+        return 0;
+    }
+    if v >= max as f32 {
+        return max;
+    }
+    let i = v as usize;
+    if (i as f32) < v { i + 1 } else { i }
+}
+
+#[inline(always)]
+fn floor_usize(v: f32, max: usize) -> usize {
+    if v <= 0.0 {
+        return 0;
+    }
+    if v >= max as f32 {
+        return max;
+    }
+    v as usize
+}
+
 struct Frame<'a> {
     world: &'a WorldScene,
     lut: &'a [[Rgb; 16]; 16],
@@ -937,6 +1267,15 @@ struct Frame<'a> {
     /// Translucent faces, copied so their section mesh may be dropped.
     alpha: Vec<(f32, Face)>,
     basis: CameraBasisEcho,
+    proj_r: [f64; 3],
+    proj_u: [f64; 3],
+    proj_r32: [f32; 3],
+    proj_u32: [f32; 3],
+    proj_f32: [f32; 3],
+    fog_start: f64,
+    fog_start_sq: f64,
+    fog_safe: f64,
+    fog_safe_sq: f64,
     sky: &'a SkyCtx<'a>,
     reach: Reach,
     /// Terrain fog colour ([`Sky::fog_color`]).
@@ -952,70 +1291,150 @@ impl Frame<'_> {
         if c[0][0] != UNLIT {
             return c.map(unpack_light);
         }
-        let n = face.normal();
-        let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-12);
-        let base = ModelHit {
-            nx: f64::from(n[0] / len),
-            ny: f64::from(n[1] / len),
-            nz: f64::from(n[2] / len),
-            emissive: face.flags & EMISSIVE != 0,
-            ..face_hit(
-                face.axis.map(i32::from),
-                face.flags & SHADE != 0,
-                face.tint_kind,
-            )
-        };
-        let center = face.center();
         let [x, y, z] = face.block;
-        let corners: Corners = std::array::from_fn(|i| {
-            // Just inside the corner, so the sample stays on this block.
-            let (p, _) = face.corner(i);
-            let p: Point = std::array::from_fn(|k| p[k] + (center[k] - p[k]) * 0.02);
-            let f = |k: usize, b: i32| (p[k] - b as f32).clamp(0., 1.);
-            // Face-local (u, v) of smooth_minecraft_light for this side.
-            let (u, v) = match face.axis {
-                [_, a, _] if a != 0 => (f(0, x), 1. - f(2, z)),
-                [a, _, _] if a != 0 => (f(2, z), f(1, y)),
-                _ => (f(0, x), f(1, y)),
-            };
-            let hit = ModelHit { u, v, ..base };
-            let lit = shade_hit(
-                self.world,
-                self.lut,
-                x,
-                y,
-                z,
-                &hit,
-                face.flags & AO != 0,
-                None,
-                None,
-                f64::from(p[0]),
-                f64::from(p[1]),
-                f64::from(p[2]),
-            );
-            let mut c = [lit.r, lit.g, lit.b];
-            if !face.tint_kind.is_dynamic() {
-                for (v, t) in c.iter_mut().zip(face.tint) {
-                    *v *= f32::from(t) / 255.;
-                }
+        let [mut ar, mut ag, mut ab] = if face.tint_kind.is_dynamic() {
+            let def = &self.world.defs[self.world.block_id_at(x, y, z) as usize];
+            self.world
+                .resolve_tint(face.tint_kind, def.tint_param, x, y, z)
+                .unwrap_or([1.0; 3])
+        } else {
+            face.tint.map(|t| f32::from(t) * (1.0 / 255.0))
+        };
+        if face.flags & EMISSIVE != 0 {
+            let packed = [pack_light([ar, ag, ab]); 4];
+            face.color.set(packed);
+            return packed.map(unpack_light);
+        }
+        let [in_x, in_y, in_z] = face.axis.map(i32::from);
+        let face_shade: f32 = if face.flags & SHADE != 0 {
+            if in_y > 0 {
+                1.00
+            } else if in_y < 0 {
+                0.50
+            } else if in_z != 0 {
+                0.80
+            } else {
+                0.60
             }
-            pack_light(c)
-        });
+        } else {
+            1.00
+        };
+        ar *= face_shade;
+        ag *= face_shade;
+        ab *= face_shade;
+
+        let center = face.center();
+        let corners: Corners = if face.flags & AO != 0 {
+            let [c00, c10, c01, c11] =
+                smooth_minecraft_light_corners(self.world, self.lut, x, y, z, in_x, in_y, in_z);
+            std::array::from_fn(|i| {
+                let (p, _) = face.corner(i);
+                let px = p[0] + (center[0] - p[0]) * 0.02;
+                let py = p[1] + (center[1] - p[1]) * 0.02;
+                let pz = p[2] + (center[2] - p[2]) * 0.02;
+                let (u, v) = if in_y != 0 {
+                    (
+                        (px - x as f32).clamp(0., 1.),
+                        1. - (pz - z as f32).clamp(0., 1.),
+                    )
+                } else if in_x != 0 {
+                    ((pz - z as f32).clamp(0., 1.), (py - y as f32).clamp(0., 1.))
+                } else {
+                    ((px - x as f32).clamp(0., 1.), (py - y as f32).clamp(0., 1.))
+                };
+                let lit = c00.lerp(c10, u).lerp(c01.lerp(c11, u), v);
+                pack_light([ar * lit.r, ag * lit.g, ab * lit.b])
+            })
+        } else {
+            let (nx, ny, nz) = if face.flags & AXIS_ALIGNED != 0 {
+                (
+                    f64::from(in_x) * 0.15,
+                    f64::from(in_y) * 0.15,
+                    f64::from(in_z) * 0.15,
+                )
+            } else {
+                let n = face.normal();
+                let inv_len =
+                    0.15 / f64::from((n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-12));
+                (
+                    f64::from(n[0]) * inv_len,
+                    f64::from(n[1]) * inv_len,
+                    f64::from(n[2]) * inv_len,
+                )
+            };
+            let w = self.world;
+            let lut = self.lut;
+            let mut last_sample: Option<((i32, i32, i32), [u8; 3])> = None;
+            std::array::from_fn(|i| {
+                let (p, _) = face.corner(i);
+                let sx = (f64::from(p[0] + (center[0] - p[0]) * 0.02) + nx).floor() as i32;
+                let sy = (f64::from(p[1] + (center[1] - p[1]) * 0.02) + ny).floor() as i32;
+                let sz = (f64::from(p[2] + (center[2] - p[2]) * 0.02) + nz).floor() as i32;
+                if let Some((key, packed)) = last_sample
+                    && key == (sx, sy, sz)
+                {
+                    return packed;
+                }
+                let (mut sk, mut bl) = if !w.is_opaque(sx, sy, sz) {
+                    let (s, b, _) = w.light_at(sx, sy, sz);
+                    (s, b)
+                } else {
+                    (0, 0)
+                };
+                if sk == 0 && bl == 0 && !w.is_opaque(x, y, z) {
+                    let (s, b, _) = w.light_at(x, y, z);
+                    sk = s;
+                    bl = b;
+                }
+                if sk == 0 && bl == 0 {
+                    for (dx, dy, dz) in [
+                        (0, 1, 0),
+                        (1, 0, 0),
+                        (-1, 0, 0),
+                        (0, 0, 1),
+                        (0, 0, -1),
+                        (0, -1, 0),
+                    ] {
+                        let (qx, qy, qz) = (sx + dx, sy + dy, sz + dz);
+                        if !w.is_opaque(qx, qy, qz) {
+                            let (s, b, _) = w.light_at(qx, qy, qz);
+                            sk = sk.max(s);
+                            bl = bl.max(b);
+                        }
+                    }
+                }
+                let lit = lut[sk as usize][bl as usize];
+                let packed = pack_light([ar * lit.r, ag * lit.g, ab * lit.b]);
+                last_sample = Some(((sx, sy, sz), packed));
+                packed
+            })
+        };
         face.color.set(corners);
         corners.map(unpack_light)
     }
 
-    /// Paints the opaque faces of `faces` facing the eye and keeps a copy
-    /// of the translucent ones for `finish`.
     fn faces(&mut self, faces: &[Face]) {
         let eye = self.basis.eye.map(|v| v as f32);
         for face in faces {
-            let n = face.normal();
-            let d = sub(eye, face.o);
-            if d[0] * n[0] + d[1] * n[1] + d[2] * n[2] <= 0. {
+            let facing = if face.flags & AXIS_ALIGNED != 0 {
+                let a = face.axis;
+                if a[1] != 0 {
+                    (eye[1] - face.o[1]) * f32::from(a[1]) > 0.
+                } else if a[0] != 0 {
+                    (eye[0] - face.o[0]) * f32::from(a[0]) > 0.
+                } else {
+                    (eye[2] - face.o[2]) * f32::from(a[2]) > 0.
+                }
+            } else {
+                let n = face.normal();
+                let d = sub(eye, face.o);
+                d[0] * n[0] + d[1] * n[1] + d[2] * n[2] > 0.
+            };
+            if !facing {
                 continue;
             }
             if face.flags & TRANSLUCENT != 0 {
+                let d = sub(eye, face.o);
                 self.alpha
                     .push((d[0] * d[0] + d[1] * d[1] + d[2] * d[2], face.clone()));
             } else {
@@ -1052,10 +1471,17 @@ impl Frame<'_> {
                 }
             }
         }
-        let mut alpha = std::mem::take(&mut self.alpha);
-        alpha.sort_by(|a, b| b.0.total_cmp(&a.0));
-        for (_, face) in &alpha {
-            self.paint(face, false);
+        let alpha = std::mem::take(&mut self.alpha);
+        if !alpha.is_empty() {
+            let mut order: Vec<(f32, usize)> = alpha
+                .iter()
+                .enumerate()
+                .map(|(i, (d, _))| (*d, i))
+                .collect();
+            order.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+            for (_, i) in order {
+                self.paint(&alpha[i].1, false);
+            }
         }
     }
 
@@ -1083,28 +1509,68 @@ impl Frame<'_> {
         let tex = &self.textures[f.tex as usize];
         let mut points = [Vertex::default(); 7];
         let mut len = 0;
-        let view = |i: usize| {
-            let (p, uv) = f.corner(i);
-            let dot = |a: [f64; 3]| {
-                (p[0] as f64 - b.eye[0]) * a[0]
-                    + (p[1] as f64 - b.eye[1]) * a[1]
-                    + (p[2] as f64 - b.eye[2]) * a[2]
-            };
+
+        let ox = f64::from(f.o[0]) - b.eye[0];
+        let oy = f64::from(f.o[1]) - b.eye[1];
+        let oz = f64::from(f.o[2]) - b.eye[2];
+        let vx0 = (ox * self.proj_r[0] + oy * self.proj_r[1] + oz * self.proj_r[2]) as f32;
+        let vy0 = (ox * self.proj_u[0] + oy * self.proj_u[1] + oz * self.proj_u[2]) as f32;
+        let vz0 = (ox * b.forward[0] + oy * b.forward[1] + oz * b.forward[2]) as f32;
+        let dx1 =
+            f.e1[0] * self.proj_r32[0] + f.e1[1] * self.proj_r32[1] + f.e1[2] * self.proj_r32[2];
+        let dy1 =
+            f.e1[0] * self.proj_u32[0] + f.e1[1] * self.proj_u32[1] + f.e1[2] * self.proj_u32[2];
+        let dz1 =
+            f.e1[0] * self.proj_f32[0] + f.e1[1] * self.proj_f32[1] + f.e1[2] * self.proj_f32[2];
+        let dx2 =
+            f.e2[0] * self.proj_r32[0] + f.e2[1] * self.proj_r32[1] + f.e2[2] * self.proj_r32[2];
+        let dy2 =
+            f.e2[0] * self.proj_u32[0] + f.e2[1] * self.proj_u32[1] + f.e2[2] * self.proj_u32[2];
+        let dz2 =
+            f.e2[0] * self.proj_f32[0] + f.e2[1] * self.proj_f32[1] + f.e2[2] * self.proj_f32[2];
+
+        let raw_verts = [
             Vertex {
-                x: (dot(b.right) / b.half_w) as f32,
-                y: (-dot(b.up) / b.half_h) as f32,
-                z: dot(b.forward) as f32,
-                u: uv[0],
-                v: uv[1],
-                s: if i == 1 || i == 2 { 1. } else { 0. },
-                t: if i >= 2 { 1. } else { 0. },
-            }
-        };
+                x: vx0,
+                y: vy0,
+                z: vz0,
+                u: f.uv[0],
+                v: f.uv[1],
+                s: 0.,
+                t: 0.,
+            },
+            Vertex {
+                x: vx0 + dx1,
+                y: vy0 + dy1,
+                z: vz0 + dz1,
+                u: f.uv[0] + f.du[0],
+                v: f.uv[1] + f.du[1],
+                s: 1.,
+                t: 0.,
+            },
+            Vertex {
+                x: vx0 + dx1 + dx2,
+                y: vy0 + dy1 + dy2,
+                z: vz0 + dz1 + dz2,
+                u: f.uv[0] + f.du[0] + f.dv[0],
+                v: f.uv[1] + f.du[1] + f.dv[1],
+                s: 1.,
+                t: 1.,
+            },
+            Vertex {
+                x: vx0 + dx2,
+                y: vy0 + dy2,
+                z: vz0 + dz2,
+                u: f.uv[0] + f.dv[0],
+                v: f.uv[1] + f.dv[1],
+                s: 0.,
+                t: 1.,
+            },
+        ];
         let n = f.corners();
-        let mut prev = view(n - 1);
+        let mut prev = raw_verts[n - 1];
         const NEAR: f32 = 0.05;
-        for i in 0..n {
-            let p = view(i);
+        for &p in &raw_verts[..n] {
             if (prev.z < NEAR) != (p.z < NEAR) {
                 points[len] = prev.mix(p, (NEAR - prev.z) / (p.z - prev.z));
                 len += 1;
@@ -1120,13 +1586,19 @@ impl Frame<'_> {
         }
         let w = b.width as usize;
         let h = b.height as usize;
+        let half_w_px = w as f32 * 0.5;
+        let half_h_px = h as f32 * 0.5;
+        let wf = w as f32;
+        let hf = h as f32;
+        let mut min_x = w;
+        let mut max_x = 0usize;
         let mut min_y = h;
-        let mut max_y = 0;
-        let mut outside = 15;
+        let mut max_y = 0usize;
+        let mut outside = 15u8;
         for p in &mut points[..len] {
             p.z = 1. / p.z;
-            p.x = (1. + p.x * p.z) * (w as f32 * 0.5);
-            p.y = (1. + p.y * p.z) * (h as f32 * 0.5);
+            p.x = (1. + p.x * p.z) * half_w_px;
+            p.y = (1. + p.y * p.z) * half_h_px;
             p.u *= p.z;
             p.v *= p.z;
             p.s *= p.z;
@@ -1134,23 +1606,25 @@ impl Frame<'_> {
             if p.x > 0. {
                 outside &= !1;
             }
-            if p.x < w as f32 {
+            if p.x < wf {
                 outside &= !2;
             }
             if p.y > 0. {
                 outside &= !4;
             }
-            if p.y < h as f32 {
+            if p.y < hf {
                 outside &= !8;
             }
-            min_y = min_y.min((p.y - 0.5).ceil().max(0.) as usize);
-            max_y = max_y.max((p.y - 0.5).ceil().max(0.) as usize);
+            let cx = ceil_usize(p.x - 0.5, w);
+            let cy = ceil_usize(p.y - 0.5, h);
+            min_x = min_x.min(cx);
+            max_x = max_x.max(cx);
+            min_y = min_y.min(cy);
+            max_y = max_y.max(cy);
         }
-        if outside != 0 {
+        if outside != 0 || min_y >= max_y || (f.flags & ENTITY == 0 && min_x >= max_x) {
             return;
         }
-        // 1/z, u/z and v/z are affine on screen: their gradients give each
-        // pixel's texel footprint for mip selection.
         let (mut det, mut k) = (0f32, 1);
         let o = points[0];
         for i in 1..len - 1 {
@@ -1165,19 +1639,22 @@ impl Frame<'_> {
         }
         let (a, c) = (points[k], points[k + 1]);
         let inv = 1. / det;
-        let grad = |q: fn(&Vertex) -> f32| {
-            let (qa, qc) = (q(&a) - q(&o), q(&c) - q(&o));
+        let dy_co = c.y - o.y;
+        let dy_ao = a.y - o.y;
+        let dx_ao = a.x - o.x;
+        let dx_co = c.x - o.x;
+        let grad = |qa: f32, qc: f32| {
             (
-                (qa * (c.y - o.y) - qc * (a.y - o.y)) * inv,
-                ((a.x - o.x) * qc - (c.x - o.x) * qa) * inv,
+                (qa * dy_co - qc * dy_ao) * inv,
+                (dx_ao * qc - dx_co * qa) * inv,
             )
         };
         let (tw, th) = (tex.w as f32, tex.h as f32);
-        let (zx, zy) = grad(|p| p.z);
-        let (gux, guy) = grad(|p| p.u);
-        let (gvx, gvy) = grad(|p| p.v);
-        let (gsx, gsy) = grad(|p| p.s);
-        let (gtx, gty) = grad(|p| p.t);
+        let (zx, zy) = grad(a.z - o.z, c.z - o.z);
+        let (gux, guy) = grad(a.u - o.u, c.u - o.u);
+        let (gvx, gvy) = grad(a.v - o.v, c.v - o.v);
+        let (gsx, gsy) = grad(a.s - o.s, c.s - o.s);
+        let (gtx, gty) = grad(a.t - o.t, c.t - o.t);
         let (ux, uy, vx, vy) = (gux * tw, guy * tw, gvx * th, gvy * th);
         let footprint = |p: &Vertex| {
             let d = 1. / p.z;
@@ -1186,11 +1663,30 @@ impl Frame<'_> {
             let fy = ((uy - su * zy) * d).powi(2) + ((vy - sv * zy) * d).powi(2);
             fx.max(fy)
         };
-        // The footprint barely changes inside a face: when the corners of a
-        // tall one agree on a mip level, skip the per-pixel footprint. Small
-        // faces cost less per pixel than the corner check.
+        let need_fog = if f.flags & ENTITY == 0
+            && ox * ox + oz * oz <= self.fog_safe_sq
+            && oy.abs() - self.reach.vgap <= self.fog_safe
+        {
+            false
+        } else {
+            let mut hit = false;
+            for i in 0..n {
+                let (p, _) = f.corner(i);
+                let dx = f64::from(p[0]) - b.eye[0];
+                let dy = f64::from(p[1]) - b.eye[1];
+                let dz = f64::from(p[2]) - b.eye[2];
+                if dx * dx + dz * dz > self.fog_start_sq
+                    || dy.abs() - self.reach.vgap > self.fog_start
+                {
+                    hit = true;
+                    break;
+                }
+            }
+            hit
+        };
+
         let (level, fixed) = if max_y - min_y < 8 {
-            (0, false)
+            (TexImage::mip_level(footprint(&points[0])), true)
         } else {
             let level = TexImage::mip_level(footprint(&points[0]));
             let corners = &points[1..len];
@@ -1201,115 +1697,138 @@ impl Frame<'_> {
                     .all(|p| TexImage::mip_level(footprint(p)) == level),
             )
         };
+        let mut cached_corners: Option<[[f32; 3]; 4]> = None;
+        let inv_w_2 = 2. / w as f64;
+        let inv_h_2 = 2. / h as f64;
+        let is_entity = f.flags & ENTITY != 0;
         points[len] = points[0];
-        for y in min_y..max_y.min(h) {
+        for y in min_y..max_y {
             let py = y as f32 + 0.5;
-            let mut left = Vertex {
-                x: f32::INFINITY,
-                ..Default::default()
-            };
-            let mut right = Vertex {
-                x: f32::NEG_INFINITY,
-                ..Default::default()
-            };
+            let mut x_left = f32::INFINITY;
+            let mut x_right = f32::NEG_INFINITY;
             for edge in points[..=len].windows(2) {
-                let (a, b) = (edge[0], edge[1]);
-                if (a.y > py) == (b.y > py) {
+                let (ea, eb) = (edge[0], edge[1]);
+                if (ea.y > py) == (eb.y > py) {
                     continue;
                 }
-                let p = a.mix(b, (py - a.y) / (b.y - a.y));
-                if p.x < left.x {
-                    left = p;
+                let x = ea.x + (eb.x - ea.x) * ((py - ea.y) / (eb.y - ea.y));
+                if x < x_left {
+                    x_left = x;
                 }
-                if p.x > right.x {
-                    right = p;
+                if x > x_right {
+                    x_right = x;
                 }
             }
-            let dy = py - o.y;
-            let row = Vertex {
-                x: o.x,
-                y: py,
-                z: o.z + zy * dy,
-                u: o.u + guy * dy,
-                v: o.v + gvy * dy,
-                s: o.s + gsy * dy,
-                t: o.t + gty * dy,
-            };
-            let rv = 1. - py as f64 * 2. / h as f64;
-            let row_dir: [f64; 3] = std::array::from_fn(|i| b.forward[i] + rv * b.half_h * b.up[i]);
-            // A display face thinner than a pixel (a distant beacon beam)
-            // would hit pixel centres only here and there: draw it one
-            // pixel wide, blended by the share of the pixel it covers.
-            let span = right.x - left.x;
-            let (x0, x1, cover) = if f.flags & ENTITY != 0 && span < 1. {
-                let mid = ((left.x + right.x) * 0.5).floor().max(0.) as usize;
+            let span = x_right - x_left;
+            let (x0, x1, cover) = if is_entity && span < 1. {
+                let mid = floor_usize((x_left + x_right) * 0.5, w);
                 (mid, (mid + 1).min(w), span.max(0.))
             } else {
-                let x0 = (left.x - 0.5).ceil().max(0.) as usize;
-                (x0, w.min((right.x - 0.5).ceil().max(0.) as usize), 1.)
+                let x0 = ceil_usize(x_left - 0.5, w);
+                (x0, ceil_usize(x_right - 0.5, w), 1.)
             };
+            if x0 >= x1 {
+                continue;
+            }
+            let dy = py - o.y;
+            let dx0 = x0 as f32 + 0.5 - o.x;
+            let mut pz = o.z + zy * dy + zx * dx0;
+            let mut pu = o.u + guy * dy + gux * dx0;
+            let mut pv = o.v + gvy * dy + gvx * dx0;
+            let mut ps = o.s + gsy * dy + gsx * dx0;
+            let mut pt = o.t + gty * dy + gtx * dx0;
+            let row_dir: [f64; 3] = if need_fog {
+                let rv = 1. - py as f64 * inv_h_2;
+                [
+                    b.forward[0] + rv * b.half_h * b.up[0],
+                    b.forward[1] + rv * b.half_h * b.up[1],
+                    b.forward[2] + rv * b.half_h * b.up[2],
+                ]
+            } else {
+                [0.0; 3]
+            };
+            let row_base = y * w;
             for x in x0..x1 {
-                let idx = y * w + x;
-                let dx = x as f32 + 0.5 - o.x;
-                let p = Vertex {
-                    z: row.z + zx * dx,
-                    u: row.u + gux * dx,
-                    v: row.v + gvx * dx,
-                    s: row.s + gsx * dx,
-                    t: row.t + gtx * dx,
-                    ..row
+                let idx = row_base + x;
+                let cur_z = pz;
+                let cur_u = pu;
+                let cur_v = pv;
+                let cur_s = ps;
+                let cur_t = pt;
+                pz += zx;
+                pu += gux;
+                pv += gvx;
+                ps += gsx;
+                pt += gtx;
+                if !overlay && cur_z < self.depth[idx] * (1. - 1e-5) {
+                    continue;
+                }
+                let d = 1. / cur_z;
+                let cyl = if need_fog {
+                    let ru = (x as f64 + 0.5) * inv_w_2 - 1.;
+                    let k = ru * b.half_w;
+                    let dir = [
+                        row_dir[0] + k * b.right[0],
+                        row_dir[1] + k * b.right[1],
+                        row_dir[2] + k * b.right[2],
+                    ];
+                    let cyl = self.reach.dist(d as f64, dir);
+                    if cyl >= self.reach.h {
+                        continue;
+                    }
+                    cyl
+                } else {
+                    0.0
                 };
-                // Coplanar faces of one model tie up to rounding; the later one
-                // wins, as under the client's LEQUAL test, instead of speckling.
-                if !overlay && p.z < self.depth[idx] * (1. - 1e-5) {
-                    continue;
-                }
-                let d = 1. / p.z;
-                // Depth along the view axis times the pixel ray's
-                // cylindrical length; nothing past the render distance
-                // is drawn, as the client draws no chunk there.
-                let ru = (x as f64 + 0.5) * 2. / w as f64 - 1.;
-                let k = ru * b.half_w;
-                let dir: [f64; 3] = std::array::from_fn(|i| row_dir[i] + k * b.right[i]);
-                let cyl = self.reach.dist(d as f64, dir);
-                if cyl >= self.reach.h {
-                    continue;
-                }
                 let level = if fixed {
                     level
                 } else {
+                    let p = Vertex {
+                        x: x as f32 + 0.5,
+                        y: py,
+                        z: cur_z,
+                        u: cur_u,
+                        v: cur_v,
+                        s: cur_s,
+                        t: cur_t,
+                    };
                     TexImage::mip_level(footprint(&p))
                 };
-                let texel = tex.sample_level(p.u * d, p.v * d, level);
+                let texel = tex.sample_level(cur_u * d, cur_v * d, level);
                 if texel.a == 0 || (!translucent && texel.a <= 12) {
                     continue;
                 }
-                let [c0, c1, c2, c3] = self.corners(f);
-                let (fs, ft) = ((p.s * d).clamp(0., 1.), (p.t * d).clamp(0., 1.));
-                let color: [f32; 3] = std::array::from_fn(|k| {
-                    let bot = c0[k] + (c1[k] - c0[k]) * fs;
-                    let top = c3[k] + (c2[k] - c3[k]) * fs;
-                    bot + (top - bot) * ft
-                });
+                let [c0, c1, c2, c3] = *cached_corners.get_or_insert_with(|| self.corners(f));
+                let (fs, ft) = ((cur_s * d).clamp(0., 1.), (cur_t * d).clamp(0., 1.));
+                let lr = (c0[0] + (c1[0] - c0[0]) * fs)
+                    + ((c3[0] + (c2[0] - c3[0]) * fs) - (c0[0] + (c1[0] - c0[0]) * fs)) * ft;
+                let lg = (c0[1] + (c1[1] - c0[1]) * fs)
+                    + ((c3[1] + (c2[1] - c3[1]) * fs) - (c0[1] + (c1[1] - c0[1]) * fs)) * ft;
+                let lb = (c0[2] + (c1[2] - c0[2]) * fs)
+                    + ((c3[2] + (c2[2] - c3[2]) * fs) - (c0[2] + (c1[2] - c0[2]) * fs)) * ft;
                 let c = Rgb::new(
-                    color[0] * texel.r as f32 / 255.,
-                    color[1] * texel.g as f32 / 255.,
-                    color[2] * texel.b as f32 / 255.,
+                    lr * texel.r as f32 * (1. / 255.),
+                    lg * texel.g as f32 * (1. / 255.),
+                    lb * texel.b as f32 * (1. / 255.),
                 );
-                let c = self.reach.fog(c, self.fog, cyl);
+                let c = if need_fog {
+                    self.reach.fog(c, self.fog, cyl)
+                } else {
+                    c
+                };
                 if cover < 1. {
                     let alpha = if translucent {
-                        texel.a as f32 / 255.
+                        texel.a as f32 * (1. / 255.)
                     } else {
                         1.
                     };
                     self.pixels[idx] = self.pixels[idx].lerp(c, alpha * cover);
                 } else if translucent && texel.a < 255 {
-                    self.pixels[idx] = self.pixels[idx].lerp(c, texel.a as f32 / 255.);
+                    self.pixels[idx] = self.pixels[idx].lerp(c, texel.a as f32 * (1. / 255.));
                 } else {
                     self.pixels[idx] = c;
                     if !overlay {
-                        self.depth[idx] = p.z;
+                        self.depth[idx] = cur_z;
                     }
                 }
             }
@@ -1438,15 +1957,20 @@ impl Cache {
         key: (i32, i32, i32),
         stamp: u64,
     ) -> SectionMesh {
+        let mut scratch = std::mem::take(&mut self.scratch_faces);
+        scratch.clear();
         let mut builder = Builder {
             world: scene,
             lut,
             textures: &mut self.textures,
-            faces: Vec::new(),
+            prebaked: &mut self.prebaked,
+            faces: scratch,
         };
-        builder.section(key.0, key.1, key.2);
-        let mut faces = builder.faces;
-        faces.shrink_to_fit();
+        builder.section(&mut self.padded, &mut self.replaced, key.0, key.1, key.2);
+        let mut scratch = builder.faces;
+        let mut faces = Vec::with_capacity(scratch.len());
+        faces.append(&mut scratch);
+        self.scratch_faces = scratch;
         let mut min = [f32::INFINITY; 3];
         let mut max = [f32::NEG_INFINITY; 3];
         for f in &faces {
@@ -1548,9 +2072,16 @@ impl Cache {
         // Baked display text creates a fresh texture per section rebuild, and
         // the list otherwise lives for the whole worker; drop textures and
         // the meshes using them together when they no longer fit the budget.
-        let tex_bytes: usize = self.textures.list.iter().map(|t| t.w * t.h * 4).sum();
+        let tex_bytes: usize = self
+            .textures
+            .list
+            .iter()
+            .filter(|t| Arc::strong_count(t) == 1)
+            .map(|t| t.w * t.h * 4)
+            .sum();
         if tex_bytes > TEXTURE_BUDGET_BYTES {
             self.textures = Textures::default();
+            self.prebaked.clear();
             self.sections.clear();
             self.bytes = 0;
         }
@@ -1575,6 +2106,7 @@ impl Cache {
             world: scene,
             lut,
             textures: &mut self.textures,
+            prebaked: &mut self.prebaked,
             faces: Vec::new(),
         };
         for (&key, ch) in &scene.chunks {
@@ -1594,6 +2126,7 @@ impl Cache {
             world: scene,
             lut,
             textures: &mut self.textures,
+            prebaked: &mut self.prebaked,
             faces: Vec::new(),
         };
         for de in &scene.overlays {
@@ -1605,14 +2138,37 @@ impl Cache {
             .map(|&c| {
                 let (w, h) = (c.width as usize, c.height as usize);
                 let cb = CamBasis::from_camera(c);
+                let basis = cb.echo(c);
+                let proj_r = [
+                    basis.right[0] / basis.half_w,
+                    basis.right[1] / basis.half_w,
+                    basis.right[2] / basis.half_w,
+                ];
+                let proj_u = [
+                    -basis.up[0] / basis.half_h,
+                    -basis.up[1] / basis.half_h,
+                    -basis.up[2] / basis.half_h,
+                ];
+                let reach = view_reach(scene, c.x, c.y, c.z, c.view_blocks());
+                let fog_start = reach.h - (reach.view / 10.0).clamp(4.0, 64.0);
+                let fog_safe = (fog_start - 2.0).max(0.0);
                 let frame = Frame {
                     world: scene,
                     lut,
                     textures: Vec::new(),
                     alpha: Vec::new(),
-                    basis: cb.echo(c),
+                    proj_r,
+                    proj_u,
+                    proj_r32: proj_r.map(|v| v as f32),
+                    proj_u32: proj_u.map(|v| v as f32),
+                    proj_f32: basis.forward.map(|v| v as f32),
+                    fog_start,
+                    fog_start_sq: fog_start.max(0.0) * fog_start.max(0.0),
+                    fog_safe,
+                    fog_safe_sq: fog_safe * fog_safe,
+                    basis,
                     sky: &sky,
-                    reach: view_reach(scene, c.x, c.y, c.z, c.view_blocks()),
+                    reach,
                     fog: sky.sky.fog_color(c.view_blocks()),
                     pixels: vec![Rgb::default(); w * h],
                     depth: vec![0.; w * h],

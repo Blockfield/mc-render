@@ -18,7 +18,7 @@ use crate::renderer::{
     Camera, CameraBasisEcho, encode_png, raster, render_rgb_with_overlay_warnings,
 };
 use crate::sky::Environment;
-use crate::world::{EntityWarnings, Need, SceneCache};
+use crate::world::{EntityWarnings, Need, NeedFrustum, SceneCache};
 
 /// A render request. The camera object also carries the optional `timeOfDay`
 /// (day ticks) and `weather` (`clear`, `rain`, `thunder`) fields, parsed into `env`.
@@ -186,10 +186,6 @@ pub struct Timings {
     pub deferred_chunks: bool,
 }
 
-/// Distance a deadline-bound shot reads first; the rest of its view follows
-/// when time allows.
-const NEAR_VIEW_BLOCKS: f64 = 96.;
-/// Share of the deadline kept for encoding and the response.
 const ENCODE_RESERVE: f64 = 0.12;
 
 /// Hands freed heap pages back to the OS so an idle worker does not hold its
@@ -265,57 +261,38 @@ fn render_request(
     let started = std::time::Instant::now();
     let mut timings = Timings::default();
     dbg_mem("before load");
+    let frustum = (!req.panorama).then(|| {
+        NeedFrustum::from_camera(
+            [cam.x, cam.y, cam.z],
+            cam.yaw,
+            cam.pitch,
+            cam.fov,
+            f64::from(cam.width) / f64::from(cam.height),
+            req.avoid_solid,
+        )
+    });
     let need = Need {
         eyes: vec![[cam.x, cam.z]],
         view: cam.view_blocks(),
+        frustum,
     };
-    // `MC_RENDER_LAZY=0` loads whole packages, as before lazy loading.
     let lazy = std::env::var("MC_RENDER_LAZY").map_or(true, |v| v != "0");
     let budget = req.deadline_ms.map(std::time::Duration::from_millis);
     let load_deadline = budget.map(|b| started + b.mul_f64(0.82));
-    let loaded = match budget {
-        // Near chunks first; the far ring only when it fits: reading it
-        // costs about three times the near disc.
-        Some(budget) if lazy && need.view > NEAR_VIEW_BLOCKS => {
-            let near = Need {
-                eyes: need.eyes.clone(),
-                view: NEAR_VIEW_BLOCKS,
-            };
-            cache
-                .get_for_map_before(path, &req.map_id, assets, Some(&near), load_deadline)
-                .and_then(|(scene, how)| {
-                    // The full view covers about four times the near disc's
-                    // area; read the far ring only when the time left after
-                    // reading and encoding can hold it.
-                    let spent = started.elapsed();
-                    if spent * 4 > budget.mul_f64(0.85) {
-                        timings.deferred_chunks = scene.has_missing(&need);
-                        return Ok((scene, how));
-                    }
-                    // Release the near-only scene before asking for more:
-                    // the cache extends a scene in place only while nobody
-                    // else holds it.
-                    timings.deferred_chunks = scene.has_missing(&need);
-                    drop(scene);
-                    let (scene, full_how) = cache.get_for_map_before(
-                        path,
-                        &req.map_id,
-                        assets,
-                        Some(&need),
-                        load_deadline,
-                    )?;
-                    timings.deferred_chunks = scene.has_missing(&need);
-                    Ok((scene, full_how))
-                })
-        }
-        _ => cache.get_for_map_before(
+    let loaded = cache
+        .get_for_map_before(
             path,
             &req.map_id,
             assets,
             lazy.then_some(&need),
             load_deadline,
-        ),
-    };
+        )
+        .map(|(scene, how)| {
+            if lazy && budget.is_some() {
+                timings.deferred_chunks = scene.has_missing(&need);
+            }
+            (scene, how)
+        });
     raster.deadline = budget.map(|b| started + b.mul_f64(1. - ENCODE_RESERVE));
     dbg_mem("after load");
     timings.load_ms = started.elapsed().as_millis() as u64;
