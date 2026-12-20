@@ -11,7 +11,8 @@ use mc_render::bedrock::{
     BedrockAnimationSet, BedrockModel, BedrockPoseOverrides, is_default_additive_clip,
 };
 use mc_render::player::{
-    PlayerAnimationSet, Wearable, load_armor_texture, load_player_skin, parse_hex_tint,
+    PlayerAnimationSet, VanillaStance, Wearable, load_armor_texture, load_player_skin,
+    parse_hex_tint,
 };
 use mc_render::preview::{
     BenchMetrics, BgMode, CharacterAppearance, CharacterRenderConfig, CharacterView,
@@ -22,10 +23,14 @@ use mc_render::preview::{
     render_character_single, render_character_video, render_item_sheet, render_item_single,
     render_item_video, render_scene_contact_sheet_with_entities, render_scene_frame_with_entities,
     render_scene_turntable_with_entities, render_weapon_contact_sheet_with_config,
-    render_weapon_filmstrip_with_config, render_weapon_video_with_config, write_image_output,
+    render_weapon_filmstrip_with_config, render_weapon_scenario_sheet,
+    render_weapon_video_with_config, write_image_output,
 };
 use mc_render::renderer::{Backdrop, Camera, render_panorama, render_png_env};
 use mc_render::sky::{Environment, Weather};
+use mc_render::tacz::{
+    GunDataParams, GunState, ScenarioTimeline, WeaponScenario, merge_default_animations,
+};
 use mc_render::worker::run_stdio_loop;
 use mc_render::world::load_world;
 
@@ -818,6 +823,16 @@ fn run_preview_weapon(args: &[String], subcmd: &str) -> ExitCode {
     let mut emissive_tex_path: Option<PathBuf> = None;
     let mut attach_specs: Vec<String> = Vec::new();
     let mut anim_path: Option<PathBuf> = None;
+    let mut default_anim_path: Option<PathBuf> = None;
+    let mut gun_data_path: Option<PathBuf> = None;
+    let mut scenario_path: Option<PathBuf> = None;
+    let mut scenario_sheet = false;
+    let mut ammo_override: Option<u32> = None;
+    let mut bullet_in_barrel_override: Option<bool> = None;
+    let mut extended_mag_level: u8 = 0;
+    let mut can_slide_override: Option<bool> = None;
+    let mut stance_override: Option<VanillaStance> = None;
+    let mut disable_tacz_rules = false;
     let mut clip_name: Option<String> = None;
     let mut base_anim_name: Option<String> = None;
     let mut force_additive = false;
@@ -876,6 +891,36 @@ fn run_preview_weapon(args: &[String], subcmd: &str) -> ExitCode {
                 i += 1;
                 continue;
             }
+            "--bullet-in-barrel" => {
+                bullet_in_barrel_override = Some(true);
+                i += 1;
+                continue;
+            }
+            "--no-bullet-in-barrel" => {
+                bullet_in_barrel_override = Some(false);
+                i += 1;
+                continue;
+            }
+            "--can-slide" => {
+                can_slide_override = Some(true);
+                i += 1;
+                continue;
+            }
+            "--no-can-slide" => {
+                can_slide_override = Some(false);
+                i += 1;
+                continue;
+            }
+            "--scenario-sheet" => {
+                scenario_sheet = true;
+                i += 1;
+                continue;
+            }
+            "--no-tacz-rules" => {
+                disable_tacz_rules = true;
+                i += 1;
+                continue;
+            }
             "--additive" => {
                 force_additive = true;
                 i += 1;
@@ -923,6 +968,20 @@ fn run_preview_weapon(args: &[String], subcmd: &str) -> ExitCode {
             ("--emissive-texture", Some(v)) => emissive_tex_path = Some(PathBuf::from(v)),
             ("--attach", Some(v)) => attach_specs.push(v.to_owned()),
             ("--anim", Some(v)) => anim_path = Some(PathBuf::from(v)),
+            ("--default-anim", Some(v)) => default_anim_path = Some(PathBuf::from(v)),
+            ("--gun-data", Some(v)) => gun_data_path = Some(PathBuf::from(v)),
+            ("--scenario", Some(v)) => scenario_path = Some(PathBuf::from(v)),
+            ("--ammo", Some(v)) => ammo_override = Some(parse_or_exit("--ammo", v)),
+            ("--extended-mag", Some(v)) => {
+                extended_mag_level = parse_or_exit::<u8>("--extended-mag", v).min(3);
+            }
+            ("--stance", Some(v)) => match VanillaStance::parse(v) {
+                Ok(st) => stance_override = Some(st),
+                Err(e) => {
+                    eprintln!("mc-render {subcmd}: {e}");
+                    return ExitCode::from(2);
+                }
+            },
             ("--clip", Some(v)) => clip_name = Some(v.to_owned()),
             ("--base-anim", Some(v)) => base_anim_name = Some(v.to_owned()),
             ("--fov", Some(v)) => fov_override = Some(parse_or_exit("--fov", v)),
@@ -991,7 +1050,7 @@ fn run_preview_weapon(args: &[String], subcmd: &str) -> ExitCode {
         i += 2;
     }
 
-    let anim_set = if let Some(ref apath) = anim_path {
+    let mut anim_set = if let Some(ref apath) = anim_path {
         let bytes = match std::fs::read(apath) {
             Ok(b) => b,
             Err(err) => {
@@ -1009,6 +1068,27 @@ fn run_preview_weapon(args: &[String], subcmd: &str) -> ExitCode {
     } else {
         None
     };
+
+    if let Some(ref def_path) = default_anim_path {
+        let bytes = match std::fs::read(def_path) {
+            Ok(b) => b,
+            Err(err) => {
+                eprintln!("mc-render {subcmd}: read {}: {err}", def_path.display());
+                return ExitCode::FAILURE;
+            }
+        };
+        let def_set = match BedrockAnimationSet::parse(&bytes) {
+            Ok(set) => set,
+            Err(err) => {
+                eprintln!("mc-render {subcmd}: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        anim_set = Some(match anim_set {
+            Some(primary) => merge_default_animations(&primary, &def_set),
+            None => def_set,
+        });
+    }
 
     let player_anim_set = if let Some(ref ppath) = player_anim_path {
         let bytes = match std::fs::read(ppath) {
@@ -1208,6 +1288,90 @@ fn run_preview_weapon(args: &[String], subcmd: &str) -> ExitCode {
     let additive = force_additive
         || (base_clip.is_some() && clip_name.as_deref().is_some_and(is_default_additive_clip));
 
+    let mut gun_data = if let Some(ref gd_path) = gun_data_path {
+        let bytes = match std::fs::read(gd_path) {
+            Ok(b) => b,
+            Err(err) => {
+                eprintln!("mc-render {subcmd}: read {}: {err}", gd_path.display());
+                return ExitCode::FAILURE;
+            }
+        };
+        match GunDataParams::parse(&bytes) {
+            Ok(gd) => Some(gd),
+            Err(err) => {
+                eprintln!("mc-render {subcmd}: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+    if let Some(cs) = can_slide_override {
+        gun_data.get_or_insert_with(GunDataParams::default).can_slide = cs;
+    }
+
+    let has_explicit_gun_flags = ammo_override.is_some()
+        || bullet_in_barrel_override.is_some()
+        || extended_mag_level > 0
+        || gun_data.is_some()
+        || scenario_path.is_some();
+    let use_tacz_rules = !disable_tacz_rules && (subcmd == "preview-weapon" || has_explicit_gun_flags);
+    let gun_state = if use_tacz_rules {
+        let ammo = ammo_override.unwrap_or_else(|| gun_data.as_ref().map_or(1, |g| g.ammo_amount));
+        let has_bib = bullet_in_barrel_override.unwrap_or(false);
+        let mut gs = GunState {
+            ammo,
+            has_bullet_in_barrel: has_bib,
+            extended_mag_level,
+            ..GunState::default()
+        };
+        let target_names: Vec<&str> = attachments.iter().map(|a| a.target.as_str()).collect();
+        gs.apply_attachment_targets(&target_names);
+        Some(gs)
+    } else {
+        None
+    };
+
+    let scenario = if let Some(ref sc_path) = scenario_path {
+        let bytes = match std::fs::read(sc_path) {
+            Ok(b) => b,
+            Err(err) => {
+                eprintln!("mc-render {subcmd}: read {}: {err}", sc_path.display());
+                return ExitCode::FAILURE;
+            }
+        };
+        let mut sc = match WeaponScenario::parse(&bytes, gun_data.as_ref()) {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("mc-render {subcmd}: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if let Some(cs) = can_slide_override {
+            sc.gun_data.can_slide = cs;
+        }
+        if let Some(a) = ammo_override {
+            sc.initial_ammo = a;
+        }
+        if let Some(bib) = bullet_in_barrel_override {
+            sc.has_bullet_in_barrel = bib;
+        }
+        if extended_mag_level > 0 {
+            sc.extended_mag_level = extended_mag_level;
+        }
+        let empty_fp = BedrockAnimationSet::default();
+        let fp_ref = anim_set.as_ref().unwrap_or(&empty_fp);
+        let timeline = ScenarioTimeline::simulate(
+            &sc,
+            gun_state.unwrap_or_default(),
+            fp_ref,
+            player_anim_set.as_ref(),
+        );
+        Some(Arc::new(timeline))
+    } else {
+        None
+    };
+
     let skin = appearance.skin.clone();
     let cfg = WeaponRenderConfig {
         base_clip,
@@ -1227,6 +1391,9 @@ fn run_preview_weapon(args: &[String], subcmd: &str) -> ExitCode {
         floor,
         scale_ref,
         appearance,
+        gun_state,
+        stance: stance_override,
+        scenario: scenario.clone(),
     };
 
     let assembly = WeaponAssembly {
@@ -1244,10 +1411,47 @@ fn run_preview_weapon(args: &[String], subcmd: &str) -> ExitCode {
         turntable = Some(dur);
     }
 
+    let is_video = fps.is_some() || turntable.is_some() || is_video_output_path(&out);
+    if let Some(ref timeline) = scenario
+        && (scenario_sheet || (!is_video && filmstrip.is_none() && time_s.is_none() && !sheet))
+    {
+        let wview = view.unwrap_or(WeaponView::FirstPerson);
+        let default_w = if wview == WeaponView::Fp3p { 640 } else { 480 };
+        let default_h = if wview == WeaponView::Fp3p { 180 } else { 320 };
+        let tile_w = width.unwrap_or(default_w);
+        let tile_h = height.unwrap_or(default_h);
+        let aa = ssaa.unwrap_or(2);
+        let t0 = Instant::now();
+        let (out_w, out_h, pixels, is_rgba) = render_weapon_scenario_sheet(
+            &assembly, &cfg, timeline, wview, tile_w, tile_h, aa, bg,
+        );
+        if let Err(err) = write_image_output(&out, out_w, out_h, &pixels, is_rgba) {
+            eprintln!("mc-render {subcmd}: {err}");
+            return ExitCode::FAILURE;
+        }
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if bench {
+            print_bench(&BenchMetrics {
+                cube_count: assembly.total_cubes(),
+                quad_count: assembly.total_quads(),
+                width: out_w,
+                height: out_h,
+                ssaa: aa,
+                fps: 0,
+                frames: timeline.steps.len(),
+                total_ms: elapsed_ms,
+                ms_per_frame: elapsed_ms / timeline.steps.len().max(1) as f64,
+                effective_fps: timeline.steps.len().max(1) as f64 / (elapsed_ms / 1000.0).max(1e-9),
+                peak_rss_kb: peak_rss_kb(),
+            });
+        }
+        return ExitCode::SUCCESS;
+    }
+
     if let Some(count) = filmstrip {
         if !cfg.has_any_clip() {
             eprintln!(
-                "mc-render {subcmd}: --filmstrip requires --anim/--clip, --base-anim, or --player-anim"
+                "mc-render {subcmd}: --filmstrip requires --anim/--clip, --base-anim, --player-anim, or --scenario"
             );
             return ExitCode::from(2);
         }
@@ -1284,7 +1488,6 @@ fn run_preview_weapon(args: &[String], subcmd: &str) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let is_video = fps.is_some() || turntable.is_some() || is_video_output_path(&out);
     if is_video && !sheet {
         let target_fps = fps.unwrap_or(30);
         let wview = view.unwrap_or(WeaponView::IsoFl);
@@ -2023,10 +2226,12 @@ fn print_usage() {
                [--turntable [sec]] [--fps <24..60>] [--duration <sec>] [--transparent] [--width <W> --height <H> --ssaa <1|2>]\n\
            mc-render preview-weapon|preview-entity --geo <model.geo.json> --texture <tex.png> --out <out.png|webp|mp4|webm|raw|->\n\
                [--geo-name <id>] [--attach <bone>=<geo>:<tex>[:scale=1.0]]... [--anim <file.animation.json>]\n\
+               [--default-anim <file.animation.json>] [--gun-data <file_data.json>] [--scenario <file.json>] [--scenario-sheet]\n\
+               [--ammo <N>] [--bullet-in-barrel|--no-bullet-in-barrel] [--extended-mag <0..3>] [--can-slide|--no-can-slide] [--no-tacz-rules]\n\
                [--clip <name>] [--base-anim <clip>] [--additive] [--hands] [--fov <deg>]\n\
                [--skin <skin.png>] [--slim] [--hide-skin-outer] [--keep-skin-outer]\n\
                [--armor-layer1 <tex.png>] [--armor-layer2 <tex.png>] [--armor-tint <#rrggbb>]\n\
-               [--wearable <geo.json>=<tex.png>]... [--player-anim <file>] [--player-clip <name>] [--tp-scale <0.75>]\n\
+               [--wearable <geo.json>=<tex.png>]... [--player-anim <file>] [--player-clip <name>] [--stance stand|crouch|lie|ride] [--tp-scale <0.75>]\n\
                [--hide-bones <a,b>] [--show-bones <a,b>] [--bone-rot <bone>=<rx,ry,rz>] [--bone-pos <bone>=<dx,dy,dz>]\n\
                [--emissive-bones <a,b>] [--emissive-texture <tex.png>] [--camera-bone <name>]\n\
                [--passenger <bone>[:sit|stand]]... [--floor] [--scale-ref]\n\

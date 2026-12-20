@@ -60,6 +60,26 @@ pub struct FirstPersonCameraBasis {
 pub struct BedrockPose {
     pub world_mats: Vec<Affine3x4>,
     pub visible: Vec<bool>,
+    pub skip_self_quads: Vec<bool>,
+    pub additional_magazine_active: bool,
+}
+
+/// Pre-blended local transform delta for a single Bedrock bone.
+#[derive(Debug, Clone, Copy)]
+pub struct BoneSample {
+    pub pos_px: [f64; 3],
+    pub rot_quat: [f64; 4],
+    pub scale: [f64; 3],
+}
+
+impl Default for BoneSample {
+    fn default() -> Self {
+        Self {
+            pos_px: [0.0, 0.0, 0.0],
+            rot_quat: [0.0, 0.0, 0.0, 1.0],
+            scale: [1.0, 1.0, 1.0],
+        }
+    }
 }
 
 /// Manual bone visibility and transform overrides composed on top of static or animated poses.
@@ -433,6 +453,100 @@ impl BedrockModel {
         );
     }
 
+    /// Evaluates hierarchical bone world matrices from pre-blended per-bone transform samples.
+    pub fn evaluate_pose_from_samples(
+        &self,
+        samples: &FxHashMap<String, BoneSample>,
+        lock_root_for_third_person: bool,
+        overrides: Option<&BedrockPoseOverrides>,
+        out: &mut BedrockPose,
+    ) {
+        out.world_mats.resize(self.bones.len(), Affine3x4::IDENTITY);
+        out.visible.resize(self.bones.len(), true);
+        out.skip_self_quads.resize(self.bones.len(), false);
+        out.skip_self_quads.fill(false);
+        out.additional_magazine_active = samples.contains_key("additional_magazine");
+
+        let active_overrides = overrides.filter(|ov| !ov.is_empty());
+        let mut hidden_override = if active_overrides.is_some() {
+            vec![false; self.bones.len()]
+        } else {
+            Vec::new()
+        };
+
+        for (i, bone) in self.bones.iter().enumerate() {
+            let skip_anim = lock_root_for_third_person && is_fp_only_bone(&bone.name);
+            let sample = if skip_anim {
+                BoneSample::default()
+            } else {
+                samples.get(&bone.name).copied().unwrap_or_default()
+            };
+            let mut pos_px = sample.pos_px;
+            let mut rot_q = quat_mul(
+                bedrock_euler_quat(
+                    bone.bind_rotation[0],
+                    bone.bind_rotation[1],
+                    bone.bind_rotation[2],
+                ),
+                sample.rot_quat,
+            );
+            let mut scale = sample.scale;
+
+            let mut force_show = false;
+            if let Some(ov) = active_overrides {
+                if let Some(&dp) = ov.bone_pos.get(&bone.name) {
+                    pos_px[0] += dp[0];
+                    pos_px[1] += dp[1];
+                    pos_px[2] += dp[2];
+                }
+                if let Some(&dr) = ov.bone_rot.get(&bone.name) {
+                    rot_q = quat_mul(rot_q, bedrock_euler_quat(dr[0], dr[1], dr[2]));
+                }
+                let parent_hidden = bone
+                    .parent
+                    .and_then(|p| hidden_override.get(p).copied())
+                    .unwrap_or(false);
+                if ov.show_bones.contains(&bone.name) {
+                    hidden_override[i] = false;
+                    force_show = true;
+                    if scale[0].abs() <= 1e-6 || scale[1].abs() <= 1e-6 || scale[2].abs() <= 1e-6 {
+                        scale = [1.0, 1.0, 1.0];
+                    }
+                } else if ov.hide_bones.contains(&bone.name) || parent_hidden {
+                    hidden_override[i] = true;
+                }
+            }
+
+            let scale_visible =
+                scale[0].abs() > 1e-6 && scale[1].abs() > 1e-6 && scale[2].abs() > 1e-6;
+            let pos_world = bedrock_point_to_world(pos_px);
+            let rot = Affine3x4::from_quat(rot_q[0], rot_q[1], rot_q[2], rot_q[3]);
+
+            let local = Affine3x4::translation(
+                bone.pivot[0] + pos_world[0],
+                bone.pivot[1] + pos_world[1],
+                bone.pivot[2] + pos_world[2],
+            )
+            .mul(&rot)
+            .mul(&Affine3x4::scale(scale[0], scale[1], scale[2]))
+            .mul(&Affine3x4::translation(
+                -bone.pivot[0],
+                -bone.pivot[1],
+                -bone.pivot[2],
+            ));
+
+            let ov_hidden = hidden_override.get(i).copied().unwrap_or(false);
+            if let Some(parent_idx) = bone.parent {
+                out.world_mats[i] = out.world_mats[parent_idx].mul(&local);
+                out.visible[i] =
+                    !ov_hidden && (force_show || (out.visible[parent_idx] && scale_visible));
+            } else {
+                out.world_mats[i] = local;
+                out.visible[i] = !ov_hidden && (force_show || scale_visible);
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn evaluate_pose_internal(
         &self,
@@ -447,6 +561,11 @@ impl BedrockModel {
     ) {
         out.world_mats.resize(self.bones.len(), Affine3x4::IDENTITY);
         out.visible.resize(self.bones.len(), true);
+        out.skip_self_quads.resize(self.bones.len(), false);
+        out.skip_self_quads.fill(false);
+        out.additional_magazine_active = base_clip
+            .is_some_and(|c| c.bones.contains_key("additional_magazine"))
+            || overlay_clip.is_some_and(|c| c.bones.contains_key("additional_magazine"));
 
         let base_t = base_clip.map_or(base_time_s, |c| sample_clip_time(c, base_time_s));
         let overlay_t =
@@ -856,6 +975,56 @@ pub fn bedrock_euler(rx_deg: f64, ry_deg: f64, rz_deg: f64) -> Affine3x4 {
     let ry = Affine3x4::from_axis_angle(0.0, 1.0, 0.0, (-ry_deg).to_radians());
     let rz = Affine3x4::from_axis_angle(0.0, 0.0, 1.0, rz_deg.to_radians());
     rz.mul(&ry).mul(&rx)
+}
+
+/// Converts Bedrock Euler angles (degrees) into a unit quaternion `[x, y, z, w]` matching `bedrock_euler`.
+pub fn bedrock_euler_quat(rx_deg: f64, ry_deg: f64, rz_deg: f64) -> [f64; 4] {
+    let hx = (-rx_deg).to_radians() * 0.5;
+    let hy = (-ry_deg).to_radians() * 0.5;
+    let hz = rz_deg.to_radians() * 0.5;
+    let qx = [hx.sin(), 0.0, 0.0, hx.cos()];
+    let qy = [0.0, hy.sin(), 0.0, hy.cos()];
+    let qz = [0.0, 0.0, hz.sin(), hz.cos()];
+    quat_mul(qz, quat_mul(qy, qx))
+}
+
+/// Multiplies two quaternions `[x, y, z, w]` in Hamilton order.
+pub fn quat_mul(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+    [
+        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+        a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+    ]
+}
+
+/// Spherically interpolates between two unit quaternions `[x, y, z, w]`.
+pub fn quat_slerp(a: [f64; 4], mut b: [f64; 4], t: f64) -> [f64; 4] {
+    let t = t.clamp(0.0, 1.0);
+    let mut dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+    if dot < 0.0 {
+        b = [-b[0], -b[1], -b[2], -b[3]];
+        dot = -dot;
+    }
+    let (w0, w1) = if 1.0 - dot > 1e-6 {
+        let theta = dot.clamp(-1.0, 1.0).acos();
+        let inv_sin = 1.0 / theta.sin();
+        (((1.0 - t) * theta).sin() * inv_sin, (t * theta).sin() * inv_sin)
+    } else {
+        (1.0 - t, t)
+    };
+    let out = [
+        w0 * a[0] + w1 * b[0],
+        w0 * a[1] + w1 * b[1],
+        w0 * a[2] + w1 * b[2],
+        w0 * a[3] + w1 * b[3],
+    ];
+    let len = (out[0] * out[0] + out[1] * out[1] + out[2] * out[2] + out[3] * out[3]).sqrt();
+    if len < 1e-12 {
+        [0.0, 0.0, 0.0, 1.0]
+    } else {
+        [out[0] / len, out[1] / len, out[2] / len, out[3] / len]
+    }
 }
 
 /// Maps `time_s` into the clip's valid playback range, wrapping when looped and clamping otherwise.

@@ -9,6 +9,7 @@ pub mod player;
 pub mod preview;
 pub mod renderer;
 pub mod sky;
+pub mod tacz;
 pub mod text;
 pub mod track_curves;
 pub mod webp;

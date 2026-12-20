@@ -11,9 +11,9 @@ use mc_render::bedrock::{
 };
 use mc_render::math::Affine3x4;
 use mc_render::player::{
-    ArmorRig, HumanoidSlot, PassengerStance, PlayerAnimationSet, PlayerPose, PlayerRig, Wearable,
-    default_steve_skin, evaluate_passenger_pose, evaluate_player_pose, fp_from_humanoid_world,
-    parse_hex_tint, tint_texture,
+    ArmorRig, HumanoidSlot, PassengerStance, PlayerAnimationSet, PlayerPose, PlayerRig,
+    VanillaStance, Wearable, default_steve_skin, evaluate_passenger_pose, evaluate_player_pose,
+    evaluate_player_pose_with_stance, fp_from_humanoid_world, parse_hex_tint, tint_texture,
 };
 use mc_render::preview::{
     BgMode, CharacterAppearance, CharacterRenderConfig, CharacterView, FrameScratch,
@@ -22,10 +22,13 @@ use mc_render::preview::{
     build_block_preview_scene, build_scene_blueprint, encode_rgb_png, encode_rgba_png,
     load_blueprint_entities, render_character_sheet, render_item_sheet, render_scene_contact_sheet,
     render_scene_frame_with_entities, render_weapon_contact_sheet, render_weapon_filmstrip,
-    render_weapon_video,
+    render_weapon_scenario_sheet, render_weapon_video,
 };
 use mc_render::renderer::{Backdrop, Camera, render_rgb_with_backdrop};
 use mc_render::sky::Environment;
+use mc_render::tacz::{
+    GunDataParams, GunState, ScenarioTimeline, WeaponScenario, merge_default_animations,
+};
 
 static TMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -2501,4 +2504,488 @@ fn preview_scene_blueprint_entities_depth_occlusion_and_turntable() {
         .unwrap();
     assert!(status.success());
     assert_eq!(std::fs::metadata(&turn_raw).unwrap().len(), 4 * 64 * 64 * 3);
+}
+
+fn synthetic_tacz_gun_geo() -> &'static str {
+    r#"{
+        "format_version": "1.12.0",
+        "minecraft:geometry": [{
+            "description": {"identifier": "geometry.test_gun", "texture_width": 64, "texture_height": 64},
+            "bones": [
+                {"name": "root", "pivot": [0, 0, 0]},
+                {"name": "gun", "parent": "root", "pivot": [0, 8, 0], "cubes": [
+                    {"origin": [-1, 7, -8], "size": [2, 2, 14], "uv": [0, 0]}
+                ]},
+                {"name": "magazine", "parent": "gun", "pivot": [0, 5, 0]},
+                {"name": "mag_standard", "parent": "magazine", "pivot": [0, 5, 0], "cubes": [
+                    {"origin": [-1, 2, -1], "size": [2, 4, 2], "uv": [0, 16]}
+                ]},
+                {"name": "mag_extended_1", "parent": "magazine", "pivot": [0, 5, 0], "cubes": [
+                    {"origin": [-1, 0, -1], "size": [2, 6, 2], "uv": [8, 16]}
+                ]},
+                {"name": "bullet_in_mag", "parent": "magazine", "pivot": [0, 6, 0], "cubes": [
+                    {"origin": [-0.5, 6, -0.5], "size": [1, 1, 2], "uv": [16, 16]}
+                ]},
+                {"name": "bullet_chain", "parent": "gun", "pivot": [0, 7, 0], "cubes": [
+                    {"origin": [-1, 7, -1], "size": [2, 1, 2], "uv": [16, 20]}
+                ]},
+                {"name": "bullet_in_barrel", "parent": "gun", "pivot": [0, 8, -2], "cubes": [
+                    {"origin": [-0.5, 8, -3], "size": [1, 1, 2], "uv": [24, 16]}
+                ]},
+                {"name": "additional_magazine", "parent": "gun", "pivot": [0, 5, 0]},
+                {"name": "sight", "parent": "gun", "pivot": [0, 9, 0], "cubes": [
+                    {"origin": [-0.5, 9, -2], "size": [1, 2, 1], "uv": [0, 24]}
+                ]},
+                {"name": "sight_folded", "parent": "gun", "pivot": [0, 9, 0], "cubes": [
+                    {"origin": [-0.5, 9, -2], "size": [1, 1, 2], "uv": [4, 24]}
+                ]},
+                {"name": "lefthand_pos", "parent": "root", "pivot": [0, 8, 0], "cubes": [
+                    {"origin": [-8, 8, -2], "size": [4, 12, 4], "uv": [0, 32]}
+                ]},
+                {"name": "righthand_pos", "parent": "root", "pivot": [0, 8, 0], "cubes": [
+                    {"origin": [4, 8, -2], "size": [4, 12, 4], "uv": [16, 32]}
+                ]},
+                {"name": "idle_view", "parent": "root", "pivot": [3, 12, 14]},
+                {"name": "iron_view", "parent": "root", "pivot": [0, 10, 12]},
+                {"name": "thirdperson_hand", "parent": "root", "pivot": [0, 7, 4]}
+            ]
+        }]
+    }"#
+}
+
+fn synthetic_tacz_gun_anim() -> &'static str {
+    r#"{
+        "format_version": "1.8.0",
+        "animations": {
+            "static_idle": {
+                "loop": true,
+                "animation_length": 0.04,
+                "bones": {
+                    "lefthand_pos": {"position": [2, -6, -4], "rotation": [90, 0, 0]},
+                    "righthand_pos": {"position": [-2, -6, 4], "rotation": [90, 0, 0]}
+                }
+            },
+            "idle": {
+                "loop": true,
+                "animation_length": 2.0,
+                "bones": {"root": {"position": {"0.0": [0, 0, 0], "1.0": [0, 0.2, 0], "2.0": [0, 0, 0]}}}
+            },
+            "walk_forward": {
+                "loop": true,
+                "animation_length": 1.0,
+                "bones": {"root": {"position": {"0.0": [0, 0, 0], "0.5": [0.8, -0.5, 0], "1.0": [0, 0, 0]}}}
+            },
+            "walk_aiming": {
+                "loop": true,
+                "animation_length": 1.0,
+                "bones": {"root": {"position": {"0.0": [0, 0, 0], "0.5": [0.2, -0.1, 0], "1.0": [0, 0, 0]}}}
+            },
+            "run_start": {
+                "animation_length": 0.25,
+                "bones": {"root": {"rotation": {"0.0": [0, 0, 0], "0.25": [0, -25, 15]}}}
+            },
+            "run": {
+                "loop": true,
+                "animation_length": 0.8,
+                "bones": {"root": {"rotation": {"0.0": [0, -25, 15], "0.4": [4, -22, 18], "0.8": [0, -25, 15]}}}
+            },
+            "run_hold": {
+                "loop": true,
+                "animation_length": 0.25,
+                "bones": {"root": {"rotation": [0, -25, 15]}}
+            },
+            "run_end": {
+                "animation_length": 0.3,
+                "bones": {"root": {"rotation": {"0.0": [0, -25, 15], "0.3": [0, 0, 0]}}}
+            },
+            "reload_empty": {
+                "animation_length": 2.0,
+                "bones": {
+                    "root": {"rotation": {"0.0": [0, 0, 0], "0.5": [0, 0, -20], "2.0": [0, 0, 0]}},
+                    "additional_magazine": {"position": {"0.0": [-4, -4, 0], "1.0": [0, 0, 0], "2.0": [0, 0, 0]}}
+                }
+            },
+            "shoot": {
+                "animation_length": 0.3,
+                "bones": {"root": {"position": {"0.0": [0, 0, 1.5], "0.3": [0, 0, 0]}}}
+            }
+        }
+    }"#
+}
+
+fn synthetic_default_rifle_anim() -> &'static str {
+    r#"{
+        "format_version": "1.8.0",
+        "animations": {
+            "slide": {
+                "animation_length": 0.5,
+                "bones": {"root": {"rotation": {"0.0": [0, 0, 0], "0.5": [0, 0, 55]}}}
+            },
+            "slide_idle": {
+                "loop": true,
+                "animation_length": 1.0,
+                "bones": {"root": {"rotation": [0, 0, 55]}}
+            },
+            "slide_back": {
+                "animation_length": 0.4,
+                "bones": {"root": {"rotation": {"0.0": [0, 0, 55], "0.4": [0, 0, 0]}}}
+            },
+            "ADS_up": {
+                "animation_length": 0.4,
+                "bones": {"root": {"rotation": {"0.0": [0, 0, 0], "0.2": [0, 0, 5], "0.4": [0, 0, 0]}}}
+            },
+            "ADS_down": {
+                "animation_length": 0.4,
+                "bones": {"root": {"rotation": {"0.0": [0, 0, 0], "0.2": [0, 0, 2], "0.4": [0, 0, 0]}}}
+            }
+        }
+    }"#
+}
+
+fn synthetic_player_anim() -> &'static str {
+    r#"{
+        "format_version": "1.8.0",
+        "animations": {
+            "hold_upper": {"loop": true, "animation_length": 1.0, "bones": {"rightArm": {"rotation": [-80, 0, 0]}, "leftArm": {"rotation": [-80, 30, 0]}}},
+            "hold_lower": {"loop": true, "animation_length": 1.0, "bones": {"rightLeg": {"rotation": [5, 0, 0]}, "leftLeg": {"rotation": [-5, 0, 0]}}},
+            "walk_upper": {"loop": true, "animation_length": 1.0, "bones": {"rightArm": {"rotation": [-78, 0, 0]}, "leftArm": {"rotation": [-78, 30, 0]}}},
+            "walk_lower": {"loop": true, "animation_length": 1.0, "bones": {"rightLeg": {"rotation": {"0.0": [25, 0, 0], "0.5": [-25, 0, 0], "1.0": [25, 0, 0]}}, "leftLeg": {"rotation": {"0.0": [-25, 0, 0], "0.5": [25, 0, 0], "1.0": [-25, 0, 0]}}}},
+            "crouch_lower": {"loop": true, "animation_length": 1.0, "bones": {"body": {"position": [0, -2, 0]}, "rightLeg": {"rotation": [20, 0, 0]}, "leftLeg": {"rotation": [-10, 0, 0]}}},
+            "crouch_walk_lower": {"loop": true, "animation_length": 1.0, "bones": {"body": {"position": [0, -2, 0]}, "rightLeg": {"rotation": [30, 0, 0]}, "leftLeg": {"rotation": [-20, 0, 0]}}},
+            "crouch_walk_upper": {"loop": true, "animation_length": 1.0, "bones": {"torso": {"rotation": [15, 0, 0]}, "rightArm": {"rotation": [-85, 0, 0]}}},
+            "run_upper": {"loop": true, "animation_length": 0.8, "bones": {"rightArm": {"rotation": [-50, -25, 0]}}},
+            "run_lower": {"loop": true, "animation_length": 0.8, "bones": {"rightLeg": {"rotation": [40, 0, 0]}, "leftLeg": {"rotation": [-40, 0, 0]}}},
+            "aim_upper": {"loop": true, "animation_length": 1.0, "bones": {"rightArm": {"rotation": [-90, 0, 0]}, "leftArm": {"rotation": [-90, 35, 0]}}},
+            "ride_lower": {"loop": true, "animation_length": 1.0, "bones": {"rightLeg": {"rotation": [-78, -12, 10]}, "leftLeg": {"rotation": [-78, 12, -10]}}},
+            "reload_upper": {"loop": false, "animation_length": 2.0, "bones": {"rightArm": {"rotation": [-60, 10, 0]}, "leftArm": {"rotation": [-110, 20, 0]}}},
+            "melee_upper": {"loop": false, "animation_length": 0.6, "bones": {"rightArm": {"rotation": [-40, 30, 0]}}},
+            "melee_2_upper": {"loop": false, "animation_length": 0.6, "bones": {"rightArm": {"rotation": [-120, -20, 0]}}},
+            "melee_3_upper": {"loop": false, "animation_length": 0.6, "bones": {"rightArm": {"rotation": [-70, 45, 0]}}},
+            "normal_fire_upper": {"loop": false, "animation_length": 0.3, "bones": {"rightArm": {"rotation": [-95, 0, 0]}}},
+            "aim_fire_upper": {"loop": false, "animation_length": 0.3, "bones": {"rightArm": {"rotation": [-98, 0, 0]}}},
+            "lie": {"loop": true, "animation_length": 1.0, "bones": {"body": {"position": [0, 0, -2]}, "head": {"rotation": [-77.5, 0, 0]}, "rightArm": {"rotation": [179.5, 0, 0]}, "leftArm": {"rotation": [170, 0, -30]}, "rightLeg": {"rotation": [-10, 0, 0]}, "leftLeg": {"rotation": [-10, 0, 0]}}},
+            "lie_move": {"loop": true, "animation_length": 1.0, "bones": {"body": {"position": [0, 0, -2]}, "head": {"rotation": [-77.5, 0, 0]}, "rightArm": {"rotation": [175, 20, 0]}, "leftArm": {"rotation": [175, -10, -30]}, "rightLeg": {"rotation": [-15, 0, 0]}, "leftLeg": {"rotation": [-5, 0, 0]}}},
+            "lie_aim": {"loop": true, "animation_length": 1.0, "bones": {"body": {"position": [0, 0, -2]}, "head": {"rotation": [-77.5, 0, 0]}, "rightArm": {"rotation": [179.9, 10, 0]}, "leftArm": {"rotation": [173, 0, -35]}, "rightLeg": {"rotation": [-10, 0, 0]}, "leftLeg": {"rotation": [-10, 0, 0]}}}
+        }
+    }"#
+}
+
+#[test]
+fn tacz_gun_state_visibility_and_placeholder_skip() {
+    let model = BedrockModel::parse(synthetic_tacz_gun_geo().as_bytes(), None).unwrap();
+    let anims = BedrockAnimationSet::parse(synthetic_tacz_gun_anim().as_bytes()).unwrap();
+    let overrides = BedrockPoseOverrides::default();
+    let mut pose = BedrockPose::default();
+
+    let empty_state = GunState {
+        ammo: 0,
+        has_bullet_in_barrel: false,
+        extended_mag_level: 0,
+        ..GunState::default()
+    };
+    model.evaluate_pose(anims.clips.get("idle"), 0.5, &mut pose);
+    empty_state.apply_visibility(&model, &overrides, &mut pose);
+
+    assert!(!pose.visible[model.bone_index["bullet_in_barrel"]]);
+    assert!(!pose.visible[model.bone_index["bullet_in_mag"]]);
+    assert!(!pose.visible[model.bone_index["bullet_chain"]]);
+    assert!(!pose.visible[model.bone_index["additional_magazine"]]);
+    assert!(pose.visible[model.bone_index["mag_standard"]]);
+    assert!(!pose.visible[model.bone_index["mag_extended_1"]]);
+    assert!(pose.visible[model.bone_index["sight"]]);
+    assert!(!pose.visible[model.bone_index["sight_folded"]]);
+    assert!(pose.skip_self_quads[model.bone_index["lefthand_pos"]]);
+    assert!(pose.skip_self_quads[model.bone_index["righthand_pos"]]);
+    assert!(pose.visible[model.bone_index["lefthand_pos"]]);
+
+    let loaded_state = GunState {
+        ammo: 5,
+        has_bullet_in_barrel: true,
+        extended_mag_level: 1,
+        has_scope: true,
+        ..GunState::default()
+    };
+    model.evaluate_pose(anims.clips.get("reload_empty"), 0.8, &mut pose);
+    loaded_state.apply_visibility(&model, &overrides, &mut pose);
+
+    assert!(pose.visible[model.bone_index["bullet_in_barrel"]]);
+    assert!(pose.visible[model.bone_index["bullet_in_mag"]]);
+    assert!(pose.visible[model.bone_index["bullet_chain"]]);
+    assert!(pose.visible[model.bone_index["additional_magazine"]]);
+    assert!(!pose.visible[model.bone_index["mag_standard"]]);
+    assert!(pose.visible[model.bone_index["mag_extended_1"]]);
+    assert!(!pose.visible[model.bone_index["sight"]]);
+    assert!(pose.visible[model.bone_index["sight_folded"]]);
+}
+
+#[test]
+fn tacz_1p_state_machine_slide_reload_and_default_fallback() {
+    let primary = BedrockAnimationSet::parse(synthetic_tacz_gun_anim().as_bytes()).unwrap();
+    let defaults = BedrockAnimationSet::parse(synthetic_default_rifle_anim().as_bytes()).unwrap();
+    let merged = merge_default_animations(&primary, &defaults);
+    assert!(merged.clips.contains_key("slide"));
+    assert!(merged.clips.contains_key("slide_idle"));
+    assert!(merged.clips.contains_key("ADS_up"));
+    assert_eq!(merged.clips["walk_forward"].length, 1.0);
+
+    let tp = PlayerAnimationSet::parse(synthetic_player_anim().as_bytes()).unwrap();
+    let sc_json = r#"{
+        "initial_ammo": 0,
+        "max_ammo": 1,
+        "open_bolt": true,
+        "can_slide": true,
+        "reload_feed_empty": 1.2,
+        "steps": [
+            {"label": "reload_0", "duration": 2.1, "action": "reload_empty"},
+            {"label": "after_reload", "duration": 0.4, "move": "idle"},
+            {"label": "crouch_walk", "duration": 1.2, "move": "forward", "crouch": true},
+            {"label": "aim_walk", "duration": 1.0, "move": "forward", "aim": true}
+        ]
+    }"#;
+    let sc = WeaponScenario::parse(sc_json.as_bytes(), None).unwrap();
+    let tl = ScenarioTimeline::simulate(&sc, GunState::default(), &merged, Some(&tp));
+
+    let early_reload = tl.frame_at(0.6);
+    assert_eq!(early_reload.gun_state.ammo, 0);
+    assert!(early_reload.fp_samples.contains_key("additional_magazine"));
+
+    let late_reload = tl.frame_at(1.5);
+    assert_eq!(late_reload.gun_state.ammo, 1);
+    assert!(late_reload.fp_samples.contains_key("additional_magazine"));
+
+    let post_reload = tl.frame_at(2.35);
+    assert_eq!(post_reload.gun_state.ammo, 1);
+    assert!(!post_reload.fp_samples.contains_key("additional_magazine"));
+
+    let crouch_frame = tl.frame_at(3.3);
+    let root_q = crouch_frame.fp_samples["root"].rot_quat;
+    assert!(
+        root_q[2].abs() > 0.35,
+        "crouch with can_slide=true should apply slide cant on root, got {root_q:?}"
+    );
+
+    let aim_frame = tl.frame_at(4.5);
+    assert!(
+        aim_frame.aim_blend > 0.9,
+        "aim step should smoothly reach aim_blend > 0.9, got {}",
+        aim_frame.aim_blend
+    );
+
+    let mut no_slide_sc = sc.clone();
+    no_slide_sc.gun_data.can_slide = false;
+    let tl_no_slide =
+        ScenarioTimeline::simulate(&no_slide_sc, GunState::default(), &merged, Some(&tp));
+    let crouch_no_slide = tl_no_slide.frame_at(3.3);
+    let q_ns = crouch_no_slide
+        .fp_samples
+        .get("root")
+        .map_or([0.0, 0.0, 0.0, 1.0], |s| s.rot_quat);
+    assert!(
+        q_ns[2].abs() < 0.05,
+        "crouch with can_slide=false must not apply slide cant, got {q_ns:?}"
+    );
+}
+
+#[test]
+fn third_person_vanilla_prone_pose_catches_double_flip() {
+    let tp = PlayerAnimationSet::parse(synthetic_player_anim().as_bytes()).unwrap();
+    let lie_clip = tp.clips.get("lie").unwrap();
+    let pose_fixed = evaluate_player_pose_with_stance(VanillaStance::Prone, Some(lie_clip), None, 0.0);
+    let (_, head_y, head_z) = pose_fixed.head.apply_point(0.0, -0.25, 0.0);
+    let (_, foot_y, foot_z) = pose_fixed.right_leg.apply_point(0.0, 0.75, 0.0);
+    assert!(
+        head_z < foot_z - 0.5,
+        "prone head should extend forward (-Z) of feet: head_z={head_z}, foot_z={foot_z}"
+    );
+    assert!(
+        (head_y - foot_y).abs() < 0.6,
+        "fixed prone clip should lie horizontally: head_y={head_y}, foot_y={foot_y}"
+    );
+
+    let buggy_json = r#"{
+        "format_version": "1.8.0",
+        "animations": {
+            "lie": {
+                "loop": true,
+                "animation_length": 1.0,
+                "bones": {
+                    "body": {"position": [0, -10.5, 4], "rotation": [86, 0, 0]},
+                    "rightLeg": {"rotation": [6, 0, 12]}
+                }
+            }
+        }
+    }"#;
+    let buggy_tp = PlayerAnimationSet::parse(buggy_json.as_bytes()).unwrap();
+    let pose_buggy = evaluate_player_pose_with_stance(
+        VanillaStance::Prone,
+        buggy_tp.clips.get("lie"),
+        None,
+        0.0,
+    );
+    let (_, b_head_y, _) = pose_buggy.head.apply_point(0.0, -0.25, 0.0);
+    let (_, b_foot_y, _) = pose_buggy.right_leg.apply_point(0.0, 0.75, 0.0);
+    assert!(
+        b_foot_y > b_head_y + 0.5,
+        "buggy double-rotated lie clip must invert feet above head: head_y={b_head_y}, foot_y={b_foot_y}"
+    );
+}
+
+#[test]
+fn fp_hands_default_outer_layer_and_cli_scenario_e2e() {
+    let steve = default_steve_skin();
+    let mut sleeve_px = 0usize;
+    for y in 48..64 {
+        for x in 48..64 {
+            if steve.pix[y * steve.w + x].a > 0 {
+                sleeve_px += 1;
+            }
+        }
+    }
+    assert!(sleeve_px > 0, "default Steve skin must include outer sleeve pixels");
+
+    let assets = PlayerRenderAssets::from_appearance(&CharacterAppearance::default());
+    assert!(
+        assets.rig.include_overlays,
+        "player rig must render outer skin layer by default"
+    );
+
+    let tmp = TempDir::new("cli_tacz_scenario");
+    let geo_path = tmp.write_file("gun.geo.json", synthetic_tacz_gun_geo().as_bytes());
+    let tex_path = tmp.write_file("gun.png", &solid_png_bytes(64, 64, 110, 120, 130));
+    let anim_path = tmp.write_file("gun.animation.json", synthetic_tacz_gun_anim().as_bytes());
+    let def_anim_path = tmp.write_file(
+        "rifle_default.animation.json",
+        synthetic_default_rifle_anim().as_bytes(),
+    );
+    let pa_path = tmp.write_file("gun.player_animation.json", synthetic_player_anim().as_bytes());
+    let data_path = tmp.write_file(
+        "gun_data.json",
+        br#"{"ammo_amount": 1, "bolt": "open_bolt", "can_slide": true, "aim_time": 0.2, "reload": {"feed": {"empty": 1.0}}}"#,
+    );
+    let sc_path = tmp.write_file(
+        "scenario.json",
+        br#"{
+            "initial_ammo": 0,
+            "steps": [
+                {"label": "reload", "duration": 1.2, "action": "reload_empty"},
+                {"label": "walk", "duration": 0.6, "move": "forward"},
+                {"label": "lie", "duration": 0.6, "lie": true},
+                {"label": "ride", "duration": 0.6, "ride": true}
+            ]
+        }"#,
+    );
+
+    let gd = GunDataParams::parse(&std::fs::read(&data_path).unwrap()).unwrap();
+    assert!(gd.can_slide);
+    assert!(gd.open_bolt);
+
+    let bin = env!("CARGO_BIN_EXE_mc-render");
+    let sheet_png = tmp.path().join("scenario_sheet.png");
+    let status = Command::new(bin)
+        .args([
+            "preview-weapon",
+            "--geo",
+            geo_path.to_str().unwrap(),
+            "--texture",
+            tex_path.to_str().unwrap(),
+            "--anim",
+            anim_path.to_str().unwrap(),
+            "--default-anim",
+            def_anim_path.to_str().unwrap(),
+            "--gun-data",
+            data_path.to_str().unwrap(),
+            "--player-anim",
+            pa_path.to_str().unwrap(),
+            "--scenario",
+            sc_path.to_str().unwrap(),
+            "--view",
+            "fp+3p",
+            "--hands",
+            "--width",
+            "160",
+            "--height",
+            "90",
+            "--ssaa",
+            "1",
+            "--out",
+            sheet_png.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let (sw, sh, _, _) = decode_png_info(&std::fs::read(&sheet_png).unwrap());
+    assert!(sw >= 320 && sh >= 180);
+
+    let raw_video = tmp.path().join("scenario.raw");
+    let status2 = Command::new(bin)
+        .args([
+            "preview-weapon",
+            "--geo",
+            geo_path.to_str().unwrap(),
+            "--texture",
+            tex_path.to_str().unwrap(),
+            "--anim",
+            anim_path.to_str().unwrap(),
+            "--default-anim",
+            def_anim_path.to_str().unwrap(),
+            "--gun-data",
+            data_path.to_str().unwrap(),
+            "--player-anim",
+            pa_path.to_str().unwrap(),
+            "--scenario",
+            sc_path.to_str().unwrap(),
+            "--view",
+            "firstperson",
+            "--hands",
+            "--fps",
+            "10",
+            "--width",
+            "64",
+            "--height",
+            "36",
+            "--ssaa",
+            "1",
+            "--out",
+            raw_video.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(status2.success());
+    assert_eq!(std::fs::metadata(&raw_video).unwrap().len(), 30 * 64 * 36 * 3);
+
+    let model = BedrockModel::parse(synthetic_tacz_gun_geo().as_bytes(), None).unwrap();
+    let tex = Arc::new(decode_png(&solid_png_bytes(64, 64, 110, 120, 130)).unwrap());
+    let assembly = WeaponAssembly {
+        model,
+        texture: tex,
+        attachments: Vec::new(),
+    };
+    let primary = BedrockAnimationSet::parse(synthetic_tacz_gun_anim().as_bytes()).unwrap();
+    let defaults = BedrockAnimationSet::parse(synthetic_default_rifle_anim().as_bytes()).unwrap();
+    let merged = merge_default_animations(&primary, &defaults);
+    let tp = PlayerAnimationSet::parse(synthetic_player_anim().as_bytes()).unwrap();
+    let sc = WeaponScenario::parse(&std::fs::read(&sc_path).unwrap(), Some(&gd)).unwrap();
+    let tl = Arc::new(ScenarioTimeline::simulate(
+        &sc,
+        GunState::default(),
+        &merged,
+        Some(&tp),
+    ));
+    let cfg = WeaponRenderConfig {
+        hands: true,
+        scenario: Some(Arc::clone(&tl)),
+        ..WeaponRenderConfig::default()
+    };
+    let (cw, ch, _, is_rgba) = render_weapon_scenario_sheet(
+        &assembly,
+        &cfg,
+        &tl,
+        WeaponView::ThirdPerson,
+        96,
+        96,
+        1,
+        BgMode::Dark,
+    );
+    assert!(!is_rgba);
+    assert!(cw >= 384 && ch >= 96);
 }

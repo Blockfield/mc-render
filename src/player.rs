@@ -625,38 +625,213 @@ fn right_hand_item_offset() -> Affine3x4 {
         ))
 }
 
+/// Vanilla Minecraft base posture applied beneath PlayerAnimator layers in 3rd-person view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VanillaStance {
+    #[default]
+    Standing,
+    Crouching,
+    Prone,
+    Riding,
+}
+
+impl VanillaStance {
+    /// Parses a stance name (`stand`, `crouch`, `lie`/`prone`, `ride`).
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        match spec.trim().to_ascii_lowercase().as_str() {
+            "stand" | "standing" | "normal" => Ok(Self::Standing),
+            "crouch" | "crouching" | "sneak" | "sneaking" => Ok(Self::Crouching),
+            "lie" | "lying" | "prone" | "crawl" | "crawling" | "swim" | "swimming" => {
+                Ok(Self::Prone)
+            }
+            "ride" | "riding" | "sit" | "sitting" | "minecart" => Ok(Self::Riding),
+            other => Err(format!(
+                "invalid stance {other:?}: expected stand, crouch, lie, or ride"
+            )),
+        }
+    }
+
+    /// Infers the matching vanilla Minecraft base posture from a TaCZ PlayerAnimator clip name.
+    pub fn infer_from_clip_name(name: &str) -> Self {
+        let lower = name.trim().to_ascii_lowercase();
+        if lower == "lie" || lower.starts_with("lie_") {
+            Self::Prone
+        } else if lower.starts_with("ride") {
+            Self::Riding
+        } else if lower.starts_with("crouch") {
+            Self::Crouching
+        } else {
+            Self::Standing
+        }
+    }
+}
+
+/// Blended bone transform sample for a single PlayerAnimator body part.
+#[derive(Debug, Clone, Copy)]
+pub struct PlayerBoneSample {
+    pub pos_px: [f64; 3],
+    pub rot_deg: [f64; 3],
+    pub scale: [f64; 3],
+    pub active: bool,
+}
+
+impl Default for PlayerBoneSample {
+    fn default() -> Self {
+        Self {
+            pos_px: [0.0, 0.0, 0.0],
+            rot_deg: [0.0, 0.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+            active: false,
+        }
+    }
+}
+
+/// Blended 7-bone sample set produced by layered PlayerAnimator evaluation.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PlayerAnimFrame {
+    pub body: PlayerBoneSample,
+    pub head: PlayerBoneSample,
+    pub torso: PlayerBoneSample,
+    pub right_arm: PlayerBoneSample,
+    pub left_arm: PlayerBoneSample,
+    pub right_leg: PlayerBoneSample,
+    pub left_leg: PlayerBoneSample,
+}
+
+impl PlayerAnimFrame {
+    /// Returns the sample for a canonical PlayerAnimator bone name.
+    pub fn get(&self, bone: &str) -> Option<&PlayerBoneSample> {
+        match bone {
+            "body" => Some(&self.body),
+            "head" => Some(&self.head),
+            "torso" => Some(&self.torso),
+            "rightArm" => Some(&self.right_arm),
+            "leftArm" => Some(&self.left_arm),
+            "rightLeg" => Some(&self.right_leg),
+            "leftLeg" => Some(&self.left_leg),
+            _ => None,
+        }
+    }
+
+    /// Returns a mutable reference to the sample for a canonical PlayerAnimator bone name.
+    pub fn get_mut(&mut self, bone: &str) -> Option<&mut PlayerBoneSample> {
+        match bone {
+            "body" => Some(&mut self.body),
+            "head" => Some(&mut self.head),
+            "torso" => Some(&mut self.torso),
+            "rightArm" => Some(&mut self.right_arm),
+            "leftArm" => Some(&mut self.left_arm),
+            "rightLeg" => Some(&mut self.right_leg),
+            "leftLeg" => Some(&mut self.left_leg),
+            _ => None,
+        }
+    }
+}
+
 /// Evaluates world-space transforms for all 6 Minecraft Steve limbs and the TaCZ right-hand weapon mount.
 pub fn evaluate_player_pose(
     primary: Option<&PlayerClip>,
     lower_fallback: Option<&PlayerClip>,
     time_s: f64,
 ) -> PlayerPose {
-    let body_mat = eval_body_root(primary, lower_fallback, time_s);
+    let stance = primary
+        .or(lower_fallback)
+        .map_or(VanillaStance::Standing, |c| {
+            VanillaStance::infer_from_clip_name(&c.name)
+        });
+    evaluate_player_pose_with_stance(stance, primary, lower_fallback, time_s)
+}
+
+/// Evaluates world-space Steve limb transforms for `primary` + `lower_fallback` on top of a vanilla Minecraft stance.
+pub fn evaluate_player_pose_with_stance(
+    stance: VanillaStance,
+    primary: Option<&PlayerClip>,
+    lower_fallback: Option<&PlayerClip>,
+    time_s: f64,
+) -> PlayerPose {
+    let mut frame = PlayerAnimFrame::default();
+    for bone in [
+        "body", "head", "torso", "rightArm", "leftArm", "rightLeg", "leftLeg",
+    ] {
+        if let Some((anim, clip)) = bone_anim_for(bone, primary, lower_fallback) {
+            let t = sample_player_clip_time(clip, time_s);
+            let s = PlayerBoneSample {
+                pos_px: anim
+                    .position
+                    .as_ref()
+                    .map_or([0.0, 0.0, 0.0], |ch| ch.sample(t, [0.0, 0.0, 0.0])),
+                rot_deg: anim
+                    .rotation
+                    .as_ref()
+                    .map_or([0.0, 0.0, 0.0], |ch| ch.sample(t, [0.0, 0.0, 0.0])),
+                scale: anim
+                    .scale
+                    .as_ref()
+                    .map_or([1.0, 1.0, 1.0], |ch| ch.sample(t, [1.0, 1.0, 1.0])),
+                active: true,
+            };
+            if let Some(dst) = frame.get_mut(bone) {
+                *dst = s;
+            }
+        }
+    }
+    evaluate_player_pose_from_frame(stance, &frame)
+}
+
+/// Evaluates world-space Steve limb transforms from a pre-blended `PlayerAnimFrame` on top of a vanilla stance.
+pub fn evaluate_player_pose_from_frame(
+    stance: VanillaStance,
+    frame: &PlayerAnimFrame,
+) -> PlayerPose {
+    let vanilla_root = vanilla_stance_root(stance);
+    let body_mat = eval_body_root_sample(&frame.body);
     let world_from_mp =
         Affine3x4::scale(-1.0, -1.0, 1.0).mul(&Affine3x4::translation(0.0, -1.5, 0.0));
-    let root_mp = body_mat.mul(&world_from_mp);
+    let root_mp = vanilla_root.mul(&body_mat).mul(&world_from_mp);
 
-    let head_mp = eval_part_mp("head", [0.0, 0.0, 0.0], primary, lower_fallback, time_s);
-    let torso_mp = eval_part_mp("torso", [0.0, 0.0, 0.0], primary, lower_fallback, time_s);
-    let right_arm_mp = eval_part_mp(
-        "rightArm",
+    let (
+        head_def_piv,
+        head_def_rot,
+        torso_def_piv,
+        torso_def_rot,
+        rarm_def_piv,
+        rarm_def_rot,
+        larm_def_piv,
+        larm_def_rot,
+        rleg_def_piv,
+        rleg_def_rot,
+        lleg_def_piv,
+        lleg_def_rot,
+    ) = vanilla_stance_part_defaults(stance);
+
+    let head_mp = eval_part_sample([0.0, 0.0, 0.0], head_def_piv, head_def_rot, &frame.head);
+    let torso_mp = eval_part_sample([0.0, 0.0, 0.0], torso_def_piv, torso_def_rot, &frame.torso);
+    let right_arm_mp = eval_part_sample(
         [-5.0, 2.0, 0.0],
-        primary,
-        lower_fallback,
-        time_s,
+        rarm_def_piv,
+        rarm_def_rot,
+        &frame.right_arm,
     );
-    let left_arm_mp = eval_part_mp("leftArm", [5.0, 2.0, 0.0], primary, lower_fallback, time_s);
-    let right_leg_mp = eval_part_mp(
-        "rightLeg",
+    let left_arm_mp = eval_part_sample(
+        [5.0, 2.0, 0.0],
+        larm_def_piv,
+        larm_def_rot,
+        &frame.left_arm,
+    );
+    let right_leg_mp = eval_part_sample(
         [-1.9, 12.0, 0.0],
-        primary,
-        lower_fallback,
-        time_s,
+        rleg_def_piv,
+        rleg_def_rot,
+        &frame.right_leg,
     );
-    let left_leg_mp = eval_part_mp("leftLeg", [1.9, 12.0, 0.0], primary, lower_fallback, time_s);
+    let left_leg_mp = eval_part_sample(
+        [1.9, 12.0, 0.0],
+        lleg_def_piv,
+        lleg_def_rot,
+        &frame.left_leg,
+    );
 
     let hand_item = right_hand_item_offset();
-
     let right_arm = root_mp.mul(&right_arm_mp);
     let right_hand_item_mount = right_arm.mul(&hand_item);
 
@@ -671,7 +846,136 @@ pub fn evaluate_player_pose(
     }
 }
 
-fn sample_player_clip_time(clip: &PlayerClip, time_s: f64) -> f64 {
+fn vanilla_stance_root(stance: VanillaStance) -> Affine3x4 {
+    match stance {
+        VanillaStance::Standing => Affine3x4::IDENTITY,
+        VanillaStance::Crouching => Affine3x4::translation(0.0, -0.125, 0.0),
+        VanillaStance::Prone => {
+            Affine3x4::from_axis_angle(1.0, 0.0, 0.0, (-90.0f64).to_radians())
+                .mul(&Affine3x4::translation(0.0, -1.0, 0.3))
+        }
+        VanillaStance::Riding => Affine3x4::translation(0.0, -0.35, 0.0),
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn vanilla_stance_part_defaults(
+    stance: VanillaStance,
+) -> (
+    [f64; 3],
+    [f64; 3],
+    [f64; 3],
+    [f64; 3],
+    [f64; 3],
+    [f64; 3],
+    [f64; 3],
+    [f64; 3],
+    [f64; 3],
+    [f64; 3],
+    [f64; 3],
+    [f64; 3],
+) {
+    match stance {
+        VanillaStance::Crouching => (
+            [0.0, 4.2, 0.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 3.2, 0.0],
+            [28.6479, 0.0, 0.0],
+            [-5.0, 5.2, 0.0],
+            [22.9183, 0.0, 0.0],
+            [5.0, 5.2, 0.0],
+            [22.9183, 0.0, 0.0],
+            [-1.9, 12.2, 4.0],
+            [0.0, 0.0, 0.0],
+            [1.9, 12.2, 4.0],
+            [0.0, 0.0, 0.0],
+        ),
+        VanillaStance::Riding => (
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [-5.0, 2.0, 0.0],
+            [-36.0, 0.0, 0.0],
+            [5.0, 2.0, 0.0],
+            [-36.0, 0.0, 0.0],
+            [-1.9, 12.0, 0.0],
+            [-81.0, 18.0, 4.5],
+            [1.9, 12.0, 0.0],
+            [-81.0, -18.0, -4.5],
+        ),
+        VanillaStance::Standing | VanillaStance::Prone => (
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [-5.0, 2.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [5.0, 2.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [-1.9, 12.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [1.9, 12.0, 0.0],
+            [0.0, 0.0, 0.0],
+        ),
+    }
+}
+
+fn eval_body_root_sample(sample: &PlayerBoneSample) -> Affine3x4 {
+    if !sample.active {
+        return Affine3x4::IDENTITY;
+    }
+    let pos = sample.pos_px;
+    let rot = sample.rot_deg;
+    let scale = sample.scale;
+
+    Affine3x4::scale(scale[0], scale[1], scale[2])
+        .mul(&Affine3x4::translation(
+            -pos[0] / PIXELS_PER_BLOCK,
+            pos[1] / PIXELS_PER_BLOCK + 0.7,
+            pos[2] / PIXELS_PER_BLOCK,
+        ))
+        .mul(&bedrock_euler(rot[0], rot[1], rot[2]))
+        .mul(&Affine3x4::translation(0.0, -0.7, 0.0))
+}
+
+fn eval_part_sample(
+    animated_base_pivot_px: [f64; 3],
+    unanimated_pivot_px: [f64; 3],
+    unanimated_rot_deg: [f64; 3],
+    sample: &PlayerBoneSample,
+) -> Affine3x4 {
+    let (px, py, pz, rot_deg, scale) = if sample.active {
+        (
+            (animated_base_pivot_px[0] + sample.pos_px[0]) / PIXELS_PER_BLOCK,
+            (animated_base_pivot_px[1] - sample.pos_px[1]) / PIXELS_PER_BLOCK,
+            (animated_base_pivot_px[2] + sample.pos_px[2]) / PIXELS_PER_BLOCK,
+            sample.rot_deg,
+            sample.scale,
+        )
+    } else {
+        (
+            unanimated_pivot_px[0] / PIXELS_PER_BLOCK,
+            unanimated_pivot_px[1] / PIXELS_PER_BLOCK,
+            unanimated_pivot_px[2] / PIXELS_PER_BLOCK,
+            unanimated_rot_deg,
+            [1.0, 1.0, 1.0],
+        )
+    };
+
+    let rx = Affine3x4::from_axis_angle(1.0, 0.0, 0.0, rot_deg[0].to_radians());
+    let ry = Affine3x4::from_axis_angle(0.0, 1.0, 0.0, rot_deg[1].to_radians());
+    let rz = Affine3x4::from_axis_angle(0.0, 0.0, 1.0, rot_deg[2].to_radians());
+
+    Affine3x4::translation(px, py, pz)
+        .mul(&rz)
+        .mul(&ry)
+        .mul(&rx)
+        .mul(&Affine3x4::scale(scale[0], scale[1], scale[2]))
+}
+
+/// Samples a PlayerAnimator clip timestamp, wrapping when looped and clamping otherwise.
+pub fn sample_player_clip_time(clip: &PlayerClip, time_s: f64) -> f64 {
     if clip.length <= 1e-6 {
         0.0
     } else if clip.looped {
@@ -699,80 +1003,6 @@ fn bone_anim_for<'a>(
     None
 }
 
-fn eval_body_root(
-    primary: Option<&PlayerClip>,
-    lower_fallback: Option<&PlayerClip>,
-    time_s: f64,
-) -> Affine3x4 {
-    let Some((anim, clip)) = bone_anim_for("body", primary, lower_fallback) else {
-        return Affine3x4::IDENTITY;
-    };
-    let t = sample_player_clip_time(clip, time_s);
-    let pos = anim
-        .position
-        .as_ref()
-        .map_or([0.0, 0.0, 0.0], |ch| ch.sample(t, [0.0, 0.0, 0.0]));
-    let rot = anim
-        .rotation
-        .as_ref()
-        .map_or([0.0, 0.0, 0.0], |ch| ch.sample(t, [0.0, 0.0, 0.0]));
-    let scale = anim
-        .scale
-        .as_ref()
-        .map_or([1.0, 1.0, 1.0], |ch| ch.sample(t, [1.0, 1.0, 1.0]));
-
-    Affine3x4::scale(scale[0], scale[1], scale[2])
-        .mul(&Affine3x4::translation(
-            -pos[0] / PIXELS_PER_BLOCK,
-            pos[1] / PIXELS_PER_BLOCK + 0.7,
-            pos[2] / PIXELS_PER_BLOCK,
-        ))
-        .mul(&bedrock_euler(rot[0], rot[1], rot[2]))
-        .mul(&Affine3x4::translation(0.0, -0.7, 0.0))
-}
-
-fn eval_part_mp(
-    bone_name: &str,
-    default_pivot_px: [f64; 3],
-    primary: Option<&PlayerClip>,
-    lower_fallback: Option<&PlayerClip>,
-    time_s: f64,
-) -> Affine3x4 {
-    let (pos_px, rot_deg, scale) =
-        if let Some((anim, clip)) = bone_anim_for(bone_name, primary, lower_fallback) {
-            let t = sample_player_clip_time(clip, time_s);
-            let p = anim
-                .position
-                .as_ref()
-                .map_or([0.0, 0.0, 0.0], |ch| ch.sample(t, [0.0, 0.0, 0.0]));
-            let r = anim
-                .rotation
-                .as_ref()
-                .map_or([0.0, 0.0, 0.0], |ch| ch.sample(t, [0.0, 0.0, 0.0]));
-            let s = anim
-                .scale
-                .as_ref()
-                .map_or([1.0, 1.0, 1.0], |ch| ch.sample(t, [1.0, 1.0, 1.0]));
-            (p, r, s)
-        } else {
-            ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])
-        };
-
-    let px = (default_pivot_px[0] + pos_px[0]) / PIXELS_PER_BLOCK;
-    let py = (default_pivot_px[1] - pos_px[1]) / PIXELS_PER_BLOCK;
-    let pz = (default_pivot_px[2] + pos_px[2]) / PIXELS_PER_BLOCK;
-
-    let rx = Affine3x4::from_axis_angle(1.0, 0.0, 0.0, rot_deg[0].to_radians());
-    let ry = Affine3x4::from_axis_angle(0.0, 1.0, 0.0, rot_deg[1].to_radians());
-    let rz = Affine3x4::from_axis_angle(0.0, 0.0, 1.0, rot_deg[2].to_radians());
-
-    Affine3x4::translation(px, py, pz)
-        .mul(&rz)
-        .mul(&ry)
-        .mul(&rx)
-        .mul(&Affine3x4::scale(scale[0], scale[1], scale[2]))
-}
-
 pub struct PlayerRig {
     pub slim: bool,
     pub include_overlays: bool,
@@ -798,6 +1028,7 @@ impl PlayerRig {
         let arm_w = if slim { 3.0 } else { 4.0 };
         let r_arm_x = if slim { -2.0 } else { -3.0 };
         let fp_r_arm_x = if slim { -7.0 } else { -8.0 };
+        let fp_arm_y = if slim { 0.5 } else { 0.0 };
 
         let mut head = build_mp_box([-4.0, -8.0, -4.0], [8.0, 8.0, 8.0], 0.0, 0, 0);
         let mut torso = build_mp_box([-4.0, 0.0, -2.0], [8.0, 12.0, 4.0], 0.0, 16, 16);
@@ -807,8 +1038,9 @@ impl PlayerRig {
         let mut left_leg = build_mp_box([-2.0, 0.0, -2.0], [4.0, 12.0, 4.0], 0.0, 16, 48);
 
         let mut fp_right_arm =
-            build_mp_box([fp_r_arm_x, 0.0, -2.0], [arm_w, 12.0, 4.0], 0.0, 40, 16);
-        let mut fp_left_arm = build_mp_box([4.0, 0.0, -2.0], [arm_w, 12.0, 4.0], 0.0, 32, 48);
+            build_mp_box([fp_r_arm_x, fp_arm_y, -2.0], [arm_w, 12.0, 4.0], 0.0, 40, 16);
+        let mut fp_left_arm =
+            build_mp_box([4.0, fp_arm_y, -2.0], [arm_w, 12.0, 4.0], 0.0, 32, 48);
 
         if include_overlays {
             head.extend(build_mp_box(
@@ -854,14 +1086,14 @@ impl PlayerRig {
                 48,
             ));
             fp_right_arm.extend(build_mp_box(
-                [fp_r_arm_x, 0.0, -2.0],
+                [fp_r_arm_x, fp_arm_y, -2.0],
                 [arm_w, 12.0, 4.0],
                 0.25,
                 40,
                 32,
             ));
             fp_left_arm.extend(build_mp_box(
-                [4.0, 0.0, -2.0],
+                [4.0, fp_arm_y, -2.0],
                 [arm_w, 12.0, 4.0],
                 0.25,
                 48,
@@ -1285,6 +1517,12 @@ pub fn default_steve_skin() -> Arc<TexImage> {
     };
     paint_arm(&mut pix, 40, 16);
     paint_arm(&mut pix, 32, 48);
+
+    let paint_sleeve = |pix: &mut [Texel], u: usize, v: usize| {
+        fill_shaded(pix, u, v + 7, 16, 2, shirt, 4);
+    };
+    paint_sleeve(&mut pix, 40, 32);
+    paint_sleeve(&mut pix, 48, 48);
 
     let paint_leg = |pix: &mut [Texel], u: usize, v: usize| {
         fill_shaded(pix, u + 4, v, 4, 4, denim, 5);

@@ -22,12 +22,13 @@ use crate::bedrock::{
 };
 use crate::math::{Aabb, Affine3x4, Mat3, Vec3};
 use crate::player::{
-    ArmorRig, HumanoidSlot, PassengerStance, PlayerClip, PlayerPose, PlayerRig, Wearable,
-    default_steve_skin, evaluate_item_holding_pose, evaluate_passenger_pose, evaluate_player_pose,
-    fp_from_humanoid_world,
+    ArmorRig, HumanoidSlot, PassengerStance, PlayerClip, PlayerPose, PlayerRig, VanillaStance,
+    Wearable, default_steve_skin, evaluate_item_holding_pose, evaluate_passenger_pose,
+    evaluate_player_pose, evaluate_player_pose_with_stance, fp_from_humanoid_world,
 };
 use crate::renderer::{Backdrop, Camera, render_rgb_depth_with_backdrop, render_rgb_with_backdrop};
 use crate::sky::Environment;
+use crate::tacz::{GunState, ScenarioTimeline};
 use crate::world::{DisplayEntity, WorldScene, WorldSceneBuilder, parse_block_spec};
 
 const FRAME_CHUNK_SIZE: usize = 24;
@@ -709,7 +710,7 @@ impl WeaponAssembly {
             } else {
                 duration_s * (i as f64) / ((samples - 1) as f64)
             };
-            let player_pose = evaluate_player_pose(cfg.player_clip, cfg.player_lower_clip, t);
+            let player_pose = cfg.evaluate_player_pose_3p(t);
             acc = acc.union(rig.bounds(&player_pose));
             for w in &player_assets.wearables {
                 if let Some(wb) = w.bounds(&player_pose) {
@@ -783,6 +784,9 @@ pub struct WeaponRenderConfig<'a> {
     pub floor: bool,
     pub scale_ref: bool,
     pub appearance: CharacterAppearance,
+    pub gun_state: Option<GunState>,
+    pub stance: Option<VanillaStance>,
+    pub scenario: Option<Arc<ScenarioTimeline>>,
 }
 
 impl Default for WeaponRenderConfig<'_> {
@@ -805,6 +809,9 @@ impl Default for WeaponRenderConfig<'_> {
             floor: false,
             scale_ref: false,
             appearance: CharacterAppearance::default(),
+            gun_state: None,
+            stance: None,
+            scenario: None,
         }
     }
 }
@@ -812,6 +819,9 @@ impl Default for WeaponRenderConfig<'_> {
 impl WeaponRenderConfig<'_> {
     /// Returns the primary weapon animation duration in seconds.
     pub fn weapon_duration(&self) -> f64 {
+        if let Some(ref sc) = self.scenario {
+            return sc.duration;
+        }
         let base_len = self.base_clip.map_or(0.0, |c| c.length);
         let overlay_len = self.overlay_clip.map_or(0.0, |c| c.length);
         base_len.max(overlay_len)
@@ -819,13 +829,19 @@ impl WeaponRenderConfig<'_> {
 
     /// Returns the combined animation duration across weapon and 3rd-person player clips.
     pub fn effective_duration(&self) -> f64 {
+        if let Some(ref sc) = self.scenario {
+            return sc.duration;
+        }
         let player_len = self.player_clip.map_or(0.0, |c| c.length);
         self.weapon_duration().max(player_len)
     }
 
     /// Returns whether any weapon or player animation clip is configured.
     pub fn has_any_clip(&self) -> bool {
-        self.base_clip.is_some() || self.overlay_clip.is_some() || self.player_clip.is_some()
+        self.scenario.is_some()
+            || self.base_clip.is_some()
+            || self.overlay_clip.is_some()
+            || self.player_clip.is_some()
     }
 
     /// Resolves `PlayerRenderAssets` merging `appearance` and legacy `skin` fields.
@@ -837,8 +853,30 @@ impl WeaponRenderConfig<'_> {
         PlayerRenderAssets::from_appearance(&app)
     }
 
-    /// Evaluates the weapon pose with base + overlay track blending and manual overrides.
+    /// Evaluates the 3rd-person player pose at `time_s`, using scenario timeline or stance if set.
+    pub fn evaluate_player_pose_3p(&self, time_s: f64) -> PlayerPose {
+        if let Some(ref sc) = self.scenario {
+            return sc.frame_at(time_s).player_pose;
+        }
+        if let Some(stance) = self.stance {
+            return evaluate_player_pose_with_stance(
+                stance,
+                self.player_clip,
+                self.player_lower_clip,
+                time_s,
+            );
+        }
+        evaluate_player_pose(self.player_clip, self.player_lower_clip, time_s)
+    }
+
+    /// Evaluates the weapon pose with base + overlay track blending, scenario state machine, and TaCZ visibility rules.
     pub fn evaluate_weapon_pose(&self, model: &BedrockModel, time_s: f64, out: &mut BedrockPose) {
+        if let Some(ref sc) = self.scenario {
+            let frame = sc.frame_at(time_s);
+            model.evaluate_pose_from_samples(&frame.fp_samples, false, Some(&self.overrides), out);
+            frame.gun_state.apply_visibility(model, &self.overrides, out);
+            return;
+        }
         if self.base_clip.is_some() {
             model.evaluate_pose_with_overrides(
                 self.base_clip,
@@ -860,6 +898,9 @@ impl WeaponRenderConfig<'_> {
                 out,
             );
         }
+        if let Some(gs) = self.gun_state {
+            gs.apply_visibility(model, &self.overrides, out);
+        }
     }
 
     /// Evaluates the 3rd-person weapon pose keeping root locked to the hand while animating sub-parts.
@@ -869,6 +910,12 @@ impl WeaponRenderConfig<'_> {
         time_s: f64,
         out: &mut BedrockPose,
     ) {
+        if let Some(ref sc) = self.scenario {
+            let frame = sc.frame_at(time_s);
+            model.evaluate_pose_from_samples(&frame.fp_samples, true, Some(&self.overrides), out);
+            frame.gun_state.apply_visibility(model, &self.overrides, out);
+            return;
+        }
         if self.base_clip.is_some() {
             model.evaluate_pose_third_person_with_overrides(
                 self.base_clip,
@@ -889,6 +936,9 @@ impl WeaponRenderConfig<'_> {
                 Some(&self.overrides),
                 out,
             );
+        }
+        if let Some(gs) = self.gun_state {
+            gs.apply_visibility(model, &self.overrides, out);
         }
     }
 }
@@ -921,7 +971,7 @@ impl PlayerRenderAssets {
         } else if !app.wearables.is_empty() {
             app.keep_skin_outer
         } else {
-            app.skin.is_some() || app.keep_skin_outer
+            true
         };
         let resolved = app.skin.clone().unwrap_or_else(default_steve_skin);
         let suppress_fp_right_armor = app.wearables.iter().any(|w| w.has_right_arm);
@@ -1790,6 +1840,7 @@ struct StudioLights {
     fill_dir: [f32; 3],
     rim_dir: [f32; 3],
     view_dir: [f32; 3],
+    vanilla_hand: bool,
 }
 
 impl StudioLights {
@@ -1812,11 +1863,43 @@ impl StudioLights {
                 -cam.forward.y as f32,
                 -cam.forward.z as f32,
             ],
+            vanilla_hand: false,
+        }
+    }
+
+    fn vanilla_hand(cam: &StudioCam) -> Self {
+        let combine = |kr: f64, ku: f64, kf: f64| -> [f32; 3] {
+            let v = Vec3::new(
+                cam.right.x * kr + cam.up.x * ku + cam.forward.x * kf,
+                cam.right.y * kr + cam.up.y * ku + cam.forward.y * kf,
+                cam.right.z * kr + cam.up.z * ku + cam.forward.z * kf,
+            )
+            .normalized();
+            [v.x as f32, v.y as f32, v.z as f32]
+        };
+        Self {
+            key_dir: combine(0.2, 1.0, 0.7),
+            fill_dir: combine(-0.2, 1.0, -0.7),
+            rim_dir: [0.0, 1.0, 0.0],
+            view_dir: [
+                -cam.forward.x as f32,
+                -cam.forward.y as f32,
+                -cam.forward.z as f32,
+            ],
+            vanilla_hand: true,
         }
     }
 
     #[inline]
     fn shade_normal(&self, n: [f32; 3]) -> [f32; 3] {
+        if self.vanilla_hand {
+            let l0 =
+                (n[0] * self.key_dir[0] + n[1] * self.key_dir[1] + n[2] * self.key_dir[2]).max(0.0);
+            let l1 = (n[0] * self.fill_dir[0] + n[1] * self.fill_dir[1] + n[2] * self.fill_dir[2])
+                .max(0.0);
+            let acc = ((l0 + l1) * 0.6 + 0.4).min(1.0);
+            return [acc, acc, acc];
+        }
         let hemi = 0.25 + 0.11 * (n[1] * 0.5 + 0.5);
         let ndl_key =
             (n[0] * self.key_dir[0] + n[1] * self.key_dir[1] + n[2] * self.key_dir[2]).max(0.0);
@@ -2104,13 +2187,27 @@ impl MeshRenderer {
 
         let cam = match effective_view {
             WeaponView::FirstPerson => {
-                let fov = cfg.fov.unwrap_or(70.0);
-                let basis = cfg
+                let base_fov = cfg.fov.unwrap_or(70.0);
+                let (aim_blend, iron_zoom) = cfg.scenario.as_ref().map_or((0.0, 1.0), |sc| {
+                    let f = sc.frame_at(time_s);
+                    (f.aim_blend, f.iron_zoom)
+                });
+                let fov = base_fov + ((base_fov / iron_zoom.max(1.0)) - base_fov) * aim_blend;
+                let idle_basis = cfg
                     .camera_bone
                     .as_deref()
                     .and_then(|name| assembly.camera_basis_for_target(&scratch.pose, name, cfg))
                     .or_else(|| assembly.model.first_person_camera(&scratch.pose, false))
                     .or_else(|| assembly.ads_camera_basis(&scratch.pose, cfg));
+                let basis = if aim_blend > 1e-4 {
+                    match (idle_basis, assembly.ads_camera_basis(&scratch.pose, cfg)) {
+                        (Some(idle), Some(ads)) => Some(blend_fp_camera_basis(idle, ads, aim_blend)),
+                        (Some(idle), None) => Some(idle),
+                        (None, ads) => ads,
+                    }
+                } else {
+                    idle_basis
+                };
                 if let Some(basis) = basis {
                     StudioCam::from_basis(
                         basis.eye,
@@ -2201,19 +2298,20 @@ impl MeshRenderer {
         }
 
         if cfg.hands {
+            let hand_lights = StudioLights::vanilla_hand(&cam);
             if let Some((rmat, true)) = assembly
                 .model
                 .mount_transform(&scratch.pose, "righthand_pos")
             {
                 let rmat = model_root.mul(&rmat);
-                Self::rasterize_fp_hand(player_assets, true, &rmat, &cam, &lights, scratch);
+                Self::rasterize_fp_hand(player_assets, true, &rmat, &cam, &hand_lights, scratch);
             }
             if let Some((lmat, true)) = assembly
                 .model
                 .mount_transform(&scratch.pose, "lefthand_pos")
             {
                 let lmat = model_root.mul(&lmat);
-                Self::rasterize_fp_hand(player_assets, false, &lmat, &cam, &lights, scratch);
+                Self::rasterize_fp_hand(player_assets, false, &lmat, &cam, &hand_lights, scratch);
             }
         }
 
@@ -2249,7 +2347,7 @@ impl MeshRenderer {
             Self::rasterize_studio_floor(tp_bounds, 0.0, scratch.bg, &cam, &lights, scratch);
         }
 
-        let player_pose = evaluate_player_pose(cfg.player_clip, cfg.player_lower_clip, time_s);
+        let player_pose = cfg.evaluate_player_pose_3p(time_s);
         Self::rasterize_character_3p(
             player_assets,
             &player_pose,
@@ -2460,7 +2558,15 @@ impl MeshRenderer {
         };
         let em_tex = cfg.emissive_texture.as_ref();
         for (bone_idx, bone) in assembly.model.bones.iter().enumerate() {
-            if !scratch.pose.visible[bone_idx] || bone.quads.is_empty() {
+            if !scratch.pose.visible[bone_idx]
+                || scratch
+                    .pose
+                    .skip_self_quads
+                    .get(bone_idx)
+                    .copied()
+                    .unwrap_or(false)
+                || bone.quads.is_empty()
+            {
                 continue;
             }
             let mat = root.mul(&scratch.pose.world_mats[bone_idx]);
@@ -2476,6 +2582,51 @@ impl MeshRenderer {
                 [1.0, 1.0, 1.0],
                 scratch,
             );
+        }
+
+        if scratch.pose.additional_magazine_active
+            && let Some(&add_idx) = assembly.model.bone_index.get("additional_magazine")
+            && scratch.pose.visible.get(add_idx).copied().unwrap_or(false)
+            && let Some(&mag_idx) = assembly.model.bone_index.get("magazine")
+            && scratch.pose.visible.get(mag_idx).copied().unwrap_or(false)
+            && let Some(mag_inv) = scratch.pose.world_mats[mag_idx].invert()
+        {
+            let clone_xform = root.mul(&scratch.pose.world_mats[add_idx]).mul(&mag_inv);
+            let mut in_mag = vec![false; assembly.model.bones.len()];
+            in_mag[mag_idx] = true;
+            for (bone_idx, bone) in assembly.model.bones.iter().enumerate() {
+                if bone_idx != mag_idx {
+                    in_mag[bone_idx] = bone
+                        .parent
+                        .and_then(|p| in_mag.get(p).copied())
+                        .unwrap_or(false);
+                }
+                if !in_mag[bone_idx]
+                    || !scratch.pose.visible[bone_idx]
+                    || scratch
+                        .pose
+                        .skip_self_quads
+                        .get(bone_idx)
+                        .copied()
+                        .unwrap_or(false)
+                    || bone.quads.is_empty()
+                {
+                    continue;
+                }
+                let mat = clone_xform.mul(&scratch.pose.world_mats[bone_idx]);
+                let emissive = emissive_mask.get(bone_idx).copied().unwrap_or(false);
+                Self::rasterize_bone_quads_ex(
+                    &bone.quads,
+                    &mat,
+                    &assembly.texture,
+                    cam,
+                    lights,
+                    emissive,
+                    em_tex,
+                    [1.0, 1.0, 1.0],
+                    scratch,
+                );
+            }
         }
 
         for att in &assembly.attachments {
@@ -3332,7 +3483,13 @@ pub fn render_weapon_filmstrip_with_config(
                         &mut buf,
                     );
                 }
-                (format!("t={t:.2}s"), buf)
+                let label = if let Some(ref sc) = cfg.scenario {
+                    let f = sc.frame_at(t);
+                    format!("{} t={t:.2}s", f.step_label)
+                } else {
+                    format!("t={t:.2}s")
+                };
+                (label, buf)
             },
         )
         .collect();
@@ -3359,6 +3516,138 @@ pub fn render_weapon_filmstrip_with_config(
         };
         let (w, h, data) = compose_contact_sheet_rgb(&refs, tile_w, tile_h, cols, border);
         (w, h, data, false)
+    }
+}
+
+/// Renders a per-step labeled contact sheet across a simulated `ScenarioTimeline`.
+#[allow(clippy::too_many_arguments)]
+pub fn render_weapon_scenario_sheet(
+    assembly: &WeaponAssembly,
+    cfg: &WeaponRenderConfig<'_>,
+    timeline: &ScenarioTimeline,
+    view: WeaponView,
+    tile_w: u32,
+    tile_h: u32,
+    ssaa: u32,
+    bg: BgMode,
+) -> (u32, u32, Vec<u8>, bool) {
+    let player_assets = cfg.build_player_assets();
+    let bounds = assembly.animation_framing_bounds(cfg, &player_assets);
+    let tp_bounds = if matches!(view, WeaponView::ThirdPerson | WeaponView::Fp3p) {
+        assembly.thirdperson_bounds(cfg, &player_assets.rig, timeline.duration)
+    } else {
+        bounds
+    };
+    let is_rgba = bg == BgMode::Transparent;
+    let steps = &timeline.steps;
+    let tiles: Vec<(String, Vec<u8>)> = steps
+        .par_iter()
+        .map_init(
+            || ViewScratch::new(tile_w, tile_h, ssaa, bg, view),
+            |scratch, span| {
+                let t = span.start_s + (span.end_s - span.start_s) * 0.55;
+                let mut buf = Vec::new();
+                if is_rgba {
+                    MeshRenderer::render_view_rgba(
+                        assembly,
+                        cfg,
+                        &player_assets,
+                        view,
+                        t,
+                        bounds,
+                        tp_bounds,
+                        None,
+                        tile_w,
+                        tile_h,
+                        scratch,
+                        &mut buf,
+                    );
+                } else {
+                    MeshRenderer::render_view_rgb(
+                        assembly,
+                        cfg,
+                        &player_assets,
+                        view,
+                        t,
+                        bounds,
+                        tp_bounds,
+                        None,
+                        tile_w,
+                        tile_h,
+                        scratch,
+                        &mut buf,
+                    );
+                }
+                (format!("{} t={t:.2}s", span.label), buf)
+            },
+        )
+        .collect();
+
+    let n = tiles.len().max(1);
+    let cols = if view == WeaponView::Fp3p {
+        if n <= 2 { n as u32 } else { 2 }
+    } else if n <= 4 {
+        n as u32
+    } else if n <= 12 {
+        4
+    } else {
+        (n as f64).sqrt().ceil() as u32
+    };
+    let refs: Vec<(&str, Vec<u8>)> = tiles.iter().map(|(l, b)| (l.as_str(), b.clone())).collect();
+    if is_rgba {
+        let (w, h, data) =
+            compose_contact_sheet_rgba(&refs, tile_w, tile_h, cols, [64, 72, 86, 255]);
+        (w, h, data, true)
+    } else {
+        let border = if bg == BgMode::Light {
+            [180, 188, 198]
+        } else {
+            [48, 56, 70]
+        };
+        let (w, h, data) = compose_contact_sheet_rgb(&refs, tile_w, tile_h, cols, border);
+        (w, h, data, false)
+    }
+}
+
+fn blend_fp_camera_basis(
+    a: FirstPersonCameraBasis,
+    b: FirstPersonCameraBasis,
+    t: f64,
+) -> FirstPersonCameraBasis {
+    let u = t.clamp(0.0, 1.0);
+    let eye = [
+        a.eye[0] + (b.eye[0] - a.eye[0]) * u,
+        a.eye[1] + (b.eye[1] - a.eye[1]) * u,
+        a.eye[2] + (b.eye[2] - a.eye[2]) * u,
+    ];
+    let fwd = Vec3::new(
+        a.forward[0] + (b.forward[0] - a.forward[0]) * u,
+        a.forward[1] + (b.forward[1] - a.forward[1]) * u,
+        a.forward[2] + (b.forward[2] - a.forward[2]) * u,
+    )
+    .normalized();
+    let raw_up = Vec3::new(
+        a.up[0] + (b.up[0] - a.up[0]) * u,
+        a.up[1] + (b.up[1] - a.up[1]) * u,
+        a.up[2] + (b.up[2] - a.up[2]) * u,
+    );
+    let right = Vec3::new(
+        fwd.y * raw_up.z - fwd.z * raw_up.y,
+        fwd.z * raw_up.x - fwd.x * raw_up.z,
+        fwd.x * raw_up.y - fwd.y * raw_up.x,
+    )
+    .normalized();
+    let up = Vec3::new(
+        right.y * fwd.z - right.z * fwd.y,
+        right.z * fwd.x - right.x * fwd.z,
+        right.x * fwd.y - right.y * fwd.x,
+    )
+    .normalized();
+    FirstPersonCameraBasis {
+        eye,
+        right: [right.x, right.y, right.z],
+        up: [up.x, up.y, up.z],
+        forward: [fwd.x, fwd.y, fwd.z],
     }
 }
 
