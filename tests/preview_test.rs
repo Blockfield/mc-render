@@ -1120,8 +1120,10 @@ fn first_person_camera_hands_and_camera_shake() {
     );
 
     let diff_px = rgb_no_hands
-        .chunks_exact(3)
-        .zip(rgb_hands.chunks_exact(3))
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .zip(rgb_hands.as_chunks::<3>().0.iter())
         .filter(|(a, b)| a != b)
         .count();
     assert!(
