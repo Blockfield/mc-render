@@ -76,6 +76,11 @@ jobs:
             gh release create "$TAG" --repo "$REPO" dist/mc-render-linux-* dist/SHA256SUMS \
               --title "$TAG" --generate-notes
           fi
+
+  notify-control-plane:
+    needs: publish
+    runs-on: blockfield-deploy
+    steps:
       - name: Notify Control Plane
         env:
           BLOCKFIELD_CP_URL: ${{ secrets.BLOCKFIELD_CP_URL || vars.BLOCKFIELD_CP_URL }}
