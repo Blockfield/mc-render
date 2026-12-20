@@ -9,12 +9,17 @@ on:
       tag:
         description: "Release tag (defaults to current ref name)"
         required: false
+      notify_only:
+        description: "Only notify the Control Plane about an already published release"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
 
 jobs:
   build:
+    if: ${{ !inputs.notify_only }}
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -54,6 +59,7 @@ jobs:
           path: dist/${{ matrix.asset }}
 
   publish:
+    if: ${{ !inputs.notify_only }}
     needs: build
     runs-on: ubuntu-latest
     steps:
@@ -79,7 +85,8 @@ jobs:
 
   notify-control-plane:
     needs: publish
-    runs-on: blockfield-deploy
+    if: ${{ always() && (needs.publish.result == 'success' || inputs.notify_only) }}
+    runs-on: ubuntu-latest
     steps:
       - name: Notify Control Plane
         env:
