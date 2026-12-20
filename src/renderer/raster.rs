@@ -2063,6 +2063,7 @@ impl Cache {
             view: cam.view_blocks(),
             clouds: assets.and_then(|a| a.clouds.as_ref()),
             sky: env.sky(),
+            studio: false,
         };
         let lut = if cam.night_vision {
             minecraft_night_vision_lightmap()

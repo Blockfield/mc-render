@@ -1,9 +1,11 @@
 pub mod assets;
+pub mod bedrock;
 pub mod biome;
 mod block_entity;
 mod decor;
 pub mod math;
 pub mod nbt;
+pub mod preview;
 pub mod renderer;
 pub mod sky;
 pub mod text;
