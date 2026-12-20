@@ -339,7 +339,10 @@ impl TrackRunner {
         anims.clips.get(clip_name).map_or(0.0, |c| c.length)
     }
 
-    fn sample_raw_channels(&self, anims: &BedrockAnimationSet) -> FxHashMap<String, BoneChannelSnapshot> {
+    fn sample_raw_channels(
+        &self,
+        anims: &BedrockAnimationSet,
+    ) -> FxHashMap<String, BoneChannelSnapshot> {
         let mut out = FxHashMap::default();
         if let Some(ref tr) = self.transition {
             let u = ease_out_cubic((tr.elapsed_s / tr.duration_s.max(1e-6)).clamp(0.0, 1.0));
@@ -364,7 +367,9 @@ impl TrackRunner {
                         bone.clone(),
                         BoneChannelSnapshot {
                             pos: from_snap.pos.map(|p| lerp3(p, [0.0, 0.0, 0.0], u)),
-                            rot: from_snap.rot.map(|q| quat_slerp(q, [0.0, 0.0, 0.0, 1.0], u)),
+                            rot: from_snap
+                                .rot
+                                .map(|q| quat_slerp(q, [0.0, 0.0, 0.0, 1.0], u)),
                             scale: from_snap.scale.map(|s| lerp3(s, [1.0, 1.0, 1.0], u)),
                         },
                     );
@@ -392,7 +397,10 @@ impl TrackRunner {
             self.progress_s.clamp(0.0, clip.length)
         };
         for (bone, anim) in &clip.bones {
-            let pos = anim.position.as_ref().map(|ch| ch.sample(t, [0.0, 0.0, 0.0]));
+            let pos = anim
+                .position
+                .as_ref()
+                .map(|ch| ch.sample(t, [0.0, 0.0, 0.0]));
             let rot = anim.rotation.as_ref().map(|ch| {
                 let r = ch.sample(t, [0.0, 0.0, 0.0]);
                 bedrock_euler_quat(r[0], r[1], r[2])
@@ -462,7 +470,12 @@ impl TrackRunner {
         self.progress_s = (self.progress_s + delta_s).clamp(0.0, len);
     }
 
-    fn start_transition(&mut self, next: TrackRunner, transition_s: f64, anims: &BedrockAnimationSet) {
+    fn start_transition(
+        &mut self,
+        next: TrackRunner,
+        transition_s: f64,
+        anims: &BedrockAnimationSet,
+    ) {
         if transition_s <= 1e-6 {
             *self = next;
             return;
@@ -901,10 +914,7 @@ impl WeaponScenario {
                 .or_else(|| sobj.get("crawl"))
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let ride = sobj
-                .get("ride")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            let ride = sobj.get("ride").and_then(Value::as_bool).unwrap_or(false);
             let aim = sobj.get("aim").and_then(Value::as_bool).unwrap_or(false);
             let jump = sobj.get("jump").and_then(Value::as_bool).unwrap_or(false);
             let on_ground = sobj.get("on_ground").and_then(Value::as_bool);
@@ -1077,8 +1087,13 @@ impl FirstPersonStateMachine {
     fn trigger_action(&mut self, action: ScenarioAction, anims: &BedrockAnimationSet) {
         match action {
             ScenarioAction::Draw => {
-                self.ctrl
-                    .run_static(STATIC_MAIN_TRACK, "draw", PlayType::PlayOnceStop, 0.0, anims);
+                self.ctrl.run_static(
+                    STATIC_MAIN_TRACK,
+                    "draw",
+                    PlayType::PlayOnceStop,
+                    0.0,
+                    anims,
+                );
                 self.main_state = MainState::Idle;
             }
             ScenarioAction::PutAway => {
@@ -1186,8 +1201,13 @@ impl FirstPersonStateMachine {
                 self.main_state = MainState::Idle;
             }
             ScenarioAction::Bolt => {
-                self.ctrl
-                    .run_static(STATIC_MAIN_TRACK, "bolt", PlayType::PlayOnceStop, 0.2, anims);
+                self.ctrl.run_static(
+                    STATIC_MAIN_TRACK,
+                    "bolt",
+                    PlayType::PlayOnceStop,
+                    0.2,
+                    anims,
+                );
                 self.main_state = MainState::Idle;
             }
         }
@@ -1257,7 +1277,10 @@ impl FirstPersonStateMachine {
         } else {
             self.aim_progress = (self.aim_progress - aim_delta).max(0.0);
         }
-        let smooth_aim = self.aim_dynamics.update(dt, self.aim_progress).clamp(0.0, 1.0);
+        let smooth_aim = self
+            .aim_dynamics
+            .update(dt, self.aim_progress)
+            .clamp(0.0, 1.0);
 
         match self.bolt_caught {
             BoltCaughtState::Normal => {
@@ -1433,13 +1456,8 @@ impl FirstPersonStateMachine {
             }
             MoveState::Run { mut mode } => {
                 if self.ctrl.is_blending_holding(BLEND_MOVEMENT_TRACK) {
-                    self.ctrl.run_blending(
-                        BLEND_MOVEMENT_TRACK,
-                        "run",
-                        PlayType::Loop,
-                        0.2,
-                        anims,
-                    );
+                    self.ctrl
+                        .run_blending(BLEND_MOVEMENT_TRACK, "run", PlayType::Loop, 0.2, anims);
                     mode = 0;
                     self.walk_dist_anchor = self.walk_dist;
                 }
@@ -1466,7 +1484,8 @@ impl FirstPersonStateMachine {
                                 anims,
                             );
                         }
-                        let ratio = ((self.walk_dist - self.walk_dist_anchor).rem_euclid(2.0)) * 0.5;
+                        let ratio =
+                            ((self.walk_dist - self.walk_dist_anchor).rem_euclid(2.0)) * 0.5;
                         if let Some(r) = self.ctrl.blending_tracks[BLEND_MOVEMENT_TRACK].as_mut() {
                             r.set_progress_ratio(ratio, anims);
                         }
@@ -1745,13 +1764,20 @@ impl PlayerAnimLayer {
         let to_frame = self
             .active
             .as_ref()
-            .and_then(|act| anims.clips.get(&act.name).map(|c| Self::sample_raw_clip(c, act.time_s)))
+            .and_then(|act| {
+                anims
+                    .clips
+                    .get(&act.name)
+                    .map(|c| Self::sample_raw_clip(c, act.time_s))
+            })
             .unwrap_or_default();
 
         let Some(ref from_frame) = self.fade_from else {
             return to_frame;
         };
-        let u = ease_in_out_sine((self.fade_elapsed_s / self.fade_duration_s.max(1e-6)).clamp(0.0, 1.0));
+        let u = ease_in_out_sine(
+            (self.fade_elapsed_s / self.fade_duration_s.max(1e-6)).clamp(0.0, 1.0),
+        );
         blend_player_frames(from_frame, &to_frame, u)
     }
 
@@ -1814,7 +1840,9 @@ impl ThirdPersonStateMachine {
         anims: &PlayerAnimationSet,
     ) {
         match action {
-            ScenarioAction::Reload | ScenarioAction::ReloadEmpty | ScenarioAction::ReloadTactical => {
+            ScenarioAction::Reload
+            | ScenarioAction::ReloadEmpty
+            | ScenarioAction::ReloadTactical => {
                 let clip = if lie { "lie_reload" } else { "reload_upper" };
                 self.once_upper.play_once(clip, anims);
             }
@@ -2228,10 +2256,7 @@ fn blend_player_frames(from: &PlayerAnimFrame, to: &PlayerAnimFrame, u: f64) -> 
 }
 
 /// Lists all bone names hidden by `GunState` rules in `model` for a given evaluated `pose`.
-pub fn hidden_bones_summary(
-    model: &BedrockModel,
-    pose: &BedrockPose,
-) -> FxHashSet<String> {
+pub fn hidden_bones_summary(model: &BedrockModel, pose: &BedrockPose) -> FxHashSet<String> {
     let mut out = FxHashSet::default();
     for (i, bone) in model.bones.iter().enumerate() {
         if !pose.visible.get(i).copied().unwrap_or(true) {

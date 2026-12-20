@@ -874,7 +874,9 @@ impl WeaponRenderConfig<'_> {
         if let Some(ref sc) = self.scenario {
             let frame = sc.frame_at(time_s);
             model.evaluate_pose_from_samples(&frame.fp_samples, false, Some(&self.overrides), out);
-            frame.gun_state.apply_visibility(model, &self.overrides, out);
+            frame
+                .gun_state
+                .apply_visibility(model, &self.overrides, out);
             return;
         }
         if self.base_clip.is_some() {
@@ -913,7 +915,9 @@ impl WeaponRenderConfig<'_> {
         if let Some(ref sc) = self.scenario {
             let frame = sc.frame_at(time_s);
             model.evaluate_pose_from_samples(&frame.fp_samples, true, Some(&self.overrides), out);
-            frame.gun_state.apply_visibility(model, &self.overrides, out);
+            frame
+                .gun_state
+                .apply_visibility(model, &self.overrides, out);
             return;
         }
         if self.base_clip.is_some() {
@@ -2201,7 +2205,9 @@ impl MeshRenderer {
                     .or_else(|| assembly.ads_camera_basis(&scratch.pose, cfg));
                 let basis = if aim_blend > 1e-4 {
                     match (idle_basis, assembly.ads_camera_basis(&scratch.pose, cfg)) {
-                        (Some(idle), Some(ads)) => Some(blend_fp_camera_basis(idle, ads, aim_blend)),
+                        (Some(idle), Some(ads)) => {
+                            Some(blend_fp_camera_basis(idle, ads, aim_blend))
+                        }
                         (Some(idle), None) => Some(idle),
                         (None, ads) => ads,
                     }

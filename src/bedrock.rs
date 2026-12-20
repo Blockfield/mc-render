@@ -1009,7 +1009,10 @@ pub fn quat_slerp(a: [f64; 4], mut b: [f64; 4], t: f64) -> [f64; 4] {
     let (w0, w1) = if 1.0 - dot > 1e-6 {
         let theta = dot.clamp(-1.0, 1.0).acos();
         let inv_sin = 1.0 / theta.sin();
-        (((1.0 - t) * theta).sin() * inv_sin, (t * theta).sin() * inv_sin)
+        (
+            ((1.0 - t) * theta).sin() * inv_sin,
+            (t * theta).sin() * inv_sin,
+        )
     } else {
         (1.0 - t, t)
     };

@@ -1307,7 +1307,9 @@ fn run_preview_weapon(args: &[String], subcmd: &str) -> ExitCode {
         None
     };
     if let Some(cs) = can_slide_override {
-        gun_data.get_or_insert_with(GunDataParams::default).can_slide = cs;
+        gun_data
+            .get_or_insert_with(GunDataParams::default)
+            .can_slide = cs;
     }
 
     let has_explicit_gun_flags = ammo_override.is_some()
@@ -1315,7 +1317,8 @@ fn run_preview_weapon(args: &[String], subcmd: &str) -> ExitCode {
         || extended_mag_level > 0
         || gun_data.is_some()
         || scenario_path.is_some();
-    let use_tacz_rules = !disable_tacz_rules && (subcmd == "preview-weapon" || has_explicit_gun_flags);
+    let use_tacz_rules =
+        !disable_tacz_rules && (subcmd == "preview-weapon" || has_explicit_gun_flags);
     let gun_state = if use_tacz_rules {
         let ammo = ammo_override.unwrap_or_else(|| gun_data.as_ref().map_or(1, |g| g.ammo_amount));
         let has_bib = bullet_in_barrel_override.unwrap_or(false);
@@ -1422,9 +1425,8 @@ fn run_preview_weapon(args: &[String], subcmd: &str) -> ExitCode {
         let tile_h = height.unwrap_or(default_h);
         let aa = ssaa.unwrap_or(2);
         let t0 = Instant::now();
-        let (out_w, out_h, pixels, is_rgba) = render_weapon_scenario_sheet(
-            &assembly, &cfg, timeline, wview, tile_w, tile_h, aa, bg,
-        );
+        let (out_w, out_h, pixels, is_rgba) =
+            render_weapon_scenario_sheet(&assembly, &cfg, timeline, wview, tile_w, tile_h, aa, bg);
         if let Err(err) = write_image_output(&out, out_w, out_h, &pixels, is_rgba) {
             eprintln!("mc-render {subcmd}: {err}");
             return ExitCode::FAILURE;

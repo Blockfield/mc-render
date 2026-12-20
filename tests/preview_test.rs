@@ -2790,7 +2790,8 @@ fn tacz_1p_state_machine_slide_reload_and_default_fallback() {
 fn third_person_vanilla_prone_pose_catches_double_flip() {
     let tp = PlayerAnimationSet::parse(synthetic_player_anim().as_bytes()).unwrap();
     let lie_clip = tp.clips.get("lie").unwrap();
-    let pose_fixed = evaluate_player_pose_with_stance(VanillaStance::Prone, Some(lie_clip), None, 0.0);
+    let pose_fixed =
+        evaluate_player_pose_with_stance(VanillaStance::Prone, Some(lie_clip), None, 0.0);
     let (_, head_y, head_z) = pose_fixed.head.apply_point(0.0, -0.25, 0.0);
     let (_, foot_y, foot_z) = pose_fixed.right_leg.apply_point(0.0, 0.75, 0.0);
     assert!(
@@ -2841,7 +2842,10 @@ fn fp_hands_default_outer_layer_and_cli_scenario_e2e() {
             }
         }
     }
-    assert!(sleeve_px > 0, "default Steve skin must include outer sleeve pixels");
+    assert!(
+        sleeve_px > 0,
+        "default Steve skin must include outer sleeve pixels"
+    );
 
     let assets = PlayerRenderAssets::from_appearance(&CharacterAppearance::default());
     assert!(
@@ -2857,7 +2861,10 @@ fn fp_hands_default_outer_layer_and_cli_scenario_e2e() {
         "rifle_default.animation.json",
         synthetic_default_rifle_anim().as_bytes(),
     );
-    let pa_path = tmp.write_file("gun.player_animation.json", synthetic_player_anim().as_bytes());
+    let pa_path = tmp.write_file(
+        "gun.player_animation.json",
+        synthetic_player_anim().as_bytes(),
+    );
     let data_path = tmp.write_file(
         "gun_data.json",
         br#"{"ammo_amount": 1, "bolt": "open_bolt", "can_slide": true, "aim_time": 0.2, "reload": {"feed": {"empty": 1.0}}}"#,
@@ -2951,7 +2958,10 @@ fn fp_hands_default_outer_layer_and_cli_scenario_e2e() {
         .status()
         .unwrap();
     assert!(status2.success());
-    assert_eq!(std::fs::metadata(&raw_video).unwrap().len(), 30 * 64 * 36 * 3);
+    assert_eq!(
+        std::fs::metadata(&raw_video).unwrap().len(),
+        30 * 64 * 36 * 3
+    );
 
     let model = BedrockModel::parse(synthetic_tacz_gun_geo().as_bytes(), None).unwrap();
     let tex = Arc::new(decode_png(&solid_png_bytes(64, 64, 110, 120, 130)).unwrap());

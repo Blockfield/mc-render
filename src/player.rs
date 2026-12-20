@@ -812,12 +812,8 @@ pub fn evaluate_player_pose_from_frame(
         rarm_def_rot,
         &frame.right_arm,
     );
-    let left_arm_mp = eval_part_sample(
-        [5.0, 2.0, 0.0],
-        larm_def_piv,
-        larm_def_rot,
-        &frame.left_arm,
-    );
+    let left_arm_mp =
+        eval_part_sample([5.0, 2.0, 0.0], larm_def_piv, larm_def_rot, &frame.left_arm);
     let right_leg_mp = eval_part_sample(
         [-1.9, 12.0, 0.0],
         rleg_def_piv,
@@ -850,10 +846,8 @@ fn vanilla_stance_root(stance: VanillaStance) -> Affine3x4 {
     match stance {
         VanillaStance::Standing => Affine3x4::IDENTITY,
         VanillaStance::Crouching => Affine3x4::translation(0.0, -0.125, 0.0),
-        VanillaStance::Prone => {
-            Affine3x4::from_axis_angle(1.0, 0.0, 0.0, (-90.0f64).to_radians())
-                .mul(&Affine3x4::translation(0.0, -1.0, 0.3))
-        }
+        VanillaStance::Prone => Affine3x4::from_axis_angle(1.0, 0.0, 0.0, (-90.0f64).to_radians())
+            .mul(&Affine3x4::translation(0.0, -1.0, 0.3)),
         VanillaStance::Riding => Affine3x4::translation(0.0, -0.35, 0.0),
     }
 }
@@ -1037,10 +1031,14 @@ impl PlayerRig {
         let mut right_leg = build_mp_box([-2.0, 0.0, -2.0], [4.0, 12.0, 4.0], 0.0, 0, 16);
         let mut left_leg = build_mp_box([-2.0, 0.0, -2.0], [4.0, 12.0, 4.0], 0.0, 16, 48);
 
-        let mut fp_right_arm =
-            build_mp_box([fp_r_arm_x, fp_arm_y, -2.0], [arm_w, 12.0, 4.0], 0.0, 40, 16);
-        let mut fp_left_arm =
-            build_mp_box([4.0, fp_arm_y, -2.0], [arm_w, 12.0, 4.0], 0.0, 32, 48);
+        let mut fp_right_arm = build_mp_box(
+            [fp_r_arm_x, fp_arm_y, -2.0],
+            [arm_w, 12.0, 4.0],
+            0.0,
+            40,
+            16,
+        );
+        let mut fp_left_arm = build_mp_box([4.0, fp_arm_y, -2.0], [arm_w, 12.0, 4.0], 0.0, 32, 48);
 
         if include_overlays {
             head.extend(build_mp_box(
