@@ -1,9 +1,21 @@
 use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Instant;
 
-use mc_render::assets::AssetPack;
-use mc_render::renderer::{Camera, render_panorama, render_png_env};
+use mc_render::assets::{AssetPack, decode_png};
+use mc_render::bedrock::{BedrockAnimationSet, BedrockModel};
+use mc_render::preview::{
+    BenchMetrics, BgMode, FrameScratch, MeshRenderer, SceneBlueprint, WeaponAssembly,
+    WeaponAttachment, WeaponView, auto_frame_camera, build_block_preview_scene,
+    build_scene_blueprint, parse_yaw_pitch, peak_rss_kb, render_scene_contact_sheet,
+    render_scene_turntable, render_weapon_contact_sheet, render_weapon_filmstrip,
+    render_weapon_video, write_image_output,
+};
+use mc_render::renderer::{
+    Backdrop, Camera, render_panorama, render_png_env, render_rgb_with_backdrop,
+};
 use mc_render::sky::{Environment, Weather};
 use mc_render::worker::run_stdio_loop;
 use mc_render::world::load_world;
@@ -44,6 +56,9 @@ fn main() -> ExitCode {
         }
         Some("render") => run_oneshot(&args[1..]),
         Some("worker") => run_worker(&args[1..]),
+        Some("preview-block") => run_preview_block(&args[1..]),
+        Some("preview-scene") => run_preview_scene(&args[1..]),
+        Some("preview-weapon") => run_preview_weapon(&args[1..]),
         _ => run_worker(&args),
     }
 }
@@ -67,21 +82,29 @@ fn resolve_assets_path(explicit: Option<PathBuf>) -> Option<PathBuf> {
     None
 }
 
-fn load_assets_optional(explicit: Option<PathBuf>) -> Result<Option<AssetPack>, String> {
-    let Some(path) = resolve_assets_path(explicit) else {
+fn load_assets_optional(
+    explicit_zip: Option<PathBuf>,
+    override_dirs: &[PathBuf],
+) -> Result<Option<AssetPack>, String> {
+    let base_zip = resolve_assets_path(explicit_zip);
+    if base_zip.is_none() && override_dirs.is_empty() {
         return Ok(None);
-    };
-    let pack = AssetPack::open(&path)?;
-    Ok(Some(pack))
+    }
+    AssetPack::open_layered(base_zip.as_deref(), override_dirs).map(Some)
 }
 
 fn run_worker(args: &[String]) -> ExitCode {
     let mut assets_path: Option<PathBuf> = None;
+    let mut assets_dirs: Vec<PathBuf> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--assets" if i + 1 < args.len() => {
                 assets_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--assets-dir" if i + 1 < args.len() => {
+                assets_dirs.push(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             "--help" | "-h" => {
@@ -94,7 +117,7 @@ fn run_worker(args: &[String]) -> ExitCode {
             }
         }
     }
-    let assets = match load_assets_optional(assets_path) {
+    let assets = match load_assets_optional(assets_path, &assets_dirs) {
         Ok(a) => a,
         Err(err) => {
             eprintln!("mc-render: {err}");
@@ -112,6 +135,7 @@ fn run_worker(args: &[String]) -> ExitCode {
 
 fn run_oneshot(args: &[String]) -> ExitCode {
     let mut assets_path: Option<PathBuf> = None;
+    let mut assets_dirs: Vec<PathBuf> = Vec::new();
     let mut world_path: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
     let mut cam = Camera {
@@ -145,6 +169,7 @@ fn run_oneshot(args: &[String]) -> ExitCode {
         let next = args.get(i + 1).map(String::as_str);
         match (key, next) {
             ("--assets", Some(v)) => assets_path = Some(PathBuf::from(v)),
+            ("--assets-dir", Some(v)) => assets_dirs.push(PathBuf::from(v)),
             ("--world" | "--package", Some(v)) => world_path = Some(PathBuf::from(v)),
             ("--out" | "-o", Some(v)) => out_path = Some(PathBuf::from(v)),
             ("--x", Some(v)) => cam.x = parse_or_exit("--x", v),
@@ -180,8 +205,8 @@ fn run_oneshot(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
 
-    let t0 = std::time::Instant::now();
-    let assets = match load_assets_optional(assets_path) {
+    let t0 = Instant::now();
+    let assets = match load_assets_optional(assets_path, &assets_dirs) {
         Ok(a) => a,
         Err(err) => {
             eprintln!("mc-render: {err}");
@@ -213,7 +238,7 @@ fn run_oneshot(args: &[String]) -> ExitCode {
     }
     let result = if panorama {
         cam = cam.panorama();
-        render_panorama(&std::sync::Arc::new(scene), assets.as_ref(), cam, env)
+        render_panorama(&Arc::new(scene), assets.as_ref(), cam, env)
     } else {
         render_png_env(&scene, assets.as_ref(), cam, env)
     };
@@ -254,6 +279,717 @@ fn run_oneshot(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn run_preview_block(args: &[String]) -> ExitCode {
+    let mut block_spec: Option<String> = None;
+    let mut variants = false;
+    let mut assets_path: Option<PathBuf> = None;
+    let mut assets_dirs: Vec<PathBuf> = Vec::new();
+    let mut scale_ref = false;
+    let mut backdrop = Backdrop::Studio;
+    let mut width: u32 = 512;
+    let mut height: u32 = 512;
+    let mut out_path: Option<PathBuf> = None;
+    let mut angle: Option<(f64, f64)> = None;
+    let mut turntable: Option<usize> = None;
+    let mut fps: u32 = 30;
+
+    let mut i = 0;
+    while i < args.len() {
+        let key = args[i].as_str();
+        match key {
+            "--variants" => {
+                variants = true;
+                i += 1;
+                continue;
+            }
+            "--scale-ref" => {
+                scale_ref = true;
+                i += 1;
+                continue;
+            }
+            "--help" | "-h" => {
+                print_usage();
+                return ExitCode::SUCCESS;
+            }
+            _ => {}
+        }
+        let next = args.get(i + 1).map(String::as_str);
+        match (key, next) {
+            ("--block", Some(v)) => block_spec = Some(v.to_owned()),
+            ("--assets", Some(v)) => assets_path = Some(PathBuf::from(v)),
+            ("--assets-dir", Some(v)) => assets_dirs.push(PathBuf::from(v)),
+            ("--backdrop", Some("studio")) => backdrop = Backdrop::Studio,
+            ("--backdrop", Some("world")) => backdrop = Backdrop::World,
+            ("--width", Some(v)) => width = parse_or_exit("--width", v),
+            ("--height", Some(v)) => height = parse_or_exit("--height", v),
+            ("--out" | "-o", Some(v)) => out_path = Some(PathBuf::from(v)),
+            ("--angle", Some(v)) => match parse_yaw_pitch(v) {
+                Ok(a) => angle = Some(a),
+                Err(e) => {
+                    eprintln!("mc-render preview-block: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            ("--turntable", Some(v)) => turntable = Some(parse_or_exit("--turntable", v)),
+            ("--fps", Some(v)) => fps = parse_or_exit::<u32>("--fps", v).clamp(1, 120),
+            _ => {
+                eprintln!("mc-render preview-block: invalid or incomplete flag {key:?}");
+                return ExitCode::from(2);
+            }
+        }
+        i += 2;
+    }
+
+    let Some(spec) = block_spec else {
+        eprintln!("mc-render preview-block: --block <namespace:id[props]> is required");
+        return ExitCode::from(2);
+    };
+    let Some(out) = out_path else {
+        eprintln!("mc-render preview-block: --out <path> is required");
+        return ExitCode::from(2);
+    };
+
+    let assets = match load_assets_optional(assets_path, &assets_dirs) {
+        Ok(a) => a,
+        Err(err) => {
+            eprintln!("mc-render preview-block: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let (scene, bounds) =
+        match build_block_preview_scene(assets.as_ref(), &spec, variants, scale_ref) {
+            Ok(v) => v,
+            Err(err) => {
+                eprintln!("mc-render preview-block: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+
+    finish_scene_preview(
+        "preview-block",
+        &scene,
+        assets.as_ref(),
+        bounds,
+        width,
+        height,
+        backdrop,
+        angle,
+        turntable,
+        fps,
+        &out,
+    )
+}
+
+fn run_preview_scene(args: &[String]) -> ExitCode {
+    let mut scene_path: Option<PathBuf> = None;
+    let mut assets_path: Option<PathBuf> = None;
+    let mut assets_dirs: Vec<PathBuf> = Vec::new();
+    let mut scale_ref = false;
+    let mut backdrop = Backdrop::Studio;
+    let mut width: u32 = 512;
+    let mut height: u32 = 512;
+    let mut out_path: Option<PathBuf> = None;
+    let mut angle: Option<(f64, f64)> = None;
+    let mut turntable: Option<usize> = None;
+    let mut fps: u32 = 30;
+
+    let mut i = 0;
+    while i < args.len() {
+        let key = args[i].as_str();
+        match key {
+            "--scale-ref" => {
+                scale_ref = true;
+                i += 1;
+                continue;
+            }
+            "--help" | "-h" => {
+                print_usage();
+                return ExitCode::SUCCESS;
+            }
+            _ => {}
+        }
+        let next = args.get(i + 1).map(String::as_str);
+        match (key, next) {
+            ("--scene", Some(v)) => scene_path = Some(PathBuf::from(v)),
+            ("--assets", Some(v)) => assets_path = Some(PathBuf::from(v)),
+            ("--assets-dir", Some(v)) => assets_dirs.push(PathBuf::from(v)),
+            ("--backdrop", Some("studio")) => backdrop = Backdrop::Studio,
+            ("--backdrop", Some("world")) => backdrop = Backdrop::World,
+            ("--width", Some(v)) => width = parse_or_exit("--width", v),
+            ("--height", Some(v)) => height = parse_or_exit("--height", v),
+            ("--out" | "-o", Some(v)) => out_path = Some(PathBuf::from(v)),
+            ("--angle", Some(v)) => match parse_yaw_pitch(v) {
+                Ok(a) => angle = Some(a),
+                Err(e) => {
+                    eprintln!("mc-render preview-scene: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            ("--turntable", Some(v)) => turntable = Some(parse_or_exit("--turntable", v)),
+            ("--fps", Some(v)) => fps = parse_or_exit::<u32>("--fps", v).clamp(1, 120),
+            _ => {
+                eprintln!("mc-render preview-scene: invalid or incomplete flag {key:?}");
+                return ExitCode::from(2);
+            }
+        }
+        i += 2;
+    }
+
+    let Some(bp_path) = scene_path else {
+        eprintln!("mc-render preview-scene: --scene <blueprint.json> is required");
+        return ExitCode::from(2);
+    };
+    let Some(out) = out_path else {
+        eprintln!("mc-render preview-scene: --out <path> is required");
+        return ExitCode::from(2);
+    };
+
+    let raw = match std::fs::read(&bp_path) {
+        Ok(b) => b,
+        Err(err) => {
+            eprintln!("mc-render preview-scene: read {}: {err}", bp_path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let blueprint: SceneBlueprint = match serde_json::from_slice(&raw) {
+        Ok(b) => b,
+        Err(err) => {
+            eprintln!(
+                "mc-render preview-scene: invalid blueprint {}: {err}",
+                bp_path.display()
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    let assets = match load_assets_optional(assets_path, &assets_dirs) {
+        Ok(a) => a,
+        Err(err) => {
+            eprintln!("mc-render preview-scene: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let (scene, bounds) = match build_scene_blueprint(assets.as_ref(), &blueprint, scale_ref) {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("mc-render preview-scene: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    finish_scene_preview(
+        "preview-scene",
+        &scene,
+        assets.as_ref(),
+        bounds,
+        width,
+        height,
+        backdrop,
+        angle,
+        turntable,
+        fps,
+        &out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_scene_preview(
+    subcmd: &str,
+    scene: &mc_render::world::WorldScene,
+    assets: Option<&AssetPack>,
+    bounds: mc_render::math::Aabb,
+    width: u32,
+    height: u32,
+    backdrop: Backdrop,
+    angle: Option<(f64, f64)>,
+    turntable: Option<usize>,
+    fps: u32,
+    out: &Path,
+) -> ExitCode {
+    let t0 = Instant::now();
+    if let Some(frames) = turntable {
+        if let Err(err) = render_scene_turntable(
+            scene, assets, bounds, width, height, frames, fps, backdrop, out,
+        ) {
+            eprintln!("mc-render {subcmd}: {err}");
+            return ExitCode::FAILURE;
+        }
+        eprintln!(
+            "rendered turntable {} ({}x{}, {} frames @ {}fps) in {}ms",
+            out.display(),
+            width,
+            height,
+            frames,
+            fps,
+            t0.elapsed().as_millis()
+        );
+        return ExitCode::SUCCESS;
+    }
+
+    let (out_w, out_h, rgb) = if let Some((yaw, pitch)) = angle {
+        let cam = auto_frame_camera(bounds, yaw, pitch, 36.0, width, height, 0.14);
+        let (norm, rgb) =
+            render_rgb_with_backdrop(scene, assets, cam, Environment::default(), backdrop);
+        (norm.width, norm.height, rgb)
+    } else {
+        render_scene_contact_sheet(scene, assets, bounds, width, height, backdrop)
+    };
+
+    match write_image_output(out, out_w, out_h, &rgb, false) {
+        Ok(bytes) => {
+            eprintln!(
+                "rendered {} ({}x{}, {} bytes) in {}ms",
+                out.display(),
+                out_w,
+                out_h,
+                bytes,
+                t0.elapsed().as_millis()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("mc-render {subcmd}: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn parse_attach_spec(spec: &str) -> Result<(String, PathBuf, PathBuf, f64), String> {
+    let Some((target, rest)) = spec.split_once('=') else {
+        return Err(format!(
+            "invalid --attach {spec:?}: expected <bone_or_locator>=<geo.json>:<tex.png>[:scale=1.0]"
+        ));
+    };
+    let target = target.trim();
+    if target.is_empty() {
+        return Err(format!("empty attachment target in {spec:?}"));
+    }
+    let (paths_part, scale) = if let Some(idx) = rest.rfind(":scale=") {
+        let scale_str = &rest[idx + ":scale=".len()..];
+        let s: f64 = scale_str
+            .parse()
+            .map_err(|_| format!("invalid attachment scale {scale_str:?} in {spec:?}"))?;
+        if !s.is_finite() || s <= 0.0 {
+            return Err(format!("attachment scale must be positive in {spec:?}"));
+        }
+        (&rest[..idx], s)
+    } else {
+        (rest, 1.0)
+    };
+    let Some((geo_str, tex_str)) = paths_part.split_once(':') else {
+        return Err(format!(
+            "invalid --attach {spec:?}: expected <geo.json>:<tex.png>"
+        ));
+    };
+    Ok((
+        target.to_owned(),
+        PathBuf::from(geo_str),
+        PathBuf::from(tex_str),
+        scale,
+    ))
+}
+
+fn load_texture_file(path: &Path) -> Result<Arc<mc_render::assets::TexImage>, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    decode_png(&bytes)
+        .map(Arc::new)
+        .ok_or_else(|| format!("invalid PNG texture: {}", path.display()))
+}
+
+fn run_preview_weapon(args: &[String]) -> ExitCode {
+    let mut geo_path: Option<PathBuf> = None;
+    let mut geo_name: Option<String> = None;
+    let mut tex_path: Option<PathBuf> = None;
+    let mut attach_specs: Vec<String> = Vec::new();
+    let mut anim_path: Option<PathBuf> = None;
+    let mut clip_name: Option<String> = None;
+    let mut list_clips = false;
+    let mut sheet = false;
+    let mut filmstrip: Option<usize> = None;
+    let mut fps: Option<u32> = None;
+    let mut turntable: Option<f64> = None;
+    let mut time_s: Option<f64> = None;
+    let mut view: Option<WeaponView> = None;
+    let mut width: Option<u32> = None;
+    let mut height: Option<u32> = None;
+    let mut ssaa: Option<u32> = None;
+    let mut bg = BgMode::Dark;
+    let mut out_path: Option<PathBuf> = None;
+    let mut bench = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let key = args[i].as_str();
+        match key {
+            "--list-clips" => {
+                list_clips = true;
+                i += 1;
+                continue;
+            }
+            "--sheet" => {
+                sheet = true;
+                i += 1;
+                continue;
+            }
+            "--bench" => {
+                bench = true;
+                i += 1;
+                continue;
+            }
+            "--help" | "-h" => {
+                print_usage();
+                return ExitCode::SUCCESS;
+            }
+            _ => {}
+        }
+        let next = args.get(i + 1).map(String::as_str);
+        match (key, next) {
+            ("--geo", Some(v)) => geo_path = Some(PathBuf::from(v)),
+            ("--geo-name", Some(v)) => geo_name = Some(v.to_owned()),
+            ("--texture", Some(v)) => tex_path = Some(PathBuf::from(v)),
+            ("--attach", Some(v)) => attach_specs.push(v.to_owned()),
+            ("--anim", Some(v)) => anim_path = Some(PathBuf::from(v)),
+            ("--clip", Some(v)) => clip_name = Some(v.to_owned()),
+            ("--filmstrip", Some(v)) => filmstrip = Some(parse_or_exit("--filmstrip", v)),
+            ("--fps", Some(v)) => fps = Some(parse_or_exit::<u32>("--fps", v).clamp(1, 120)),
+            ("--turntable", Some(v)) => turntable = Some(parse_or_exit("--turntable", v)),
+            ("--time", Some(v)) => time_s = Some(parse_or_exit("--time", v)),
+            ("--view", Some(v)) => match WeaponView::parse(v) {
+                Ok(wv) => view = Some(wv),
+                Err(e) => {
+                    eprintln!("mc-render preview-weapon: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            ("--width", Some(v)) => width = Some(parse_or_exit("--width", v)),
+            ("--height", Some(v)) => height = Some(parse_or_exit("--height", v)),
+            ("--ssaa", Some(v)) => ssaa = Some(parse_or_exit::<u32>("--ssaa", v).clamp(1, 2)),
+            ("--bg", Some("dark")) => bg = BgMode::Dark,
+            ("--bg", Some("light")) => bg = BgMode::Light,
+            ("--bg", Some("transparent")) => bg = BgMode::Transparent,
+            ("--out" | "-o", Some(v)) => out_path = Some(PathBuf::from(v)),
+            _ => {
+                eprintln!("mc-render preview-weapon: invalid or incomplete flag {key:?}");
+                return ExitCode::from(2);
+            }
+        }
+        i += 2;
+    }
+
+    let anim_set = if let Some(ref apath) = anim_path {
+        let bytes = match std::fs::read(apath) {
+            Ok(b) => b,
+            Err(err) => {
+                eprintln!("mc-render preview-weapon: read {}: {err}", apath.display());
+                return ExitCode::FAILURE;
+            }
+        };
+        match BedrockAnimationSet::parse(&bytes) {
+            Ok(set) => Some(set),
+            Err(err) => {
+                eprintln!("mc-render preview-weapon: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+
+    if list_clips {
+        let Some(ref set) = anim_set else {
+            eprintln!(
+                "mc-render preview-weapon: --list-clips requires --anim <file.animation.json>"
+            );
+            return ExitCode::from(2);
+        };
+        for clip in set.clips.values() {
+            println!(
+                "{}\t{:.3}s\tloop={}\tbones={}",
+                clip.name,
+                clip.length,
+                clip.looped,
+                clip.bones.len()
+            );
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    let Some(geo_file) = geo_path else {
+        eprintln!("mc-render preview-weapon: --geo <model.geo.json> is required");
+        return ExitCode::from(2);
+    };
+    let Some(tex_file) = tex_path else {
+        eprintln!("mc-render preview-weapon: --texture <tex.png> is required");
+        return ExitCode::from(2);
+    };
+    let Some(out) = out_path else {
+        eprintln!("mc-render preview-weapon: --out <path> is required");
+        return ExitCode::from(2);
+    };
+
+    let geo_bytes = match std::fs::read(&geo_file) {
+        Ok(b) => b,
+        Err(err) => {
+            eprintln!(
+                "mc-render preview-weapon: read {}: {err}",
+                geo_file.display()
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    let model = match BedrockModel::parse(&geo_bytes, geo_name.as_deref()) {
+        Ok(m) => m,
+        Err(err) => {
+            eprintln!("mc-render preview-weapon: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let texture = match load_texture_file(&tex_file) {
+        Ok(t) => t,
+        Err(err) => {
+            eprintln!("mc-render preview-weapon: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let mut attachments = Vec::with_capacity(attach_specs.len());
+    for spec in &attach_specs {
+        let (target, att_geo, att_tex, scale) = match parse_attach_spec(spec) {
+            Ok(v) => v,
+            Err(err) => {
+                eprintln!("mc-render preview-weapon: {err}");
+                return ExitCode::from(2);
+            }
+        };
+        let att_bytes = match std::fs::read(&att_geo) {
+            Ok(b) => b,
+            Err(err) => {
+                eprintln!(
+                    "mc-render preview-weapon: read {}: {err}",
+                    att_geo.display()
+                );
+                return ExitCode::FAILURE;
+            }
+        };
+        let att_model = match BedrockModel::parse(&att_bytes, None) {
+            Ok(m) => m,
+            Err(err) => {
+                eprintln!(
+                    "mc-render preview-weapon: attachment {}: {err}",
+                    att_geo.display()
+                );
+                return ExitCode::FAILURE;
+            }
+        };
+        let att_texture = match load_texture_file(&att_tex) {
+            Ok(t) => t,
+            Err(err) => {
+                eprintln!("mc-render preview-weapon: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let anchor = att_model.mount_anchor(&target);
+        attachments.push(WeaponAttachment {
+            target,
+            model: att_model,
+            texture: att_texture,
+            scale,
+            anchor,
+        });
+    }
+
+    let clip = if let Some(ref cname) = clip_name {
+        let Some(ref set) = anim_set else {
+            eprintln!("mc-render preview-weapon: --clip requires --anim");
+            return ExitCode::from(2);
+        };
+        match set.clips.get(cname) {
+            Some(c) => Some(c),
+            None => {
+                eprintln!("mc-render preview-weapon: clip {cname:?} not found");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+
+    let assembly = WeaponAssembly {
+        model,
+        texture,
+        attachments,
+    };
+
+    if let Some(count) = filmstrip {
+        let Some(c) = clip else {
+            eprintln!("mc-render preview-weapon: --filmstrip requires --anim and --clip");
+            return ExitCode::from(2);
+        };
+        let tile_w = width.unwrap_or(480);
+        let tile_h = height.unwrap_or(320);
+        let aa = ssaa.unwrap_or(2);
+        let wview = view.unwrap_or(WeaponView::IsoFl);
+        let t0 = Instant::now();
+        let (out_w, out_h, pixels, is_rgba) =
+            render_weapon_filmstrip(&assembly, c, count, wview, tile_w, tile_h, aa, bg);
+        if let Err(err) = write_image_output(&out, out_w, out_h, &pixels, is_rgba) {
+            eprintln!("mc-render preview-weapon: {err}");
+            return ExitCode::FAILURE;
+        }
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if bench {
+            print_bench(&BenchMetrics {
+                cube_count: assembly.total_cubes(),
+                quad_count: assembly.total_quads(),
+                width: out_w,
+                height: out_h,
+                ssaa: aa,
+                fps: 0,
+                frames: count,
+                total_ms: elapsed_ms,
+                ms_per_frame: elapsed_ms / count.max(1) as f64,
+                effective_fps: count.max(1) as f64 / (elapsed_ms / 1000.0).max(1e-9),
+                peak_rss_kb: peak_rss_kb(),
+            });
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    let is_video = fps.is_some() || turntable.is_some();
+    if is_video && !sheet {
+        let target_fps = fps.unwrap_or(30);
+        let w = width.unwrap_or(960);
+        let h = height.unwrap_or(540);
+        let aa = ssaa.unwrap_or(1);
+        let wview = view.unwrap_or(WeaponView::IsoFl);
+        match render_weapon_video(
+            &assembly, clip, turntable, wview, w, h, target_fps, aa, bg, &out,
+        ) {
+            Ok(metrics) => {
+                if bench {
+                    print_bench(&metrics);
+                } else {
+                    eprintln!(
+                        "rendered {} ({}x{}, {} frames @ {}fps, ssaa={}x) in {:.1}ms ({:.1} eff fps)",
+                        out.display(),
+                        metrics.width,
+                        metrics.height,
+                        metrics.frames,
+                        metrics.fps,
+                        metrics.ssaa,
+                        metrics.total_ms,
+                        metrics.effective_fps
+                    );
+                }
+                return ExitCode::SUCCESS;
+            }
+            Err(err) => {
+                eprintln!("mc-render preview-weapon: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    let is_single = !sheet && (time_s.is_some() || view.is_some());
+    if is_single {
+        let w = width.unwrap_or(960);
+        let h = height.unwrap_or(540);
+        let aa = ssaa.unwrap_or(2);
+        let t = time_s.unwrap_or(0.0);
+        let wview = view.unwrap_or(WeaponView::IsoFl);
+        let (yaw, pitch, fov, _) = wview.angles_fov_label();
+        let bounds = assembly.bounds_at(clip, t);
+        let t0 = Instant::now();
+        let mut scratch = FrameScratch::new(w, h, aa, bg);
+        let mut pixels = Vec::new();
+        let is_rgba = bg == BgMode::Transparent;
+        if is_rgba {
+            MeshRenderer::render_frame_rgba(
+                &assembly,
+                clip,
+                t,
+                bounds,
+                yaw,
+                pitch,
+                fov,
+                w,
+                h,
+                &mut scratch,
+                &mut pixels,
+            );
+        } else {
+            MeshRenderer::render_frame_rgb(
+                &assembly,
+                clip,
+                t,
+                bounds,
+                yaw,
+                pitch,
+                fov,
+                w,
+                h,
+                &mut scratch,
+                &mut pixels,
+            );
+        }
+        if let Err(err) = write_image_output(&out, w, h, &pixels, is_rgba) {
+            eprintln!("mc-render preview-weapon: {err}");
+            return ExitCode::FAILURE;
+        }
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if bench {
+            print_bench(&BenchMetrics {
+                cube_count: assembly.total_cubes(),
+                quad_count: assembly.total_quads(),
+                width: w,
+                height: h,
+                ssaa: aa,
+                fps: 0,
+                frames: 1,
+                total_ms: elapsed_ms,
+                ms_per_frame: elapsed_ms,
+                effective_fps: 1000.0 / elapsed_ms.max(1e-6),
+                peak_rss_kb: peak_rss_kb(),
+            });
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    let tile_w = width.unwrap_or(480);
+    let tile_h = height.unwrap_or(360);
+    let aa = ssaa.unwrap_or(2);
+    let t = time_s.unwrap_or(0.0);
+    let t0 = Instant::now();
+    let (out_w, out_h, pixels, is_rgba) =
+        render_weapon_contact_sheet(&assembly, clip, t, tile_w, tile_h, aa, bg);
+    if let Err(err) = write_image_output(&out, out_w, out_h, &pixels, is_rgba) {
+        eprintln!("mc-render preview-weapon: {err}");
+        return ExitCode::FAILURE;
+    }
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    if bench {
+        print_bench(&BenchMetrics {
+            cube_count: assembly.total_cubes(),
+            quad_count: assembly.total_quads(),
+            width: out_w,
+            height: out_h,
+            ssaa: aa,
+            fps: 0,
+            frames: 6,
+            total_ms: elapsed_ms,
+            ms_per_frame: elapsed_ms / 6.0,
+            effective_fps: 6000.0 / elapsed_ms.max(1e-6),
+            peak_rss_kb: peak_rss_kb(),
+        });
+    }
+    ExitCode::SUCCESS
+}
+
+fn print_bench(metrics: &BenchMetrics) {
+    if let Ok(json) = serde_json::to_string(metrics) {
+        println!("{json}");
+    }
+}
+
 fn parse_or_exit<T: std::str::FromStr>(flag: &str, val: &str) -> T {
     match val.parse::<T>() {
         Ok(v) => v,
@@ -266,14 +1002,24 @@ fn parse_or_exit<T: std::str::FromStr>(flag: &str, val: &str) -> T {
 
 fn print_usage() {
     eprintln!(
-        "mc-render {} — headless Minecraft 1.21+ 3D world renderer\n\
+        "mc-render {} — headless Minecraft 1.21+ 3D world & studio asset renderer\n\
          \n\
          Usage:\n\
-           mc-render [worker] [--assets <render-assets.zip>]\n\
-               Persistent JSON-lines stdio worker (reads MC_RENDER_ASSETS / CP_RENDER_ASSETS / /assets/render-assets.zip).\n\
-           mc-render render --world <map.zip|dir> --out <out.webp|out.png> [--assets <render-assets.zip>]\n\
+           mc-render [worker] [--assets <render-assets.zip>] [--assets-dir <dir>]...\n\
+           mc-render render --world <map.zip|dir> --out <out.webp|out.png> [--assets <zip>] [--assets-dir <dir>]...\n\
                [--x 0 --y 72 --z 0 --yaw 0 --pitch 0 --fov 75 --width 1280 --height 720 --night-vision --panorama\n\
-               --time-of-day 6000 --weather clear|rain|thunder]",
+               --time-of-day 6000 --weather clear|rain|thunder]\n\
+           mc-render preview-block --block <ns:id[k=v,...]> --out <out.png|webp|mp4|raw> [--variants] [--scale-ref]\n\
+               [--assets <zip>] [--assets-dir <dir>]... [--backdrop studio|world] [--width 512 --height 512]\n\
+               [--angle <yaw,pitch> | --turntable <frames> --fps 30]\n\
+           mc-render preview-scene --scene <blueprint.json> --out <out.png|webp|mp4|raw> [--scale-ref]\n\
+               [--assets <zip>] [--assets-dir <dir>]... [--backdrop studio|world] [--width 512 --height 512]\n\
+               [--angle <yaw,pitch> | --turntable <frames> --fps 30]\n\
+           mc-render preview-weapon --geo <model.geo.json> --texture <tex.png> --out <out.png|webp|mp4|webm|raw|->\n\
+               [--geo-name <id>] [--attach <bone>=<geo>:<tex>[:scale=1.0]]... [--anim <file.animation.json>]\n\
+               [--clip <name>] [--list-clips] [--sheet | --filmstrip <N> | --fps <24..60> | --turntable <sec>]\n\
+               [--time <sec>] [--view left|right|front|back|top|iso-fl|iso-br|ads|yaw,pitch]\n\
+               [--width <W> --height <H> --ssaa <1|2> --bg dark|light|transparent --bench]",
         env!("CARGO_PKG_VERSION")
     );
 }

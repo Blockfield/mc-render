@@ -5181,6 +5181,336 @@ pub fn normal_to_face(nx: i32, ny: i32, nz: i32) -> usize {
     }
 }
 
+/// Parses `namespace:block_id[prop=val,...]` (defaulting the namespace to `minecraft`).
+pub fn parse_block_spec(spec: &str) -> Result<(String, BTreeMap<String, String>), String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err("empty block specification".into());
+    }
+    let (raw_id, raw_props) = match trimmed.find('[') {
+        Some(open) => {
+            if !trimmed.ends_with(']') {
+                return Err(format!("unclosed '[' in block spec {spec:?}"));
+            }
+            (
+                &trimmed[..open],
+                Some(&trimmed[open + 1..trimmed.len() - 1]),
+            )
+        }
+        None => (trimmed, None),
+    };
+    let raw_id = raw_id.trim();
+    if raw_id.is_empty() {
+        return Err(format!("missing block id in {spec:?}"));
+    }
+    let full_id = if raw_id.contains(':') {
+        raw_id.to_owned()
+    } else {
+        format!("minecraft:{raw_id}")
+    };
+    let mut props = BTreeMap::new();
+    if let Some(prop_str) = raw_props {
+        for part in prop_str.split(',') {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            let Some((k, v)) = part.split_once('=') else {
+                return Err(format!("invalid block property {part:?} in {spec:?}"));
+            };
+            let k = k.trim();
+            let v = v.trim();
+            if k.is_empty() || v.is_empty() {
+                return Err(format!("invalid block property {part:?} in {spec:?}"));
+            }
+            props.insert(k.to_owned(), v.to_owned());
+        }
+    }
+    Ok((full_id, props))
+}
+
+impl DisplayEntity {
+    /// Builds a fixed (non-billboard) display entity from a transform and baked model.
+    pub fn fixed(
+        transform: Affine3x4,
+        model: Option<Arc<BakedModel>>,
+        fallback_color: Texel,
+        brightness_override: Option<(u8, u8)>,
+    ) -> Option<Self> {
+        let inv = transform.invert()?;
+        let local_bounds = match &model {
+            Some(m) if !m.elements.is_empty() || !m.tris.is_empty() => {
+                let mut acc: Option<Aabb> = None;
+                for e in &m.elements {
+                    acc = Some(acc.map_or(e.bounds, |a: Aabb| a.union(e.bounds)));
+                }
+                for t in &m.tris {
+                    let b = Aabb::new(
+                        t.v0[0].min(t.v1[0]).min(t.v2[0]),
+                        t.v0[1].min(t.v1[1]).min(t.v2[1]),
+                        t.v0[2].min(t.v1[2]).min(t.v2[2]),
+                        t.v0[0].max(t.v1[0]).max(t.v2[0]),
+                        t.v0[1].max(t.v1[1]).max(t.v2[1]),
+                        t.v0[2].max(t.v1[2]).max(t.v2[2]),
+                    );
+                    acc = Some(acc.map_or(b, |a: Aabb| a.union(b)));
+                }
+                acc.unwrap_or(Aabb::UNIT)
+            }
+            _ => Aabb::UNIT,
+        };
+        let bounds = local_bounds.transform(&transform);
+        Some(Self {
+            bounds,
+            inv_mat: inv,
+            fwd_rot: Affine3x4::normal_matrix_from_inverse(&inv),
+            model,
+            fallback_color,
+            brightness_override,
+            billboard: 0,
+            anchor: [transform.0[3], transform.0[7], transform.0[11]],
+            view_range: f32::INFINITY,
+            yaw: 0.0,
+            pitch: 0.0,
+            tail: Affine3x4::IDENTITY,
+            see_through: false,
+            item_tint: None,
+            origin: Origin::None,
+        })
+    }
+}
+
+/// In-memory builder for synthetic mini-worlds used by studio previews and tests.
+pub struct WorldSceneBuilder<'a> {
+    assets: Option<&'a AssetPack>,
+    scene: WorldScene,
+    blocks: FxHashMap<(i32, i32, i32), u16>,
+    biomes: FxHashMap<(i32, i32, i32), u8>,
+    displays: Vec<DisplayEntity>,
+    default_biome: u8,
+    full_sky_light: bool,
+}
+
+impl<'a> WorldSceneBuilder<'a> {
+    pub fn new(assets: Option<&'a AssetPack>) -> Self {
+        Self {
+            assets,
+            scene: WorldScene::new(),
+            blocks: FxHashMap::default(),
+            biomes: FxHashMap::default(),
+            displays: Vec::new(),
+            default_biome: 0,
+            full_sky_light: true,
+        }
+    }
+
+    pub fn set_full_sky_light(&mut self, enabled: bool) -> &mut Self {
+        self.full_sky_light = enabled;
+        self
+    }
+
+    pub fn set_default_biome(&mut self, biome: &str) -> &mut Self {
+        self.default_biome = self.scene.intern_biome(biome);
+        self
+    }
+
+    pub fn set_biome(&mut self, x: i32, y: i32, z: i32, biome: &str) -> &mut Self {
+        let id = self.scene.intern_biome(biome);
+        self.biomes.insert((x, y, z), id);
+        self
+    }
+
+    pub fn set_block(
+        &mut self,
+        x: i32,
+        y: i32,
+        z: i32,
+        name: &str,
+        props: &BTreeMap<String, String>,
+    ) -> &mut Self {
+        let def_id = self.scene.intern_def(name, props, self.assets);
+        if def_id == 0 {
+            self.blocks.remove(&(x, y, z));
+        } else {
+            self.blocks.insert((x, y, z), def_id);
+        }
+        self
+    }
+
+    pub fn set_block_spec(
+        &mut self,
+        x: i32,
+        y: i32,
+        z: i32,
+        spec: &str,
+    ) -> Result<&mut Self, String> {
+        let (name, props) = parse_block_spec(spec)?;
+        self.set_block(x, y, z, &name, &props);
+        Ok(self)
+    }
+
+    pub fn add_display(&mut self, display: DisplayEntity) -> &mut Self {
+        self.displays.push(display);
+        self
+    }
+
+    /// Computes the tight world-space bounding box of all blocks currently placed in the builder.
+    pub fn block_bounds(&self) -> Option<Aabb> {
+        let mut acc: Option<Aabb> = None;
+        for (&(x, y, z), &def_id) in &self.blocks {
+            let def = self.scene.defs.get(usize::from(def_id));
+            let local = def
+                .and_then(|d| d.model_at(x, y, z))
+                .and_then(|m| {
+                    let mut b: Option<Aabb> = None;
+                    for e in &m.elements {
+                        b = Some(b.map_or(e.bounds, |cur: Aabb| cur.union(e.bounds)));
+                    }
+                    for t in &m.tris {
+                        let tb = Aabb::new(
+                            t.v0[0].min(t.v1[0]).min(t.v2[0]),
+                            t.v0[1].min(t.v1[1]).min(t.v2[1]),
+                            t.v0[2].min(t.v1[2]).min(t.v2[2]),
+                            t.v0[0].max(t.v1[0]).max(t.v2[0]),
+                            t.v0[1].max(t.v1[1]).max(t.v2[1]),
+                            t.v0[2].max(t.v1[2]).max(t.v2[2]),
+                        );
+                        b = Some(b.map_or(tb, |cur: Aabb| cur.union(tb)));
+                    }
+                    b
+                })
+                .unwrap_or(Aabb::UNIT);
+            let wb = Aabb::new(
+                f64::from(x) + local.min_x,
+                f64::from(y) + local.min_y,
+                f64::from(z) + local.min_z,
+                f64::from(x) + local.max_x,
+                f64::from(y) + local.max_y,
+                f64::from(z) + local.max_z,
+            );
+            acc = Some(acc.map_or(wb, |cur| cur.union(wb)));
+        }
+        acc
+    }
+
+    pub fn finish(mut self) -> WorldScene {
+        let mut sections: FxHashMap<(i32, i32, i32), Box<[u16; 4096]>> = FxHashMap::default();
+        for (&(x, y, z), &def_id) in &self.blocks {
+            let cx = floor_div16(x);
+            let cy = floor_div16(y);
+            let cz = floor_div16(z);
+            let lx = x.rem_euclid(16) as usize;
+            let ly = y.rem_euclid(16) as usize;
+            let lz = z.rem_euclid(16) as usize;
+            let buf = sections
+                .entry((cx, cy, cz))
+                .or_insert_with(|| Box::new([0u16; 4096]));
+            buf[(ly << 8) | (lz << 4) | lx] = def_id;
+            if let Some(def) = self.scene.defs.get(usize::from(def_id))
+                && def.light_level > 0
+            {
+                self.scene.chunks.entry((cx, cz)).or_default().lights.push((
+                    x,
+                    y,
+                    z,
+                    def.light_level,
+                ));
+            }
+        }
+
+        let mut biome_sections: FxHashMap<(i32, i32, i32), Box<[u8; 64]>> = FxHashMap::default();
+        for (&(x, y, z), &biome_id) in &self.biomes {
+            let cx = floor_div16(x);
+            let cy = floor_div16(y);
+            let cz = floor_div16(z);
+            let x4 = (x.rem_euclid(16) / 4) as usize;
+            let y4 = (y.rem_euclid(16) / 4) as usize;
+            let z4 = (z.rem_euclid(16) / 4) as usize;
+            let arr = biome_sections
+                .entry((cx, cy, cz))
+                .or_insert_with(|| Box::new([self.default_biome; 64]));
+            arr[(y4 << 4) | (z4 << 2) | x4] = biome_id;
+        }
+
+        for ((cx, cy, cz), ids) in sections {
+            let mut sec = SectionData {
+                uniform: 0,
+                blocks: Some(Blocks::pack(ids)),
+                sky_light: self.full_sky_light.then_some(Nibbles::Uniform(15)),
+                block_light: None,
+                sky_saved: self.full_sky_light,
+                sky_computed: false,
+                block_computed: false,
+                block_saved: false,
+                biome_uniform: self.default_biome,
+                biomes: biome_sections.remove(&(cx, cy, cz)),
+                bricks: 0,
+            };
+            if self.full_sky_light {
+                sec.block_light = Some(Nibbles::Uniform(0));
+                sec.block_saved = true;
+            }
+            self.scene
+                .chunks
+                .entry((cx, cz))
+                .or_default()
+                .sections
+                .insert(cy, sec);
+            self.scene.update_bounds(cx, cy, cz);
+        }
+
+        for de in self.displays {
+            let bounds = de.bounds;
+            if de.see_through {
+                self.scene.overlays.push(de);
+            } else {
+                let c_min_x = floor_div16(bounds.min_x.floor() as i32);
+                let c_max_x = floor_div16(bounds.max_x.floor() as i32);
+                let c_min_z = floor_div16(bounds.min_z.floor() as i32);
+                let c_max_z = floor_div16(bounds.max_z.floor() as i32);
+                for cz in c_min_z..=c_max_z {
+                    for cx in c_min_x..=c_max_x {
+                        self.scene
+                            .chunks
+                            .entry((cx, cz))
+                            .or_default()
+                            .displays
+                            .push(de.clone());
+                    }
+                }
+            }
+            for (x, y, z) in [
+                (bounds.min_x, bounds.min_y, bounds.min_z),
+                (bounds.max_x, bounds.max_y, bounds.max_z),
+            ] {
+                self.scene.update_bounds(
+                    floor_div16(x.floor() as i32),
+                    floor_div16(y.floor() as i32),
+                    floor_div16(z.floor() as i32),
+                );
+            }
+        }
+
+        for ch in self.scene.chunks.values_mut() {
+            ch.max_section_y = ch.sections.keys().copied().max().unwrap_or(i32::MIN);
+        }
+
+        if self.scene.has_data {
+            if !self.full_sky_light && self.scene.needs_light() {
+                self.scene.compute_lighting();
+            }
+            self.scene.has_light = true;
+        }
+        if let Some(assets) = self.assets {
+            self.scene.apply_biome_colormaps(assets);
+        }
+        self.scene.build_overhang_index(None);
+        self.scene.refresh_all_bricks();
+        self.scene.accel = Accel::build(&self.scene.chunks);
+        self.scene
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,0 +1,2136 @@
+//! Studio previews for blocks, multiblock blueprints, and animated Bedrock/TaCZ weapons.
+
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{self, BufWriter, Write};
+use std::path::Path;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::Arc;
+use std::time::Instant;
+
+use rayon::prelude::*;
+use rustc_hash::FxHashMap;
+use serde::{Deserialize, Serialize};
+
+use crate::assets::{AssetPack, BakedElement, BakedFace, BakedModel, Mips, TexImage, Texel};
+use crate::bedrock::{BedrockClip, BedrockModel, BedrockPose, BedrockQuad};
+use crate::math::{Aabb, Affine3x4, Mat3, Vec3};
+use crate::renderer::{Backdrop, Camera, render_rgb_with_backdrop};
+use crate::sky::Environment;
+use crate::world::{DisplayEntity, WorldScene, WorldSceneBuilder, parse_block_spec};
+
+const FRAME_CHUNK_SIZE: usize = 24;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SceneBlueprint {
+    #[serde(default)]
+    pub blocks: Vec<BlueprintBlock>,
+    #[serde(default)]
+    pub palette: FxHashMap<String, String>,
+    #[serde(default)]
+    pub layers: Vec<Vec<String>>,
+    #[serde(default)]
+    pub floor: Option<BlueprintFloor>,
+    #[serde(default)]
+    pub scale_ref: bool,
+    #[serde(default)]
+    pub biome: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct BlueprintBlock {
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+    pub id: String,
+    #[serde(default)]
+    pub props: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct BlueprintFloor {
+    pub size: i32,
+    pub id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BgMode {
+    Dark,
+    Light,
+    Transparent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum WeaponView {
+    Left,
+    Right,
+    Front,
+    Back,
+    Top,
+    IsoFl,
+    IsoBr,
+    Ads,
+    Custom(f64, f64),
+}
+
+impl WeaponView {
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        match spec.trim().to_ascii_lowercase().as_str() {
+            "left" => Ok(Self::Left),
+            "right" => Ok(Self::Right),
+            "front" => Ok(Self::Front),
+            "back" | "rear" => Ok(Self::Back),
+            "top" => Ok(Self::Top),
+            "iso-fl" | "front-3/4" => Ok(Self::IsoFl),
+            "iso-br" | "rear-3/4" => Ok(Self::IsoBr),
+            "ads" => Ok(Self::Ads),
+            other => {
+                let (yaw, pitch) = parse_yaw_pitch(other)?;
+                Ok(Self::Custom(yaw, pitch))
+            }
+        }
+    }
+
+    pub fn angles_fov_label(self) -> (f64, f64, f64, &'static str) {
+        match self {
+            Self::Left => (-90.0, 0.0, 34.0, "LEFT"),
+            Self::Right => (90.0, 0.0, 34.0, "RIGHT"),
+            Self::Front => (0.0, 4.0, 34.0, "FRONT"),
+            Self::Back => (180.0, 4.0, 34.0, "BACK"),
+            Self::Top => (-90.0, 82.0, 34.0, "TOP"),
+            Self::IsoFl => (-52.0, 18.0, 36.0, "FRONT 3/4"),
+            Self::IsoBr => (132.0, 20.0, 36.0, "REAR 3/4"),
+            Self::Ads => (180.0, 3.0, 28.0, "ADS"),
+            Self::Custom(yaw, pitch) => (yaw, pitch, 36.0, "CUSTOM"),
+        }
+    }
+}
+
+pub fn parse_yaw_pitch(spec: &str) -> Result<(f64, f64), String> {
+    let Some((y_str, p_str)) = spec.split_once(',') else {
+        return Err(format!("expected <yaw>,<pitch>, got {spec:?}"));
+    };
+    let yaw: f64 = y_str
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid yaw in {spec:?}"))?;
+    let pitch: f64 = p_str
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid pitch in {spec:?}"))?;
+    if !yaw.is_finite() || !pitch.is_finite() {
+        return Err(format!("non-finite angle in {spec:?}"));
+    }
+    Ok((yaw, pitch))
+}
+
+pub struct WeaponAttachment {
+    pub target: String,
+    pub model: BedrockModel,
+    pub texture: Arc<TexImage>,
+    pub scale: f64,
+    pub anchor: [f64; 3],
+}
+
+pub struct WeaponAssembly {
+    pub model: BedrockModel,
+    pub texture: Arc<TexImage>,
+    pub attachments: Vec<WeaponAttachment>,
+}
+
+impl WeaponAssembly {
+    pub fn total_cubes(&self) -> usize {
+        self.model.total_cubes
+            + self
+                .attachments
+                .iter()
+                .map(|a| a.model.total_cubes)
+                .sum::<usize>()
+    }
+
+    pub fn total_quads(&self) -> usize {
+        self.model.total_quads
+            + self
+                .attachments
+                .iter()
+                .map(|a| a.model.total_quads)
+                .sum::<usize>()
+    }
+
+    pub fn bounds_at(&self, clip: Option<&BedrockClip>, time_s: f64) -> Aabb {
+        let mut pose = BedrockPose::default();
+        let mut att_pose = BedrockPose::default();
+        self.model.evaluate_pose(clip, time_s, &mut pose);
+        let mut acc = self.model.bounds(&pose, &Affine3x4::IDENTITY);
+        for att in &self.attachments {
+            let Some((mount_mat, visible)) = self.model.mount_transform(&pose, &att.target) else {
+                continue;
+            };
+            if !visible {
+                continue;
+            }
+            att.model.evaluate_pose(None, 0.0, &mut att_pose);
+            let att_root = mount_mat
+                .mul(&Affine3x4::scale(att.scale, att.scale, att.scale))
+                .mul(&Affine3x4::translation(
+                    -att.anchor[0],
+                    -att.anchor[1],
+                    -att.anchor[2],
+                ));
+            if let Some(b) = att.model.bounds(&att_pose, &att_root) {
+                acc = Some(acc.map_or(b, |cur| cur.union(b)));
+            }
+        }
+        acc.unwrap_or(Aabb::new(-0.5, 0.0, -0.5, 0.5, 0.5, 0.5))
+    }
+
+    /// Computes a union bounding box across `samples` frames of `clip` so animations stay steadily framed.
+    pub fn animation_bounds(&self, clip: Option<&BedrockClip>) -> Aabb {
+        let Some(c) = clip else {
+            return self.bounds_at(None, 0.0);
+        };
+        if c.length <= 1e-6 {
+            return self.bounds_at(Some(c), 0.0);
+        }
+        let samples = 13usize;
+        let mut acc = self.bounds_at(Some(c), 0.0);
+        for i in 1..samples {
+            let t = c.length * (i as f64) / ((samples - 1) as f64);
+            acc = acc.union(self.bounds_at(Some(c), t));
+        }
+        acc
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BenchMetrics {
+    pub cube_count: usize,
+    pub quad_count: usize,
+    pub width: u32,
+    pub height: u32,
+    pub ssaa: u32,
+    pub fps: u32,
+    pub frames: usize,
+    pub total_ms: f64,
+    pub ms_per_frame: f64,
+    pub effective_fps: f64,
+    pub peak_rss_kb: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct StudioCam {
+    eye: Vec3,
+    forward: Vec3,
+    right: Vec3,
+    up: Vec3,
+    half_w: f64,
+    half_h: f64,
+}
+
+impl StudioCam {
+    fn from_bounds(
+        bounds: Aabb,
+        yaw_deg: f64,
+        pitch_deg: f64,
+        fov_deg: f64,
+        width: u32,
+        height: u32,
+        margin: f64,
+    ) -> Self {
+        let cam = auto_frame_camera(bounds, yaw_deg, pitch_deg, fov_deg, width, height, margin);
+        Self::from_camera(cam)
+    }
+
+    fn from_camera(c: Camera) -> Self {
+        let yaw = c.yaw.to_radians();
+        let pitch = c.pitch.to_radians();
+        let cos_p = pitch.cos();
+        let forward = Vec3::new(-yaw.sin() * cos_p, -pitch.sin(), yaw.cos() * cos_p);
+        let right = Vec3::new(-yaw.cos(), 0.0, -yaw.sin());
+        let up = Vec3::new(
+            right.y * forward.z - right.z * forward.y,
+            right.z * forward.x - right.x * forward.z,
+            right.x * forward.y - right.y * forward.x,
+        );
+        let aspect = f64::from(c.width.max(1)) / f64::from(c.height.max(1));
+        let half_h = (c.fov.to_radians() * 0.5).tan();
+        Self {
+            eye: Vec3::new(c.x, c.y, c.z),
+            forward,
+            right,
+            up,
+            half_w: half_h * aspect,
+            half_h,
+        }
+    }
+}
+
+/// Auto-frames a camera looking at `bounds` from `(yaw_deg, pitch_deg)` with fractional `margin`.
+pub fn auto_frame_camera(
+    bounds: Aabb,
+    yaw_deg: f64,
+    pitch_deg: f64,
+    fov_deg: f64,
+    width: u32,
+    height: u32,
+    margin: f64,
+) -> Camera {
+    let yaw = yaw_deg.to_radians();
+    let pitch = pitch_deg.clamp(-89.0, 89.0).to_radians();
+    let cos_p = pitch.cos();
+    let forward = Vec3::new(-yaw.sin() * cos_p, -pitch.sin(), yaw.cos() * cos_p);
+    let right = Vec3::new(-yaw.cos(), 0.0, -yaw.sin());
+    let up = Vec3::new(
+        right.y * forward.z - right.z * forward.y,
+        right.z * forward.x - right.x * forward.z,
+        right.x * forward.y - right.y * forward.x,
+    );
+
+    let cx = (bounds.min_x + bounds.max_x) * 0.5;
+    let cy = (bounds.min_y + bounds.max_y) * 0.5;
+    let cz = (bounds.min_z + bounds.max_z) * 0.5;
+
+    let aspect = f64::from(width.max(1)) / f64::from(height.max(1));
+    let half_h = (fov_deg.to_radians() * 0.5).tan();
+    let half_w = half_h * aspect;
+    let fill = (1.0 - margin.clamp(0.02, 0.45)).max(0.2);
+
+    let xs = [bounds.min_x, bounds.max_x];
+    let ys = [bounds.min_y, bounds.max_y];
+    let zs = [bounds.min_z, bounds.max_z];
+    let mut dist = 0.25f64;
+    for &x in &xs {
+        for &y in &ys {
+            for &z in &zs {
+                let dx = x - cx;
+                let dy = y - cy;
+                let dz = z - cz;
+                let rx = (dx * right.x + dy * right.y + dz * right.z).abs();
+                let ry = (dx * up.x + dy * up.y + dz * up.z).abs();
+                let rz = dx * forward.x + dy * forward.y + dz * forward.z;
+                let req_x = rx / (half_w * fill) - rz;
+                let req_y = ry / (half_h * fill) - rz;
+                let req_near = 0.25 - rz;
+                dist = dist.max(req_x).max(req_y).max(req_near);
+            }
+        }
+    }
+
+    Camera {
+        x: cx - forward.x * dist,
+        y: cy - forward.y * dist,
+        z: cz - forward.z * dist,
+        yaw: yaw_deg,
+        pitch: pitch_deg.clamp(-89.0, 89.0),
+        fov: fov_deg,
+        width,
+        height,
+        night_vision: false,
+        view_distance: Some(32),
+    }
+}
+
+pub fn build_block_preview_scene(
+    assets: Option<&AssetPack>,
+    block_spec: &str,
+    variants: bool,
+    scale_ref: bool,
+) -> Result<(WorldScene, Aabb), String> {
+    let (block_id, base_props) = parse_block_spec(block_spec)?;
+    let mut builder = WorldSceneBuilder::new(assets);
+    builder.set_full_sky_light(true);
+
+    if variants {
+        let states = assets
+            .map(|ap| ap.blockstate_variants(&block_id, 16))
+            .unwrap_or_else(|| vec![base_props.clone()]);
+        let count = states.len().max(1);
+        let cols = (count as f64).sqrt().ceil() as i32;
+        for (idx, mut props) in states.into_iter().enumerate() {
+            for (k, v) in &base_props {
+                props.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+            let col = (idx as i32) % cols;
+            let row = (idx as i32) / cols;
+            builder.set_block(col * 2, 0, row * 2, &block_id, &props);
+        }
+    } else {
+        builder.set_block(0, 0, 0, &block_id, &base_props);
+    }
+
+    let mut frame_bounds = builder.block_bounds().unwrap_or(Aabb::UNIT);
+    if scale_ref {
+        let ref_bounds = add_scale_ref_and_grid(&mut builder, frame_bounds, 0.0);
+        frame_bounds = frame_bounds.union(ref_bounds);
+    }
+    Ok((builder.finish(), frame_bounds))
+}
+
+pub fn build_scene_blueprint(
+    assets: Option<&AssetPack>,
+    blueprint: &SceneBlueprint,
+    cli_scale_ref: bool,
+) -> Result<(WorldScene, Aabb), String> {
+    let mut builder = WorldSceneBuilder::new(assets);
+    builder.set_full_sky_light(true);
+    if let Some(biome) = &blueprint.biome {
+        builder.set_default_biome(biome);
+    }
+
+    for b in &blueprint.blocks {
+        let (id, mut props) = parse_block_spec(&b.id)?;
+        for (k, v) in &b.props {
+            props.insert(k.clone(), v.clone());
+        }
+        builder.set_block(b.x, b.y, b.z, &id, &props);
+    }
+
+    for (y_idx, layer) in blueprint.layers.iter().enumerate() {
+        let y = y_idx as i32;
+        for (z_idx, row) in layer.iter().enumerate() {
+            let z = z_idx as i32;
+            for (x_idx, ch) in row.chars().enumerate() {
+                let key = ch.to_string();
+                let Some(spec) = blueprint.palette.get(&key) else {
+                    continue;
+                };
+                if spec.trim().is_empty() || spec == "minecraft:air" || spec == "air" {
+                    continue;
+                }
+                builder.set_block_spec(x_idx as i32, y, z, spec)?;
+            }
+        }
+    }
+
+    let mut frame_bounds = builder.block_bounds().unwrap_or(Aabb::UNIT);
+    let base_y = frame_bounds.min_y.floor() as i32;
+
+    if let Some(floor) = &blueprint.floor
+        && floor.size > 0
+    {
+        let (fid, fprops) = parse_block_spec(&floor.id)?;
+        let cx = ((frame_bounds.min_x + frame_bounds.max_x) * 0.5).floor() as i32;
+        let cz = ((frame_bounds.min_z + frame_bounds.max_z) * 0.5).floor() as i32;
+        let half = floor.size / 2;
+        let x0 = cx - half;
+        let z0 = cz - half;
+        let fy = base_y - 1;
+        for dz in 0..floor.size {
+            for dx in 0..floor.size {
+                builder.set_block(x0 + dx, fy, z0 + dz, &fid, &fprops);
+            }
+        }
+    }
+
+    if cli_scale_ref || blueprint.scale_ref {
+        let ref_bounds = add_scale_ref_and_grid(&mut builder, frame_bounds, f64::from(base_y));
+        frame_bounds = frame_bounds.union(ref_bounds);
+    }
+
+    Ok((builder.finish(), frame_bounds))
+}
+
+fn solid_tex(r: u8, g: u8, b: u8) -> Arc<TexImage> {
+    Arc::new(TexImage {
+        w: 1,
+        h: 1,
+        pix: vec![Texel { r, g, b, a: 255 }],
+        has_transparent: false,
+        has_translucent: false,
+        mips: Mips::default(),
+    })
+}
+
+fn studio_grid_tex() -> Arc<TexImage> {
+    let size = 32usize;
+    let mut pix = Vec::with_capacity(size * size);
+    for y in 0..size {
+        for x in 0..size {
+            let is_edge = x == 0 || y == 0;
+            let is_mid = x == size / 2 || y == size / 2;
+            let v = if is_edge {
+                182
+            } else if is_mid {
+                206
+            } else {
+                222
+            };
+            pix.push(Texel {
+                r: v,
+                g: v + 2,
+                b: v + 5,
+                a: 255,
+            });
+        }
+    }
+    Arc::new(TexImage {
+        w: size,
+        h: size,
+        pix,
+        has_transparent: false,
+        has_translucent: false,
+        mips: Mips::default(),
+    })
+}
+
+fn box_element(
+    min: [f64; 3],
+    max: [f64; 3],
+    tex: &Arc<TexImage>,
+    u_scale: f32,
+    v_scale: f32,
+) -> BakedElement {
+    let face = BakedFace {
+        present: true,
+        tex: Some(Arc::clone(tex)),
+        u0: 0.0,
+        v0: 0.0,
+        u1: u_scale,
+        v1: v_scale,
+        uv_rot: 0,
+        tint: [1.0, 1.0, 1.0],
+        tint_index: None,
+        tint_kind: crate::assets::TintKind::None,
+        shade: true,
+        translucent: false,
+        emissive: false,
+        cullface: None,
+    };
+    let box_aabb = Aabb::new(min[0], min[1], min[2], max[0], max[1], max[2]);
+    BakedElement {
+        box_aabb,
+        has_rot: false,
+        inv_mat: Affine3x4::IDENTITY,
+        fwd_rot: Mat3([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]),
+        bounds: box_aabb,
+        single_sided: false,
+        faces: [
+            face.clone(),
+            face.clone(),
+            face.clone(),
+            face.clone(),
+            face.clone(),
+            face,
+        ],
+    }
+}
+
+fn plain_baked_model(elements: Vec<BakedElement>) -> Arc<BakedModel> {
+    Arc::new(BakedModel {
+        elements,
+        tris: Vec::new(),
+        invisible: false,
+        full_opaque: false,
+        occludes: false,
+        is_full_cube: false,
+        transparent: false,
+        is_water: false,
+        cull_same_neighbor: false,
+        cullface_dirs: 0,
+        fusion_unresolved: false,
+        light_level: 0,
+    })
+}
+
+fn add_scale_ref_and_grid(
+    builder: &mut WorldSceneBuilder<'_>,
+    asset_bounds: Aabb,
+    floor_y: f64,
+) -> Aabb {
+    let body_tex = solid_tex(132, 138, 146);
+    let head_tex = solid_tex(148, 154, 162);
+    let leg_tex = solid_tex(116, 122, 130);
+
+    let px = asset_bounds.max_x + 0.85;
+    let pz = asset_bounds.max_z + 0.55;
+    let elements = vec![
+        box_element([-0.24, 0.0, -0.12], [-0.02, 0.70, 0.12], &leg_tex, 1.0, 1.0),
+        box_element([0.02, 0.0, -0.12], [0.24, 0.70, 0.12], &leg_tex, 1.0, 1.0),
+        box_element(
+            [-0.25, 0.70, -0.13],
+            [0.25, 1.35, 0.13],
+            &body_tex,
+            1.0,
+            1.0,
+        ),
+        box_element(
+            [-0.46, 0.72, -0.11],
+            [-0.26, 1.35, 0.11],
+            &body_tex,
+            1.0,
+            1.0,
+        ),
+        box_element([0.26, 0.72, -0.11], [0.46, 1.35, 0.11], &body_tex, 1.0, 1.0),
+        box_element(
+            [-0.22, 1.35, -0.22],
+            [0.22, 1.80, 0.22],
+            &head_tex,
+            1.0,
+            1.0,
+        ),
+    ];
+    let player_model = plain_baked_model(elements);
+    if let Some(de) = DisplayEntity::fixed(
+        Affine3x4::translation(px, floor_y, pz),
+        Some(player_model),
+        Texel {
+            r: 132,
+            g: 138,
+            b: 146,
+            a: 255,
+        },
+        Some((15, 0)),
+    ) {
+        builder.add_display(de);
+    }
+
+    let union_bounds = asset_bounds.union(Aabb::new(
+        px - 0.46,
+        floor_y,
+        pz - 0.22,
+        px + 0.46,
+        floor_y + 1.80,
+        pz + 0.22,
+    ));
+    let gx0 = (union_bounds.min_x.floor() as i32) - 2;
+    let gx1 = (union_bounds.max_x.ceil() as i32) + 2;
+    let gz0 = (union_bounds.min_z.floor() as i32) - 2;
+    let gz1 = (union_bounds.max_z.ceil() as i32) + 2;
+    let grid_tex = studio_grid_tex();
+    let tile_model = plain_baked_model(vec![box_element(
+        [0.0, -0.02, 0.0],
+        [1.0, 0.0, 1.0],
+        &grid_tex,
+        1.0,
+        1.0,
+    )]);
+    for gz in gz0..gz1 {
+        for gx in gx0..gx1 {
+            if let Some(de) = DisplayEntity::fixed(
+                Affine3x4::translation(f64::from(gx), floor_y, f64::from(gz)),
+                Some(Arc::clone(&tile_model)),
+                Texel {
+                    r: 220,
+                    g: 222,
+                    b: 226,
+                    a: 255,
+                },
+                Some((15, 0)),
+            ) {
+                builder.add_display(de);
+            }
+        }
+    }
+
+    Aabb::new(
+        px - 0.46,
+        floor_y,
+        pz - 0.22,
+        px + 0.46,
+        floor_y + 1.80,
+        pz + 0.22,
+    )
+}
+
+pub fn render_scene_contact_sheet(
+    scene: &WorldScene,
+    assets: Option<&AssetPack>,
+    bounds: Aabb,
+    tile_w: u32,
+    tile_h: u32,
+    backdrop: Backdrop,
+) -> (u32, u32, Vec<u8>) {
+    let views: [(&str, f64, f64); 4] = [
+        ("FRONT-RIGHT 3/4", 135.0, 26.0),
+        ("BACK-LEFT 3/4", -45.0, 26.0),
+        ("SIDE", 90.0, 8.0),
+        ("TOP-DOWN 3/4", 135.0, 62.0),
+    ];
+    let tiles: Vec<(&str, Vec<u8>)> = views
+        .par_iter()
+        .map(|&(label, yaw, pitch)| {
+            let cam = auto_frame_camera(bounds, yaw, pitch, 36.0, tile_w, tile_h, 0.14);
+            let (_, rgb) =
+                render_rgb_with_backdrop(scene, assets, cam, Environment::default(), backdrop);
+            (label, rgb)
+        })
+        .collect();
+    let border = if backdrop == Backdrop::Studio {
+        [182, 190, 200]
+    } else {
+        [44, 52, 66]
+    };
+    compose_contact_sheet_rgb(&tiles, tile_w, tile_h, 2, border)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_scene_turntable(
+    scene: &WorldScene,
+    assets: Option<&AssetPack>,
+    bounds: Aabb,
+    width: u32,
+    height: u32,
+    frames: usize,
+    fps: u32,
+    backdrop: Backdrop,
+    out_path: &Path,
+) -> Result<(), String> {
+    let mut sink = VideoSink::open(out_path, width, height, fps)?;
+    let frame_count = frames.max(1);
+    let mut start = 0usize;
+    while start < frame_count {
+        let end = (start + FRAME_CHUNK_SIZE).min(frame_count);
+        let chunk: Vec<Vec<u8>> = (start..end)
+            .into_par_iter()
+            .map(|idx| {
+                let yaw = 135.0 + 360.0 * (idx as f64) / (frame_count as f64);
+                let cam = auto_frame_camera(bounds, yaw, 24.0, 36.0, width, height, 0.14);
+                let (_, rgb) =
+                    render_rgb_with_backdrop(scene, assets, cam, Environment::default(), backdrop);
+                rgb
+            })
+            .collect();
+        for frame in &chunk {
+            sink.write_frame(frame)?;
+        }
+        start = end;
+    }
+    sink.finish()
+}
+
+#[derive(Clone, Copy)]
+struct ClipVert {
+    cx: f32,
+    cy: f32,
+    cz: f32,
+    u: f32,
+    v: f32,
+}
+
+#[derive(Clone)]
+struct TranslucentTri {
+    x: [f32; 3],
+    y: [f32; 3],
+    iz: [f32; 3],
+    uz: [f32; 3],
+    vz: [f32; 3],
+    depth_key: f32,
+    light: [f32; 3],
+    tex: Arc<TexImage>,
+}
+
+/// Per-thread reusable buffers for software mesh rasterization.
+pub struct FrameScratch {
+    w: usize,
+    h: usize,
+    ssaa: usize,
+    bg: BgMode,
+    color: Vec<[u8; 4]>,
+    depth: Vec<f32>,
+    bg_rows: Vec<[u8; 4]>,
+    pose: BedrockPose,
+    att_pose: BedrockPose,
+    translucent: Vec<TranslucentTri>,
+}
+
+impl FrameScratch {
+    pub fn new(out_w: u32, out_h: u32, ssaa: u32, bg: BgMode) -> Self {
+        let ssaa = if ssaa >= 2 { 2 } else { 1 };
+        let w = (out_w as usize).max(1) * ssaa;
+        let h = (out_h as usize).max(1) * ssaa;
+        let mut bg_rows = Vec::with_capacity(h);
+        for py in 0..h {
+            let t = if h <= 1 {
+                0.0
+            } else {
+                py as f32 / (h - 1) as f32
+            };
+            let px = match bg {
+                BgMode::Dark => [
+                    lerp_u8(36, 20, t),
+                    lerp_u8(42, 24, t),
+                    lerp_u8(54, 32, t),
+                    255,
+                ],
+                BgMode::Light => [
+                    lerp_u8(238, 212, t),
+                    lerp_u8(242, 219, t),
+                    lerp_u8(246, 227, t),
+                    255,
+                ],
+                BgMode::Transparent => [0, 0, 0, 0],
+            };
+            bg_rows.push(px);
+        }
+        Self {
+            w,
+            h,
+            ssaa,
+            bg,
+            color: vec![[0, 0, 0, 255]; w * h],
+            depth: vec![0.0; w * h],
+            bg_rows,
+            pose: BedrockPose::default(),
+            att_pose: BedrockPose::default(),
+            translucent: Vec::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.depth.fill(0.0);
+        self.translucent.clear();
+        if self.bg == BgMode::Transparent {
+            self.color.fill([0, 0, 0, 0]);
+            return;
+        }
+        let w = self.w;
+        for (y, row) in self.color.chunks_exact_mut(w).enumerate() {
+            row.fill(self.bg_rows[y]);
+        }
+    }
+
+    fn downsample_rgb(&self, out: &mut Vec<u8>) {
+        let ow = self.w / self.ssaa;
+        let oh = self.h / self.ssaa;
+        out.clear();
+        out.resize(ow * oh * 3, 0);
+        if self.ssaa == 1 {
+            for (i, px) in self.color.iter().enumerate() {
+                let o = i * 3;
+                out[o] = px[0];
+                out[o + 1] = px[1];
+                out[o + 2] = px[2];
+            }
+            return;
+        }
+        let rw = self.w;
+        for oy in 0..oh {
+            let sy = oy * 2;
+            let r0 = sy * rw;
+            let r1 = (sy + 1) * rw;
+            let dst_row = oy * ow * 3;
+            for ox in 0..ow {
+                let sx = ox * 2;
+                let p0 = self.color[r0 + sx];
+                let p1 = self.color[r0 + sx + 1];
+                let p2 = self.color[r1 + sx];
+                let p3 = self.color[r1 + sx + 1];
+                let o = dst_row + ox * 3;
+                out[o] = ((u16::from(p0[0])
+                    + u16::from(p1[0])
+                    + u16::from(p2[0])
+                    + u16::from(p3[0])
+                    + 2)
+                    >> 2) as u8;
+                out[o + 1] = ((u16::from(p0[1])
+                    + u16::from(p1[1])
+                    + u16::from(p2[1])
+                    + u16::from(p3[1])
+                    + 2)
+                    >> 2) as u8;
+                out[o + 2] = ((u16::from(p0[2])
+                    + u16::from(p1[2])
+                    + u16::from(p2[2])
+                    + u16::from(p3[2])
+                    + 2)
+                    >> 2) as u8;
+            }
+        }
+    }
+
+    fn downsample_rgba(&self, out: &mut Vec<u8>) {
+        let ow = self.w / self.ssaa;
+        let oh = self.h / self.ssaa;
+        out.clear();
+        out.resize(ow * oh * 4, 0);
+        if self.ssaa == 1 {
+            for (i, px) in self.color.iter().enumerate() {
+                let o = i * 4;
+                out[o..o + 4].copy_from_slice(px);
+            }
+            return;
+        }
+        let rw = self.w;
+        for oy in 0..oh {
+            let sy = oy * 2;
+            let r0 = sy * rw;
+            let r1 = (sy + 1) * rw;
+            let dst_row = oy * ow * 4;
+            for ox in 0..ow {
+                let sx = ox * 2;
+                let samples = [
+                    self.color[r0 + sx],
+                    self.color[r0 + sx + 1],
+                    self.color[r1 + sx],
+                    self.color[r1 + sx + 1],
+                ];
+                let a_sum: u32 = samples.iter().map(|s| u32::from(s[3])).sum();
+                let o = dst_row + ox * 4;
+                let Some(half_a) = a_sum.checked_sub(1).map(|_| a_sum / 2) else {
+                    out[o..o + 4].fill(0);
+                    continue;
+                };
+                for c in 0..3 {
+                    let weighted: u32 = samples
+                        .iter()
+                        .map(|s| u32::from(s[c]) * u32::from(s[3]))
+                        .sum();
+                    out[o + c] = (weighted + half_a).checked_div(a_sum).unwrap_or(0) as u8;
+                }
+                out[o + 3] = ((a_sum + 2) >> 2) as u8;
+            }
+        }
+    }
+}
+
+struct StudioLights {
+    key_dir: [f32; 3],
+    fill_dir: [f32; 3],
+    rim_dir: [f32; 3],
+    view_dir: [f32; 3],
+}
+
+impl StudioLights {
+    fn for_camera(cam: &StudioCam) -> Self {
+        let combine = |kr: f64, ku: f64, kf: f64| -> [f32; 3] {
+            let v = Vec3::new(
+                cam.right.x * kr + cam.up.x * ku + cam.forward.x * kf,
+                cam.right.y * kr + cam.up.y * ku + cam.forward.y * kf,
+                cam.right.z * kr + cam.up.z * ku + cam.forward.z * kf,
+            )
+            .normalized();
+            [v.x as f32, v.y as f32, v.z as f32]
+        };
+        Self {
+            key_dir: combine(0.45, 0.72, -0.53),
+            fill_dir: combine(-0.70, -0.18, -0.68),
+            rim_dir: combine(-0.22, 0.62, 0.75),
+            view_dir: [
+                -cam.forward.x as f32,
+                -cam.forward.y as f32,
+                -cam.forward.z as f32,
+            ],
+        }
+    }
+
+    #[inline]
+    fn shade_normal(&self, n: [f32; 3]) -> [f32; 3] {
+        let hemi = 0.25 + 0.11 * (n[1] * 0.5 + 0.5);
+        let ndl_key =
+            (n[0] * self.key_dir[0] + n[1] * self.key_dir[1] + n[2] * self.key_dir[2]).max(0.0);
+        let ndl_fill =
+            (n[0] * self.fill_dir[0] + n[1] * self.fill_dir[1] + n[2] * self.fill_dir[2]).max(0.0);
+        let ndl_rim =
+            (n[0] * self.rim_dir[0] + n[1] * self.rim_dir[1] + n[2] * self.rim_dir[2]).max(0.0);
+        let ndv =
+            (n[0] * self.view_dir[0] + n[1] * self.view_dir[1] + n[2] * self.view_dir[2]).abs();
+        let fresnel = (1.0 - ndv).powi(3);
+        let rim = fresnel * ndl_rim * 0.24;
+
+        let r = (hemi + ndl_key * 0.64 * 1.02 + ndl_fill * 0.24 * 0.88 + rim).min(1.12);
+        let g = (hemi + ndl_key * 0.64 * 1.00 + ndl_fill * 0.24 * 0.94 + rim).min(1.12);
+        let b = (hemi + ndl_key * 0.64 * 0.96 + ndl_fill * 0.24 * 1.04 + rim).min(1.12);
+        [r, g, b]
+    }
+}
+
+/// Fast CPU studio rasterizer for Bedrock/TaCZ weapon meshes and animations.
+pub struct MeshRenderer;
+
+impl MeshRenderer {
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_frame_rgb(
+        assembly: &WeaponAssembly,
+        clip: Option<&BedrockClip>,
+        time_s: f64,
+        bounds: Aabb,
+        yaw_deg: f64,
+        pitch_deg: f64,
+        fov_deg: f64,
+        out_w: u32,
+        out_h: u32,
+        scratch: &mut FrameScratch,
+        out_rgb: &mut Vec<u8>,
+    ) {
+        let cam = StudioCam::from_bounds(bounds, yaw_deg, pitch_deg, fov_deg, out_w, out_h, 0.10);
+        Self::rasterize_assembly(assembly, clip, time_s, &cam, scratch);
+        scratch.downsample_rgb(out_rgb);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_frame_rgba(
+        assembly: &WeaponAssembly,
+        clip: Option<&BedrockClip>,
+        time_s: f64,
+        bounds: Aabb,
+        yaw_deg: f64,
+        pitch_deg: f64,
+        fov_deg: f64,
+        out_w: u32,
+        out_h: u32,
+        scratch: &mut FrameScratch,
+        out_rgba: &mut Vec<u8>,
+    ) {
+        let cam = StudioCam::from_bounds(bounds, yaw_deg, pitch_deg, fov_deg, out_w, out_h, 0.10);
+        Self::rasterize_assembly(assembly, clip, time_s, &cam, scratch);
+        scratch.downsample_rgba(out_rgba);
+    }
+
+    fn rasterize_assembly(
+        assembly: &WeaponAssembly,
+        clip: Option<&BedrockClip>,
+        time_s: f64,
+        cam: &StudioCam,
+        scratch: &mut FrameScratch,
+    ) {
+        scratch.clear();
+        let lights = StudioLights::for_camera(cam);
+        assembly
+            .model
+            .evaluate_pose(clip, time_s, &mut scratch.pose);
+
+        for (bone_idx, bone) in assembly.model.bones.iter().enumerate() {
+            if !scratch.pose.visible[bone_idx] || bone.quads.is_empty() {
+                continue;
+            }
+            let mat = scratch.pose.world_mats[bone_idx];
+            Self::rasterize_bone_quads(&bone.quads, &mat, &assembly.texture, cam, &lights, scratch);
+        }
+
+        for att in &assembly.attachments {
+            let Some((mount_mat, visible)) =
+                assembly.model.mount_transform(&scratch.pose, &att.target)
+            else {
+                continue;
+            };
+            if !visible {
+                continue;
+            }
+            att.model.evaluate_pose(None, 0.0, &mut scratch.att_pose);
+            let att_root = mount_mat
+                .mul(&Affine3x4::scale(att.scale, att.scale, att.scale))
+                .mul(&Affine3x4::translation(
+                    -att.anchor[0],
+                    -att.anchor[1],
+                    -att.anchor[2],
+                ));
+            for (bone_idx, bone) in att.model.bones.iter().enumerate() {
+                if !scratch.att_pose.visible[bone_idx] || bone.quads.is_empty() {
+                    continue;
+                }
+                let mat = att_root.mul(&scratch.att_pose.world_mats[bone_idx]);
+                Self::rasterize_bone_quads(&bone.quads, &mat, &att.texture, cam, &lights, scratch);
+            }
+        }
+
+        if !scratch.translucent.is_empty() {
+            scratch
+                .translucent
+                .sort_by(|a, b| b.depth_key.total_cmp(&a.depth_key));
+            let tris = std::mem::take(&mut scratch.translucent);
+            for tri in &tris {
+                rasterize_translucent_tri(tri, scratch);
+            }
+            scratch.translucent = tris;
+        }
+    }
+
+    fn rasterize_bone_quads(
+        quads: &[BedrockQuad],
+        world_mat: &Affine3x4,
+        tex: &Arc<TexImage>,
+        cam: &StudioCam,
+        lights: &StudioLights,
+        scratch: &mut FrameScratch,
+    ) {
+        let m = &world_mat.0;
+        let det = m[0] * (m[5] * m[10] - m[6] * m[9]) - m[1] * (m[4] * m[10] - m[6] * m[8])
+            + m[2] * (m[4] * m[9] - m[5] * m[8]);
+        let flipped_winding = det < 0.0;
+        let normal_mat = world_mat
+            .invert()
+            .map(|inv| Affine3x4::normal_matrix_from_inverse(&inv))
+            .unwrap_or_else(|| world_mat.linear_mat3());
+
+        let rw = scratch.w as f32;
+        let rh = scratch.h as f32;
+        let scale_x = (rw * 0.5) / cam.half_w as f32;
+        let scale_y = (rh * 0.5) / cam.half_h as f32;
+        let half_rw = rw * 0.5;
+        let half_rh = rh * 0.5;
+
+        let rx = cam.right.x as f32;
+        let ry = cam.right.y as f32;
+        let rz = cam.right.z as f32;
+        let ux = cam.up.x as f32;
+        let uy = cam.up.y as f32;
+        let uz = cam.up.z as f32;
+        let fx = cam.forward.x as f32;
+        let fy = cam.forward.y as f32;
+        let fz = cam.forward.z as f32;
+        let ex = cam.eye.x as f32;
+        let ey = cam.eye.y as f32;
+        let ez = cam.eye.z as f32;
+
+        let mf = [
+            m[0] as f32,
+            m[1] as f32,
+            m[2] as f32,
+            m[3] as f32,
+            m[4] as f32,
+            m[5] as f32,
+            m[6] as f32,
+            m[7] as f32,
+            m[8] as f32,
+            m[9] as f32,
+            m[10] as f32,
+            m[11] as f32,
+        ];
+
+        let has_translucent = tex.has_translucent;
+        for q in quads {
+            let (wnx, wny, wnz) = normal_mat.apply_normal(
+                f64::from(q.normal[0]),
+                f64::from(q.normal[1]),
+                f64::from(q.normal[2]),
+            );
+            let mut n = [wnx as f32, wny as f32, wnz as f32];
+            if flipped_winding {
+                n = [-n[0], -n[1], -n[2]];
+            }
+
+            let mut cv = [ClipVert {
+                cx: 0.0,
+                cy: 0.0,
+                cz: 0.0,
+                u: 0.0,
+                v: 0.0,
+            }; 4];
+            for (i, slot) in cv.iter_mut().enumerate() {
+                let p = q.verts[i];
+                let wx = mf[0] * p[0] + mf[1] * p[1] + mf[2] * p[2] + mf[3];
+                let wy = mf[4] * p[0] + mf[5] * p[1] + mf[6] * p[2] + mf[7];
+                let wz = mf[8] * p[0] + mf[9] * p[1] + mf[10] * p[2] + mf[11];
+                let dx = wx - ex;
+                let dy = wy - ey;
+                let dz = wz - ez;
+                *slot = ClipVert {
+                    cx: dx * rx + dy * ry + dz * rz,
+                    cy: dx * ux + dy * uy + dz * uz,
+                    cz: dx * fx + dy * fy + dz * fz,
+                    u: q.uvs[i][0],
+                    v: q.uvs[i][1],
+                };
+            }
+
+            let tri_indices = if flipped_winding {
+                [[0, 2, 1], [0, 3, 2]]
+            } else {
+                [[0, 1, 2], [0, 2, 3]]
+            };
+
+            let face_light = lights.shade_normal(n);
+            let mut back_light: Option<[f32; 3]> = None;
+
+            for [i0, i1, i2] in tri_indices {
+                let mut clipped = [cv[0]; 4];
+                let nverts = clip_tri_near(cv[i0], cv[i1], cv[i2], 0.02, &mut clipped);
+                if nverts < 3 {
+                    continue;
+                }
+                let fan_count = nverts - 2;
+                for f in 0..fan_count {
+                    let v0 = clipped[0];
+                    let v1 = clipped[f + 1];
+                    let v2 = clipped[f + 2];
+                    let iz0 = 1.0 / v0.cz;
+                    let iz1 = 1.0 / v1.cz;
+                    let iz2 = 1.0 / v2.cz;
+                    let mut x = [
+                        half_rw + v0.cx * iz0 * scale_x,
+                        half_rw + v1.cx * iz1 * scale_x,
+                        half_rw + v2.cx * iz2 * scale_x,
+                    ];
+                    let mut y = [
+                        half_rh - v0.cy * iz0 * scale_y,
+                        half_rh - v1.cy * iz1 * scale_y,
+                        half_rh - v2.cy * iz2 * scale_y,
+                    ];
+                    let mut iz = [iz0, iz1, iz2];
+                    let mut uz = [v0.u * iz0, v1.u * iz1, v2.u * iz2];
+                    let mut vz = [v0.v * iz0, v1.v * iz1, v2.v * iz2];
+
+                    let signed_area = (x[1] - x[0]) * (y[2] - y[0]) - (y[1] - y[0]) * (x[2] - x[0]);
+                    if signed_area.abs() < 1e-4 {
+                        continue;
+                    }
+                    let mut light = face_light;
+                    let pos_area = if signed_area > 0.0 {
+                        if !q.double_sided {
+                            continue;
+                        }
+                        x.swap(1, 2);
+                        y.swap(1, 2);
+                        iz.swap(1, 2);
+                        uz.swap(1, 2);
+                        vz.swap(1, 2);
+                        light = *back_light
+                            .get_or_insert_with(|| lights.shade_normal([-n[0], -n[1], -n[2]]));
+                        signed_area
+                    } else {
+                        -signed_area
+                    };
+
+                    if has_translucent {
+                        scratch.translucent.push(TranslucentTri {
+                            x,
+                            y,
+                            iz,
+                            uz,
+                            vz,
+                            depth_key: (v0.cz + v1.cz + v2.cz) * (1.0 / 3.0),
+                            light,
+                            tex: Arc::clone(tex),
+                        });
+                    } else {
+                        rasterize_opaque_tri(x, y, iz, uz, vz, pos_area, light, tex, scratch);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn clip_tri_near(
+    v0: ClipVert,
+    v1: ClipVert,
+    v2: ClipVert,
+    near: f32,
+    out: &mut [ClipVert; 4],
+) -> usize {
+    let input = [v0, v1, v2];
+    let mut count = 0usize;
+    for i in 0..3 {
+        let a = input[i];
+        let b = input[(i + 1) % 3];
+        let a_in = a.cz >= near;
+        let b_in = b.cz >= near;
+        if a_in {
+            out[count] = a;
+            count += 1;
+        }
+        if a_in != b_in {
+            let t = (near - a.cz) / (b.cz - a.cz);
+            out[count] = ClipVert {
+                cx: a.cx + (b.cx - a.cx) * t,
+                cy: a.cy + (b.cy - a.cy) * t,
+                cz: near,
+                u: a.u + (b.u - a.u) * t,
+                v: a.v + (b.v - a.v) * t,
+            };
+            count += 1;
+        }
+    }
+    count
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rasterize_opaque_tri(
+    x: [f32; 3],
+    y: [f32; 3],
+    iz: [f32; 3],
+    uz: [f32; 3],
+    vz: [f32; 3],
+    area: f32,
+    light: [f32; 3],
+    tex: &TexImage,
+    scratch: &mut FrameScratch,
+) {
+    let w = scratch.w as i32;
+    let h = scratch.h as i32;
+    let min_x = (x[0].min(x[1]).min(x[2]).floor() as i32).clamp(0, w - 1);
+    let max_x = (x[0].max(x[1]).max(x[2]).ceil() as i32).clamp(0, w - 1);
+    let min_y = (y[0].min(y[1]).min(y[2]).floor() as i32).clamp(0, h - 1);
+    let max_y = (y[0].max(y[1]).max(y[2]).ceil() as i32).clamp(0, h - 1);
+    if min_x > max_x || min_y > max_y {
+        return;
+    }
+
+    let inv_area = 1.0 / area;
+    let a0 = (y[2] - y[1]) * inv_area;
+    let b0 = (x[1] - x[2]) * inv_area;
+    let a1 = (y[0] - y[2]) * inv_area;
+    let b1 = (x[2] - x[0]) * inv_area;
+    let a2 = (y[1] - y[0]) * inv_area;
+    let b2 = (x[0] - x[1]) * inv_area;
+
+    let sx0 = min_x as f32 + 0.5;
+    let sy0 = min_y as f32 + 0.5;
+    let mut w0_row = ((sx0 - x[1]) * (y[2] - y[1]) - (sy0 - y[1]) * (x[2] - x[1])) * inv_area;
+    let mut w1_row = ((sx0 - x[2]) * (y[0] - y[2]) - (sy0 - y[2]) * (x[0] - x[2])) * inv_area;
+    let mut w2_row = ((sx0 - x[0]) * (y[1] - y[0]) - (sy0 - y[0]) * (x[1] - x[0])) * inv_area;
+
+    let diz_dx = a0 * iz[0] + a1 * iz[1] + a2 * iz[2];
+    let diz_dy = b0 * iz[0] + b1 * iz[1] + b2 * iz[2];
+    let duz_dx = a0 * uz[0] + a1 * uz[1] + a2 * uz[2];
+    let duz_dy = b0 * uz[0] + b1 * uz[1] + b2 * uz[2];
+    let dvz_dx = a0 * vz[0] + a1 * vz[1] + a2 * vz[2];
+    let dvz_dy = b0 * vz[0] + b1 * vz[1] + b2 * vz[2];
+
+    let mut iz_row = w0_row * iz[0] + w1_row * iz[1] + w2_row * iz[2];
+    let mut uz_row = w0_row * uz[0] + w1_row * uz[1] + w2_row * uz[2];
+    let mut vz_row = w0_row * vz[0] + w1_row * vz[1] + w2_row * vz[2];
+
+    let tex_w = tex.w as f32;
+    let tex_h = tex.h as f32;
+    let tex_w_max = tex.w.saturating_sub(1);
+    let tex_h_max = tex.h.saturating_sub(1);
+    let tex_w_usize = tex.w;
+    let tex_pix = &tex.pix;
+    let has_cutout = tex.has_transparent;
+    let stride = scratch.w;
+
+    for py in min_y..=max_y {
+        let mut w0 = w0_row;
+        let mut w1 = w1_row;
+        let mut w2 = w2_row;
+        let mut cur_iz = iz_row;
+        let mut cur_uz = uz_row;
+        let mut cur_vz = vz_row;
+        let row_base = py as usize * stride;
+        for px in min_x..=max_x {
+            if w0 >= -1e-5 && w1 >= -1e-5 && w2 >= -1e-5 {
+                let idx = row_base + px as usize;
+                if cur_iz > scratch.depth[idx] {
+                    let z = 1.0 / cur_iz;
+                    let u = (cur_uz * z).clamp(0.0, 1.0);
+                    let v = (cur_vz * z).clamp(0.0, 1.0);
+                    let tx = ((u * tex_w) as usize).min(tex_w_max);
+                    let ty = ((v * tex_h) as usize).min(tex_h_max);
+                    let txl = tex_pix[ty * tex_w_usize + tx];
+                    if !has_cutout || txl.a >= 128 {
+                        scratch.depth[idx] = cur_iz;
+                        scratch.color[idx] = [
+                            ((txl.r as f32) * light[0]).clamp(0.0, 255.0) as u8,
+                            ((txl.g as f32) * light[1]).clamp(0.0, 255.0) as u8,
+                            ((txl.b as f32) * light[2]).clamp(0.0, 255.0) as u8,
+                            255,
+                        ];
+                    }
+                }
+            }
+            w0 += a0;
+            w1 += a1;
+            w2 += a2;
+            cur_iz += diz_dx;
+            cur_uz += duz_dx;
+            cur_vz += dvz_dx;
+        }
+        w0_row += b0;
+        w1_row += b1;
+        w2_row += b2;
+        iz_row += diz_dy;
+        uz_row += duz_dy;
+        vz_row += dvz_dy;
+    }
+}
+
+fn rasterize_translucent_tri(tri: &TranslucentTri, scratch: &mut FrameScratch) {
+    let x = tri.x;
+    let y = tri.y;
+    let area = -((x[1] - x[0]) * (y[2] - y[0]) - (y[1] - y[0]) * (x[2] - x[0]));
+    if area < 1e-4 {
+        return;
+    }
+    let w = scratch.w as i32;
+    let h = scratch.h as i32;
+    let min_x = (x[0].min(x[1]).min(x[2]).floor() as i32).clamp(0, w - 1);
+    let max_x = (x[0].max(x[1]).max(x[2]).ceil() as i32).clamp(0, w - 1);
+    let min_y = (y[0].min(y[1]).min(y[2]).floor() as i32).clamp(0, h - 1);
+    let max_y = (y[0].max(y[1]).max(y[2]).ceil() as i32).clamp(0, h - 1);
+    if min_x > max_x || min_y > max_y {
+        return;
+    }
+
+    let inv_area = 1.0 / area;
+    let a0 = (y[2] - y[1]) * inv_area;
+    let b0 = (x[1] - x[2]) * inv_area;
+    let a1 = (y[0] - y[2]) * inv_area;
+    let b1 = (x[2] - x[0]) * inv_area;
+    let a2 = (y[1] - y[0]) * inv_area;
+    let b2 = (x[0] - x[1]) * inv_area;
+
+    let sx0 = min_x as f32 + 0.5;
+    let sy0 = min_y as f32 + 0.5;
+    let mut w0_row = ((sx0 - x[1]) * (y[2] - y[1]) - (sy0 - y[1]) * (x[2] - x[1])) * inv_area;
+    let mut w1_row = ((sx0 - x[2]) * (y[0] - y[2]) - (sy0 - y[2]) * (x[0] - x[2])) * inv_area;
+    let mut w2_row = ((sx0 - x[0]) * (y[1] - y[0]) - (sy0 - y[0]) * (x[1] - x[0])) * inv_area;
+
+    let diz_dx = a0 * tri.iz[0] + a1 * tri.iz[1] + a2 * tri.iz[2];
+    let diz_dy = b0 * tri.iz[0] + b1 * tri.iz[1] + b2 * tri.iz[2];
+    let duz_dx = a0 * tri.uz[0] + a1 * tri.uz[1] + a2 * tri.uz[2];
+    let duz_dy = b0 * tri.uz[0] + b1 * tri.uz[1] + b2 * tri.uz[2];
+    let dvz_dx = a0 * tri.vz[0] + a1 * tri.vz[1] + a2 * tri.vz[2];
+    let dvz_dy = b0 * tri.vz[0] + b1 * tri.vz[1] + b2 * tri.vz[2];
+
+    let mut iz_row = w0_row * tri.iz[0] + w1_row * tri.iz[1] + w2_row * tri.iz[2];
+    let mut uz_row = w0_row * tri.uz[0] + w1_row * tri.uz[1] + w2_row * tri.uz[2];
+    let mut vz_row = w0_row * tri.vz[0] + w1_row * tri.vz[1] + w2_row * tri.vz[2];
+
+    let tex = &tri.tex;
+    let tex_w = tex.w as f32;
+    let tex_h = tex.h as f32;
+    let tex_w_max = tex.w.saturating_sub(1);
+    let tex_h_max = tex.h.saturating_sub(1);
+    let tex_w_usize = tex.w;
+    let tex_pix = &tex.pix;
+    let stride = scratch.w;
+
+    for py in min_y..=max_y {
+        let mut w0 = w0_row;
+        let mut w1 = w1_row;
+        let mut w2 = w2_row;
+        let mut cur_iz = iz_row;
+        let mut cur_uz = uz_row;
+        let mut cur_vz = vz_row;
+        let row_base = py as usize * stride;
+        for px in min_x..=max_x {
+            if w0 >= -1e-5 && w1 >= -1e-5 && w2 >= -1e-5 {
+                let idx = row_base + px as usize;
+                if cur_iz > scratch.depth[idx] {
+                    let z = 1.0 / cur_iz;
+                    let u = (cur_uz * z).clamp(0.0, 1.0);
+                    let v = (cur_vz * z).clamp(0.0, 1.0);
+                    let tx = ((u * tex_w) as usize).min(tex_w_max);
+                    let ty = ((v * tex_h) as usize).min(tex_h_max);
+                    let txl = tex_pix[ty * tex_w_usize + tx];
+                    if txl.a > 0 {
+                        let sr = ((txl.r as f32) * tri.light[0]).clamp(0.0, 255.0);
+                        let sg = ((txl.g as f32) * tri.light[1]).clamp(0.0, 255.0);
+                        let sb = ((txl.b as f32) * tri.light[2]).clamp(0.0, 255.0);
+                        if txl.a == 255 {
+                            scratch.depth[idx] = cur_iz;
+                            scratch.color[idx] = [sr as u8, sg as u8, sb as u8, 255];
+                        } else {
+                            let sa = txl.a as f32 / 255.0;
+                            let inv_a = 1.0 - sa;
+                            let dst = scratch.color[idx];
+                            let da = dst[3] as f32 / 255.0;
+                            let out_a = sa + da * inv_a;
+                            if out_a > 1e-6 {
+                                let r = (sr * sa + dst[0] as f32 * da * inv_a) / out_a;
+                                let g = (sg * sa + dst[1] as f32 * da * inv_a) / out_a;
+                                let b = (sb * sa + dst[2] as f32 * da * inv_a) / out_a;
+                                scratch.color[idx] = [
+                                    r.clamp(0.0, 255.0) as u8,
+                                    g.clamp(0.0, 255.0) as u8,
+                                    b.clamp(0.0, 255.0) as u8,
+                                    (out_a * 255.0).clamp(0.0, 255.0) as u8,
+                                ];
+                            }
+                        }
+                    }
+                }
+            }
+            w0 += a0;
+            w1 += a1;
+            w2 += a2;
+            cur_iz += diz_dx;
+            cur_uz += duz_dx;
+            cur_vz += dvz_dx;
+        }
+        w0_row += b0;
+        w1_row += b1;
+        w2_row += b2;
+        iz_row += diz_dy;
+        uz_row += duz_dy;
+        vz_row += dvz_dy;
+    }
+}
+
+pub fn render_weapon_contact_sheet(
+    assembly: &WeaponAssembly,
+    clip: Option<&BedrockClip>,
+    time_s: f64,
+    tile_w: u32,
+    tile_h: u32,
+    ssaa: u32,
+    bg: BgMode,
+) -> (u32, u32, Vec<u8>, bool) {
+    let bounds = assembly.bounds_at(clip, time_s);
+    let views = [
+        WeaponView::Left,
+        WeaponView::Right,
+        WeaponView::IsoFl,
+        WeaponView::IsoBr,
+        WeaponView::Top,
+        WeaponView::Ads,
+    ];
+    let is_rgba = bg == BgMode::Transparent;
+    let tiles: Vec<(&str, Vec<u8>)> = views
+        .par_iter()
+        .map(|&v| {
+            let (yaw, pitch, fov, label) = v.angles_fov_label();
+            let mut scratch = FrameScratch::new(tile_w, tile_h, ssaa, bg);
+            let mut buf = Vec::new();
+            if is_rgba {
+                MeshRenderer::render_frame_rgba(
+                    assembly,
+                    clip,
+                    time_s,
+                    bounds,
+                    yaw,
+                    pitch,
+                    fov,
+                    tile_w,
+                    tile_h,
+                    &mut scratch,
+                    &mut buf,
+                );
+            } else {
+                MeshRenderer::render_frame_rgb(
+                    assembly,
+                    clip,
+                    time_s,
+                    bounds,
+                    yaw,
+                    pitch,
+                    fov,
+                    tile_w,
+                    tile_h,
+                    &mut scratch,
+                    &mut buf,
+                );
+            }
+            (label, buf)
+        })
+        .collect();
+
+    if is_rgba {
+        let (w, h, data) = compose_contact_sheet_rgba(&tiles, tile_w, tile_h, 3, [64, 72, 86, 255]);
+        (w, h, data, true)
+    } else {
+        let border = if bg == BgMode::Light {
+            [180, 188, 198]
+        } else {
+            [48, 56, 70]
+        };
+        let (w, h, data) = compose_contact_sheet_rgb(&tiles, tile_w, tile_h, 3, border);
+        (w, h, data, false)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_weapon_filmstrip(
+    assembly: &WeaponAssembly,
+    clip: &BedrockClip,
+    count: usize,
+    view: WeaponView,
+    tile_w: u32,
+    tile_h: u32,
+    ssaa: u32,
+    bg: BgMode,
+) -> (u32, u32, Vec<u8>, bool) {
+    let n = count.clamp(1, 64);
+    let bounds = assembly.animation_bounds(Some(clip));
+    let (yaw, pitch, fov, _) = view.angles_fov_label();
+    let is_rgba = bg == BgMode::Transparent;
+
+    let tiles: Vec<(String, Vec<u8>)> = (0..n)
+        .into_par_iter()
+        .map_init(
+            || FrameScratch::new(tile_w, tile_h, ssaa, bg),
+            |scratch, i| {
+                let t = if n <= 1 || clip.length <= 1e-6 {
+                    0.0
+                } else {
+                    clip.length * (i as f64) / ((n - 1) as f64)
+                };
+                let mut buf = Vec::new();
+                if is_rgba {
+                    MeshRenderer::render_frame_rgba(
+                        assembly,
+                        Some(clip),
+                        t,
+                        bounds,
+                        yaw,
+                        pitch,
+                        fov,
+                        tile_w,
+                        tile_h,
+                        scratch,
+                        &mut buf,
+                    );
+                } else {
+                    MeshRenderer::render_frame_rgb(
+                        assembly,
+                        Some(clip),
+                        t,
+                        bounds,
+                        yaw,
+                        pitch,
+                        fov,
+                        tile_w,
+                        tile_h,
+                        scratch,
+                        &mut buf,
+                    );
+                }
+                (format!("t={t:.2}s"), buf)
+            },
+        )
+        .collect();
+
+    let cols = if n <= 4 {
+        n as u32
+    } else if n <= 12 {
+        4
+    } else {
+        (n as f64).sqrt().ceil() as u32
+    };
+    let refs: Vec<(&str, Vec<u8>)> = tiles.iter().map(|(l, b)| (l.as_str(), b.clone())).collect();
+    if is_rgba {
+        let (w, h, data) =
+            compose_contact_sheet_rgba(&refs, tile_w, tile_h, cols, [64, 72, 86, 255]);
+        (w, h, data, true)
+    } else {
+        let border = if bg == BgMode::Light {
+            [180, 188, 198]
+        } else {
+            [48, 56, 70]
+        };
+        let (w, h, data) = compose_contact_sheet_rgb(&refs, tile_w, tile_h, cols, border);
+        (w, h, data, false)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_weapon_video(
+    assembly: &WeaponAssembly,
+    clip: Option<&BedrockClip>,
+    turntable_secs: Option<f64>,
+    view: WeaponView,
+    width: u32,
+    height: u32,
+    fps: u32,
+    ssaa: u32,
+    bg: BgMode,
+    out_path: &Path,
+) -> Result<BenchMetrics, String> {
+    let t0 = Instant::now();
+    let duration = match (turntable_secs, clip) {
+        (Some(secs), _) => secs.max(1.0 / f64::from(fps)),
+        (None, Some(c)) => c.length.max(1.0 / f64::from(fps)),
+        (None, None) => return Err("animation clip or --turntable duration is required".into()),
+    };
+    let total_frames = ((duration * f64::from(fps)).round() as usize).max(1);
+    let bounds = assembly.animation_bounds(clip);
+    let (base_yaw, base_pitch, fov, _) = view.angles_fov_label();
+
+    let mut sink = VideoSink::open(out_path, width, height, fps)?;
+    let mut start = 0usize;
+    while start < total_frames {
+        let end = (start + FRAME_CHUNK_SIZE).min(total_frames);
+        let chunk: Vec<Vec<u8>> = (start..end)
+            .into_par_iter()
+            .map_init(
+                || FrameScratch::new(width, height, ssaa, bg),
+                |scratch, frame_idx| {
+                    let frac = (frame_idx as f64) / (total_frames as f64);
+                    let time_s = match clip {
+                        Some(c) if c.length > 1e-6 => {
+                            if turntable_secs.is_some() {
+                                (frame_idx as f64 / f64::from(fps)) % c.length
+                            } else if total_frames > 1 {
+                                c.length * (frame_idx as f64) / ((total_frames - 1) as f64)
+                            } else {
+                                0.0
+                            }
+                        }
+                        _ => 0.0,
+                    };
+                    let yaw = if turntable_secs.is_some() {
+                        base_yaw + 360.0 * frac
+                    } else {
+                        base_yaw
+                    };
+                    let mut rgb = Vec::new();
+                    MeshRenderer::render_frame_rgb(
+                        assembly, clip, time_s, bounds, yaw, base_pitch, fov, width, height,
+                        scratch, &mut rgb,
+                    );
+                    rgb
+                },
+            )
+            .collect();
+        for frame in &chunk {
+            sink.write_frame(frame)?;
+        }
+        start = end;
+    }
+    sink.finish()?;
+
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let ms_per_frame = elapsed_ms / (total_frames as f64);
+    let effective_fps = if elapsed_ms > 0.0 {
+        (total_frames as f64) / (elapsed_ms / 1000.0)
+    } else {
+        0.0
+    };
+    Ok(BenchMetrics {
+        cube_count: assembly.total_cubes(),
+        quad_count: assembly.total_quads(),
+        width,
+        height,
+        ssaa,
+        fps,
+        frames: total_frames,
+        total_ms: elapsed_ms,
+        ms_per_frame,
+        effective_fps,
+        peak_rss_kb: peak_rss_kb(),
+    })
+}
+
+pub enum VideoSink {
+    RawFile(BufWriter<File>),
+    RawStdout(BufWriter<io::Stdout>),
+    Ffmpeg {
+        child: Child,
+        stdin: BufWriter<ChildStdin>,
+    },
+}
+
+impl VideoSink {
+    pub fn open(out_path: &Path, width: u32, height: u32, fps: u32) -> Result<Self, String> {
+        if out_path == Path::new("-") {
+            return Ok(Self::RawStdout(BufWriter::new(io::stdout())));
+        }
+        let ext = out_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        match ext.as_str() {
+            "raw" => {
+                let file = File::create(out_path)
+                    .map_err(|e| format!("create {}: {e}", out_path.display()))?;
+                Ok(Self::RawFile(BufWriter::new(file)))
+            }
+            "mp4" | "webm" => {
+                if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+                    return Err(format!(
+                        "video dimensions must be even for yuv420p, got {width}x{height}"
+                    ));
+                }
+                let size_arg = format!("{width}x{height}");
+                let fps_arg = fps.to_string();
+                let mut cmd = Command::new("ffmpeg");
+                cmd.args([
+                    "-y",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    "rgb24",
+                    "-s",
+                    &size_arg,
+                    "-r",
+                    &fps_arg,
+                    "-i",
+                    "pipe:0",
+                ]);
+                if ext == "mp4" {
+                    cmd.args([
+                        "-c:v",
+                        "libx264",
+                        "-pix_fmt",
+                        "yuv420p",
+                        "-crf",
+                        "18",
+                        "-preset",
+                        "fast",
+                        "-movflags",
+                        "+faststart",
+                    ]);
+                } else {
+                    cmd.args([
+                        "-c:v",
+                        "libvpx-vp9",
+                        "-pix_fmt",
+                        "yuv420p",
+                        "-crf",
+                        "24",
+                        "-b:v",
+                        "0",
+                    ]);
+                }
+                cmd.arg(out_path)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped());
+                let mut child = cmd
+                    .spawn()
+                    .map_err(|e| format!("failed to spawn ffmpeg: {e}"))?;
+                let stdin = child
+                    .stdin
+                    .take()
+                    .ok_or_else(|| "failed to open ffmpeg stdin".to_owned())?;
+                Ok(Self::Ffmpeg {
+                    child,
+                    stdin: BufWriter::with_capacity(width as usize * height as usize * 3, stdin),
+                })
+            }
+            _ => Err(format!(
+                "unsupported video output extension for {}: use .mp4, .webm, .raw, or -",
+                out_path.display()
+            )),
+        }
+    }
+
+    pub fn write_frame(&mut self, rgb: &[u8]) -> Result<(), String> {
+        match self {
+            Self::RawFile(w) => w.write_all(rgb).map_err(|e| format!("write raw: {e}")),
+            Self::RawStdout(w) => w.write_all(rgb).map_err(|e| format!("write stdout: {e}")),
+            Self::Ffmpeg { stdin, .. } => stdin
+                .write_all(rgb)
+                .map_err(|e| format!("write ffmpeg: {e}")),
+        }
+    }
+
+    pub fn finish(self) -> Result<(), String> {
+        match self {
+            Self::RawFile(mut w) => w.flush().map_err(|e| format!("flush raw: {e}")),
+            Self::RawStdout(mut w) => w.flush().map_err(|e| format!("flush stdout: {e}")),
+            Self::Ffmpeg { child, mut stdin } => {
+                stdin.flush().map_err(|e| format!("flush ffmpeg: {e}"))?;
+                drop(stdin);
+                let out = child
+                    .wait_with_output()
+                    .map_err(|e| format!("wait ffmpeg: {e}"))?;
+                if !out.status.success() {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    return Err(format!(
+                        "ffmpeg exited with {}: {}",
+                        out.status,
+                        stderr.trim()
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+pub fn encode_rgb_png(w: u32, h: u32, rgb: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut out, w, h);
+        enc.set_color(png::ColorType::Rgb);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.set_compression(png::Compression::Fast);
+        let mut writer = enc.write_header().map_err(|e| e.to_string())?;
+        writer.write_image_data(rgb).map_err(|e| e.to_string())?;
+    }
+    Ok(out)
+}
+
+pub fn encode_rgba_png(w: u32, h: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut out, w, h);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.set_compression(png::Compression::Fast);
+        let mut writer = enc.write_header().map_err(|e| e.to_string())?;
+        writer.write_image_data(rgba).map_err(|e| e.to_string())?;
+    }
+    Ok(out)
+}
+
+pub fn write_image_output(
+    out_path: &Path,
+    w: u32,
+    h: u32,
+    pixels: &[u8],
+    is_rgba: bool,
+) -> Result<usize, String> {
+    let ext = out_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| "png".to_owned());
+    let encoded = match ext.as_str() {
+        "png" => {
+            if is_rgba {
+                encode_rgba_png(w, h, pixels)?
+            } else {
+                encode_rgb_png(w, h, pixels)?
+            }
+        }
+        "webp" => {
+            if is_rgba {
+                let png = encode_rgba_png(w, h, pixels)?;
+                crate::webp::encode(&png, 90)?
+            } else {
+                crate::webp::encode_rgb(pixels, w, h, 90)?
+            }
+        }
+        _ => {
+            return Err(format!(
+                "use a .png or .webp output path, got {}",
+                out_path.display()
+            ));
+        }
+    };
+    std::fs::write(out_path, &encoded).map_err(|e| format!("write {}: {e}", out_path.display()))?;
+    Ok(encoded.len())
+}
+
+pub fn compose_contact_sheet_rgb(
+    tiles: &[(&str, Vec<u8>)],
+    tile_w: u32,
+    tile_h: u32,
+    cols: u32,
+    border: [u8; 3],
+) -> (u32, u32, Vec<u8>) {
+    let cols = cols.max(1);
+    let rows = (tiles.len() as u32).div_ceil(cols).max(1);
+    let pad = 2u32;
+    let total_w = cols * tile_w + (cols + 1) * pad;
+    let total_h = rows * tile_h + (rows + 1) * pad;
+    let mut canvas = vec![0u8; total_w as usize * total_h as usize * 3];
+    for px in canvas.as_chunks_mut::<3>().0 {
+        *px = border;
+    }
+    let scale = if tile_w >= 400 { 2 } else { 1 };
+    for (idx, (label, tile)) in tiles.iter().enumerate() {
+        let col = (idx as u32) % cols;
+        let row = (idx as u32) / cols;
+        let ox = pad + col * (tile_w + pad);
+        let oy = pad + row * (tile_h + pad);
+        for y in 0..tile_h {
+            let src_start = y as usize * tile_w as usize * 3;
+            let dst_start = ((oy + y) as usize * total_w as usize + ox as usize) * 3;
+            canvas[dst_start..dst_start + tile_w as usize * 3]
+                .copy_from_slice(&tile[src_start..src_start + tile_w as usize * 3]);
+        }
+        if !label.is_empty() {
+            draw_label_rgb(&mut canvas, total_w, total_h, ox + 8, oy + 8, label, scale);
+        }
+    }
+    (total_w, total_h, canvas)
+}
+
+pub fn compose_contact_sheet_rgba(
+    tiles: &[(&str, Vec<u8>)],
+    tile_w: u32,
+    tile_h: u32,
+    cols: u32,
+    border: [u8; 4],
+) -> (u32, u32, Vec<u8>) {
+    let cols = cols.max(1);
+    let rows = (tiles.len() as u32).div_ceil(cols).max(1);
+    let pad = 2u32;
+    let total_w = cols * tile_w + (cols + 1) * pad;
+    let total_h = rows * tile_h + (rows + 1) * pad;
+    let mut canvas = vec![0u8; total_w as usize * total_h as usize * 4];
+    for px in canvas.as_chunks_mut::<4>().0 {
+        *px = border;
+    }
+    let scale = if tile_w >= 400 { 2 } else { 1 };
+    for (idx, (label, tile)) in tiles.iter().enumerate() {
+        let col = (idx as u32) % cols;
+        let row = (idx as u32) / cols;
+        let ox = pad + col * (tile_w + pad);
+        let oy = pad + row * (tile_h + pad);
+        for y in 0..tile_h {
+            let src_start = y as usize * tile_w as usize * 4;
+            let dst_start = ((oy + y) as usize * total_w as usize + ox as usize) * 4;
+            canvas[dst_start..dst_start + tile_w as usize * 4]
+                .copy_from_slice(&tile[src_start..src_start + tile_w as usize * 4]);
+        }
+        if !label.is_empty() {
+            draw_label_rgba(&mut canvas, total_w, total_h, ox + 8, oy + 8, label, scale);
+        }
+    }
+    (total_w, total_h, canvas)
+}
+
+fn draw_label_rgb(buf: &mut [u8], w: u32, h: u32, x0: u32, y0: u32, text: &str, scale: u32) {
+    let pad = 4 * scale;
+    let glyph_adv = 6 * scale;
+    let text_w = (text.chars().count() as u32) * glyph_adv;
+    let box_w = text_w + pad * 2;
+    let box_h = 7 * scale + pad * 2;
+    for dy in 0..box_h {
+        let py = y0 + dy;
+        if py >= h {
+            continue;
+        }
+        for dx in 0..box_w {
+            let px = x0 + dx;
+            if px >= w {
+                continue;
+            }
+            let idx = (py as usize * w as usize + px as usize) * 3;
+            buf[idx] = ((u16::from(buf[idx]) * 35 + 16 * 65) / 100) as u8;
+            buf[idx + 1] = ((u16::from(buf[idx + 1]) * 35 + 20 * 65) / 100) as u8;
+            buf[idx + 2] = ((u16::from(buf[idx + 2]) * 35 + 26 * 65) / 100) as u8;
+        }
+    }
+    for (ci, ch) in text.chars().enumerate() {
+        let rows = glyph_5x7(ch);
+        let gx = x0 + pad + ci as u32 * glyph_adv;
+        let gy = y0 + pad;
+        for (ry, &bits) in rows.iter().enumerate() {
+            for rx in 0..5u32 {
+                if (bits >> (4 - rx)) & 1 == 0 {
+                    continue;
+                }
+                for sy in 0..scale {
+                    let py = gy + ry as u32 * scale + sy;
+                    if py >= h {
+                        continue;
+                    }
+                    for sx in 0..scale {
+                        let px = gx + rx * scale + sx;
+                        if px >= w {
+                            continue;
+                        }
+                        let idx = (py as usize * w as usize + px as usize) * 3;
+                        buf[idx] = 242;
+                        buf[idx + 1] = 245;
+                        buf[idx + 2] = 250;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn draw_label_rgba(buf: &mut [u8], w: u32, h: u32, x0: u32, y0: u32, text: &str, scale: u32) {
+    let pad = 4 * scale;
+    let glyph_adv = 6 * scale;
+    let text_w = (text.chars().count() as u32) * glyph_adv;
+    let box_w = text_w + pad * 2;
+    let box_h = 7 * scale + pad * 2;
+    for dy in 0..box_h {
+        let py = y0 + dy;
+        if py >= h {
+            continue;
+        }
+        for dx in 0..box_w {
+            let px = x0 + dx;
+            if px >= w {
+                continue;
+            }
+            let idx = (py as usize * w as usize + px as usize) * 4;
+            buf[idx] = 18;
+            buf[idx + 1] = 22;
+            buf[idx + 2] = 28;
+            buf[idx + 3] = 210;
+        }
+    }
+    for (ci, ch) in text.chars().enumerate() {
+        let rows = glyph_5x7(ch);
+        let gx = x0 + pad + ci as u32 * glyph_adv;
+        let gy = y0 + pad;
+        for (ry, &bits) in rows.iter().enumerate() {
+            for rx in 0..5u32 {
+                if (bits >> (4 - rx)) & 1 == 0 {
+                    continue;
+                }
+                for sy in 0..scale {
+                    let py = gy + ry as u32 * scale + sy;
+                    if py >= h {
+                        continue;
+                    }
+                    for sx in 0..scale {
+                        let px = gx + rx * scale + sx;
+                        if px >= w {
+                            continue;
+                        }
+                        let idx = (py as usize * w as usize + px as usize) * 4;
+                        buf[idx] = 244;
+                        buf[idx + 1] = 247;
+                        buf[idx + 2] = 252;
+                        buf[idx + 3] = 255;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn glyph_5x7(ch: char) -> [u8; 7] {
+    match ch.to_ascii_uppercase() {
+        'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
+        'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
+        'D' => [0x1E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1E],
+        'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
+        'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
+        'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
+        'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        'J' => [0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0C],
+        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+        'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
+        'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
+        'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
+        'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
+        'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
+        'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
+        'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
+        'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
+        'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
+        'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
+        'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
+        'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
+        '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+        '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        '2' => [0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F],
+        '3' => [0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E],
+        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
+        '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+        '6' => [0x0E, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x0E],
+        '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
+        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
+        '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
+        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
+        '/' => [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
+        ':' => [0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00],
+        '=' => [0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00],
+        '+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
+        '_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F],
+        _ => [0x00; 7],
+    }
+}
+
+#[inline]
+fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
+    (a as f32 + (b as f32 - a as f32) * t).clamp(0.0, 255.0) as u8
+}
+
+pub fn peak_rss_kb() -> u64 {
+    let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+        return 0;
+    };
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmHWM:")
+            && let Some(num) = rest.split_whitespace().next()
+            && let Ok(val) = num.parse::<u64>()
+        {
+            return val;
+        }
+    }
+    0
+}

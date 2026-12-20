@@ -4,10 +4,10 @@
 //! Mojang `BlockModelRotation` X/Y + `uvlock`, arbitrary rotated elements with `rescale`,
 //! animated PNG strips, biome tints, fluids, and `builtin/entity` fallbacks.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{Cursor, Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use rustc_hash::FxHashMap;
@@ -594,17 +594,107 @@ struct Entry {
     deflated: bool,
 }
 
-/// The pack's bytes: read from disk on demand (page cache, not worker heap) or held in memory.
 enum Source {
     File(Mutex<File>),
     Bytes(Vec<u8>),
 }
 
+enum AssetLayer {
+    Dir(PathBuf),
+    Zip {
+        source: Source,
+        index: FxHashMap<Box<str>, Entry>,
+    },
+}
+
+fn safe_relative_path(name: &str) -> Option<&Path> {
+    if name.is_empty() || name.contains('\\') || name.contains('\0') {
+        return None;
+    }
+    let path = Path::new(name);
+    if path.is_absolute() {
+        return None;
+    }
+    let mut has_component = false;
+    for component in path.components() {
+        match component {
+            Component::Normal(_) => has_component = true,
+            Component::ParentDir
+            | Component::RootDir
+            | Component::Prefix(_)
+            | Component::CurDir => return None,
+        }
+    }
+    has_component.then_some(path)
+}
+
+impl AssetLayer {
+    fn open_dir(dir: &Path) -> Result<Self, String> {
+        if !dir.is_dir() {
+            return Err(format!("assets directory not found: {}", dir.display()));
+        }
+        Ok(Self::Dir(dir.to_path_buf()))
+    }
+
+    fn open_zip(path: &Path) -> Result<Self, String> {
+        let mut file =
+            File::open(path).map_err(|e| format!("open assets {}: {e}", path.display()))?;
+        let index = zip_index(&mut file)?;
+        Ok(Self::Zip {
+            source: Source::File(Mutex::new(file)),
+            index,
+        })
+    }
+
+    fn from_zip_bytes(bytes: Vec<u8>) -> Result<Self, String> {
+        let index = zip_index(&mut Cursor::new(&bytes))?;
+        Ok(Self::Zip {
+            source: Source::Bytes(bytes),
+            index,
+        })
+    }
+
+    fn read_file(&self, name: &str) -> Option<Vec<u8>> {
+        match self {
+            Self::Dir(root) => {
+                let rel = safe_relative_path(name)?;
+                let full = root.join(rel);
+                if !full.is_file() {
+                    return None;
+                }
+                std::fs::read(full).ok()
+            }
+            Self::Zip { source, index } => {
+                let e = *index.get(name)?;
+                let mut raw;
+                let compressed = match source {
+                    Source::Bytes(bytes) => bytes.get(
+                        e.start as usize..(e.start as usize).checked_add(e.compressed as usize)?,
+                    )?,
+                    Source::File(file) => {
+                        raw = vec![0; e.compressed as usize];
+                        let mut f = file.lock().ok()?;
+                        f.seek(SeekFrom::Start(e.start)).ok()?;
+                        f.read_exact(&mut raw).ok()?;
+                        &raw[..]
+                    }
+                };
+                if !e.deflated {
+                    return Some(compressed.to_vec());
+                }
+                let mut buf = Vec::with_capacity(e.size as usize);
+                flate2::read::DeflateDecoder::new(compressed)
+                    .take(e.size as u64)
+                    .read_to_end(&mut buf)
+                    .ok()?;
+                (buf.len() == e.size as usize).then_some(buf)
+            }
+        }
+    }
+}
+
 pub struct AssetPack {
-    // The zip crate's per-entry metadata costs ~600 B per file (60k files in
-    // the CI pack); this index keeps only what a read needs.
-    source: Source,
-    index: FxHashMap<Box<str>, Entry>,
+    layers: Vec<AssetLayer>,
     tex_cache: RwLock<FxHashMap<String, Option<Arc<TexImage>>>>,
     model_cache: RwLock<FxHashMap<String, Option<Arc<RawModel>>>>,
     bs_cache: RwLock<FxHashMap<String, Option<Arc<RawBlockstate>>>>,
@@ -657,21 +747,57 @@ fn zip_index<R: Read + Seek>(reader: &mut R) -> Result<FxHashMap<Box<str>, Entry
 
 impl AssetPack {
     pub fn open(path: &Path) -> Result<Self, String> {
-        let mut file =
-            File::open(path).map_err(|e| format!("open assets {}: {e}", path.display()))?;
-        let index = zip_index(&mut file)?;
-        Ok(Self::with_source(Source::File(Mutex::new(file)), index))
+        Ok(Self::with_layers(vec![AssetLayer::open_zip(path)?]))
+    }
+
+    pub fn open_dir(dir: &Path) -> Result<Self, String> {
+        Ok(Self::with_layers(vec![AssetLayer::open_dir(dir)?]))
     }
 
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, String> {
-        let index = zip_index(&mut Cursor::new(&bytes))?;
-        Ok(Self::with_source(Source::Bytes(bytes), index))
+        Ok(Self::with_layers(vec![AssetLayer::from_zip_bytes(bytes)?]))
     }
 
-    fn with_source(source: Source, index: FxHashMap<Box<str>, Entry>) -> Self {
+    /// Opens an asset pack where later override directories take precedence over earlier ones,
+    /// and all override directories take precedence over the optional base zip archive.
+    pub fn open_layered(
+        base_zip: Option<&Path>,
+        override_dirs: &[PathBuf],
+    ) -> Result<Self, String> {
+        let mut layers = Vec::with_capacity(override_dirs.len() + usize::from(base_zip.is_some()));
+        for dir in override_dirs.iter().rev() {
+            layers.push(AssetLayer::open_dir(dir)?);
+        }
+        if let Some(zip_path) = base_zip {
+            layers.push(AssetLayer::open_zip(zip_path)?);
+        }
+        if layers.is_empty() {
+            return Err("no asset sources provided".into());
+        }
+        Ok(Self::with_layers(layers))
+    }
+
+    /// Creates a layered asset pack from optional in-memory zip bytes and override directories.
+    pub fn from_bytes_with_dirs(
+        base_zip: Option<Vec<u8>>,
+        override_dirs: &[PathBuf],
+    ) -> Result<Self, String> {
+        let mut layers = Vec::with_capacity(override_dirs.len() + usize::from(base_zip.is_some()));
+        for dir in override_dirs.iter().rev() {
+            layers.push(AssetLayer::open_dir(dir)?);
+        }
+        if let Some(bytes) = base_zip {
+            layers.push(AssetLayer::from_zip_bytes(bytes)?);
+        }
+        if layers.is_empty() {
+            return Err("no asset sources provided".into());
+        }
+        Ok(Self::with_layers(layers))
+    }
+
+    fn with_layers(layers: Vec<AssetLayer>) -> Self {
         let mut pack = Self {
-            source,
-            index,
+            layers,
             tex_cache: RwLock::new(FxHashMap::default()),
             model_cache: RwLock::new(FxHashMap::default()),
             bs_cache: RwLock::new(FxHashMap::default()),
@@ -684,7 +810,6 @@ impl AssetPack {
             grass_map: None,
             foliage_map: None,
         };
-        // Preload optional Minecraft clouds.png & sun.png if packed.
         if let Some(raw) = pack.read_file("assets/minecraft/textures/environment/clouds.png")
             && let Some(tex) = decode_png_raw(&raw, false)
         {
@@ -698,7 +823,6 @@ impl AssetPack {
         if let Some(raw) = pack.read_file("assets/minecraft/textures/environment/sun.png") {
             pack.sun = decode_png_raw(&raw, false).map(Arc::new);
         }
-        // Optional vanilla colormaps for grass/foliage tints (temperature/downfall lookup).
         for path in [
             "assets/minecraft/textures/colormap/grass.png",
             "assets/minecraft/textures/colormap/foliage.png",
@@ -721,29 +845,80 @@ impl AssetPack {
         pack
     }
 
+    /// Reads an asset file from the highest-precedence layer that contains it.
+    pub fn read_asset(&self, name: &str) -> Option<Vec<u8>> {
+        self.read_file(name)
+    }
+
     pub(crate) fn read_file(&self, name: &str) -> Option<Vec<u8>> {
-        let e = *self.index.get(name)?;
-        let mut raw;
-        let compressed = match &self.source {
-            Source::Bytes(bytes) => bytes
-                .get(e.start as usize..(e.start as usize).checked_add(e.compressed as usize)?)?,
-            Source::File(file) => {
-                raw = vec![0; e.compressed as usize];
-                let mut f = file.lock().ok()?;
-                f.seek(SeekFrom::Start(e.start)).ok()?;
-                f.read_exact(&mut raw).ok()?;
-                &raw[..]
+        for layer in &self.layers {
+            if let Some(bytes) = layer.read_file(name) {
+                return Some(bytes);
             }
-        };
-        if !e.deflated {
-            return Some(compressed.to_vec());
         }
-        let mut buf = Vec::with_capacity(e.size as usize);
-        flate2::read::DeflateDecoder::new(compressed)
-            .take(e.size as u64)
-            .read_to_end(&mut buf)
-            .ok()?;
-        (buf.len() == e.size as usize).then_some(buf)
+        None
+    }
+
+    /// Lists up to `max` distinct property states declared in the blockstate JSON for `full_name`.
+    pub fn blockstate_variants(
+        &self,
+        full_name: &str,
+        max: usize,
+    ) -> Vec<BTreeMap<String, String>> {
+        if max == 0 {
+            return Vec::new();
+        }
+        let (ns, raw_name) = split_ns(full_name);
+        let clean_name = raw_name.split('[').next().unwrap_or(raw_name);
+        let Some(bs) = self
+            .blockstate(ns, raw_name)
+            .or_else(|| self.blockstate(ns, clean_name))
+        else {
+            return vec![BTreeMap::new()];
+        };
+        if !bs.variants.is_empty() {
+            let mut keys: Vec<&str> = bs.variants.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            return keys
+                .into_iter()
+                .take(max)
+                .map(parse_variant_key_props)
+                .collect();
+        }
+        if !bs.multipart.is_empty() {
+            let mut domain: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            for part in &bs.multipart {
+                if let Some(when) = &part.when {
+                    collect_when_props(when, &mut domain);
+                }
+            }
+            if domain.is_empty() {
+                return vec![BTreeMap::new()];
+            }
+            let props: Vec<(String, Vec<String>)> = domain
+                .into_iter()
+                .map(|(k, vals)| {
+                    let mut list: Vec<String> = vals.into_iter().collect();
+                    if list.len() == 1 {
+                        if list[0] == "true" {
+                            list.insert(0, "false".to_owned());
+                        } else if list[0] == "false" {
+                            list.push("true".to_owned());
+                        } else {
+                            list.insert(0, "none".to_owned());
+                        }
+                    }
+                    (k, list)
+                })
+                .collect();
+            let mut out = Vec::new();
+            let mut current = BTreeMap::new();
+            enumerate_prop_combos(&props, 0, max, &mut current, &mut out);
+            if !out.is_empty() {
+                return out;
+            }
+        }
+        vec![BTreeMap::new()]
     }
 
     pub fn texture(&self, reference: &str) -> Option<Arc<TexImage>> {
@@ -2810,6 +2985,77 @@ fn match_when(when: Option<&serde_json::Value>, props: &BTreeMap<String, String>
     true
 }
 
+fn parse_variant_key_props(key: &str) -> BTreeMap<String, String> {
+    let mut props = BTreeMap::new();
+    for pair in key.split(',') {
+        let pair = pair.trim();
+        if let Some((k, v)) = pair.split_once('=') {
+            let k = k.trim();
+            let v = v.trim();
+            if !k.is_empty() {
+                props.insert(k.to_owned(), v.to_owned());
+            }
+        }
+    }
+    props
+}
+
+fn collect_when_props(val: &serde_json::Value, domain: &mut BTreeMap<String, BTreeSet<String>>) {
+    let Some(obj) = val.as_object() else {
+        return;
+    };
+    for key in ["OR", "AND"] {
+        if let Some(list) = obj.get(key).and_then(serde_json::Value::as_array) {
+            for sub in list {
+                collect_when_props(sub, domain);
+            }
+        }
+    }
+    for (k, v) in obj {
+        if k == "OR" || k == "AND" {
+            continue;
+        }
+        let raw = match v {
+            serde_json::Value::String(s) => s.clone(),
+            serde_json::Value::Bool(b) => b.to_string(),
+            serde_json::Value::Number(n) => n.to_string(),
+            _ => continue,
+        };
+        let stripped = raw.strip_prefix('!').unwrap_or(&raw);
+        let entry = domain.entry(k.clone()).or_default();
+        for alt in stripped.split('|') {
+            if !alt.is_empty() {
+                entry.insert(alt.to_owned());
+            }
+        }
+    }
+}
+
+fn enumerate_prop_combos(
+    props: &[(String, Vec<String>)],
+    idx: usize,
+    max: usize,
+    current: &mut BTreeMap<String, String>,
+    out: &mut Vec<BTreeMap<String, String>>,
+) {
+    if out.len() >= max {
+        return;
+    }
+    if idx == props.len() {
+        out.push(current.clone());
+        return;
+    }
+    let (name, values) = &props[idx];
+    for val in values {
+        current.insert(name.clone(), val.clone());
+        enumerate_prop_combos(props, idx + 1, max, current, out);
+        if out.len() >= max {
+            break;
+        }
+    }
+    current.remove(name);
+}
+
 fn resolve_tex_ref<'a>(mut reference: &'a str, textures: &'a FxHashMap<String, String>) -> String {
     for _ in 0..16 {
         if let Some(key) = reference.strip_prefix('#') {
@@ -3357,7 +3603,11 @@ fn select_animation_frame(tex: TexImage, mcmeta: Option<&[u8]>, legacy_crop: boo
     tex
 }
 
-fn decode_png_raw(raw: &[u8], crop_animated_strip: bool) -> Option<TexImage> {
+pub fn decode_png(raw: &[u8]) -> Option<TexImage> {
+    decode_png_raw(raw, false)
+}
+
+pub(crate) fn decode_png_raw(raw: &[u8], crop_animated_strip: bool) -> Option<TexImage> {
     let mut dec = png::Decoder::new(Cursor::new(raw));
     dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = dec.read_info().ok()?;

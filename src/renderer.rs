@@ -389,6 +389,14 @@ fn max_ray_dist(w: &WorldScene, ox: f64, oy: f64, oz: f64) -> f64 {
     far.clamp(MAX_RAY_DIST, MAX_RAY_DIST_HARD)
 }
 
+/// Background mode for world and studio previews.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Backdrop {
+    #[default]
+    World,
+    Studio,
+}
+
 /// Renders `scene` from `camera` into an encoded PNG byte buffer (legacy daytime sky).
 pub fn render_png(
     scene: &WorldScene,
@@ -406,6 +414,18 @@ pub fn render_png_env(
     env: Environment,
 ) -> Result<Vec<u8>, String> {
     render_png_with_overlay_warnings(scene, assets, camera, env, 0., false).map(|(png, _)| png)
+}
+
+/// Renders `scene` from `camera` into raw RGB8 pixels using either the world sky or a neutral studio backdrop.
+pub fn render_rgb_with_backdrop(
+    scene: &WorldScene,
+    assets: Option<&AssetPack>,
+    camera: Camera,
+    env: Environment,
+    backdrop: Backdrop,
+) -> (Camera, Vec<u8>) {
+    let (cam, rgb, _) = render_rgb_internal(scene, assets, camera, env, 0., false, backdrop);
+    (cam, rgb)
 }
 
 /// A 2:1 equirectangular sphere. Longitude zero faces camera yaw, latitude zero is level.
@@ -450,6 +470,26 @@ pub(crate) fn render_rgb_with_overlay_warnings(
     distance: f64,
     panorama: bool,
 ) -> (Camera, Vec<u8>, usize) {
+    render_rgb_internal(
+        scene,
+        assets,
+        camera,
+        env,
+        distance,
+        panorama,
+        Backdrop::World,
+    )
+}
+
+fn render_rgb_internal(
+    scene: &WorldScene,
+    assets: Option<&AssetPack>,
+    camera: Camera,
+    env: Environment,
+    distance: f64,
+    panorama: bool,
+    backdrop: Backdrop,
+) -> (Camera, Vec<u8>, usize) {
     let cam = if panorama {
         camera.panorama()
     } else {
@@ -459,11 +499,21 @@ pub(crate) fn render_rgb_with_overlay_warnings(
     let h = cam.height as usize;
     let cb = CamBasis::from_camera(cam);
     let cam_rot = (cam.yaw, cam.pitch);
+    let studio = backdrop == Backdrop::Studio;
     let sky = SkyCtx {
         distance,
-        view: cam.view_blocks(),
-        clouds: assets.and_then(|a| a.clouds.as_ref()),
-        sky: env.sky(),
+        view: if studio {
+            cam.view_blocks().max(512.0)
+        } else {
+            cam.view_blocks()
+        },
+        clouds: if studio {
+            None
+        } else {
+            assets.and_then(|a| a.clouds.as_ref())
+        },
+        sky: if studio { Sky::LEGACY } else { env.sky() },
+        studio,
     };
     // Night vision ignores the time of day: it lifts the sky light to a fixed floor.
     let timed_lut;
@@ -637,6 +687,7 @@ struct SkyCtx<'a> {
     view: f64,
     clouds: Option<&'a CloudPattern>,
     sky: Sky,
+    studio: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -654,7 +705,11 @@ fn trace_ray(
     overlay_layers_dropped: &mut usize,
 ) -> (Rgb, RayMeta) {
     let sky = eval_sky(sky_ctx, ox, oy, oz, dx, dy, dz);
-    let fog = sky_ctx.sky.fog_color(sky_ctx.view);
+    let fog = if sky_ctx.studio {
+        Rgb::new(0.86, 0.88, 0.91)
+    } else {
+        sky_ctx.sky.fog_color(sky_ctx.view)
+    };
     if !w.has_data {
         return (sky, RayMeta::default());
     }
@@ -2303,6 +2358,12 @@ fn smooth_minecraft_light(
 /// sun, moon and stars from the requested time, + 3D Fancy blocky Minecraft clouds
 /// at `y = 192..196`.
 fn eval_sky(ctx: &SkyCtx, ox: f64, oy: f64, oz: f64, dx: f64, dy: f64, dz: f64) -> Rgb {
+    if ctx.studio {
+        let t = ((dy as f32) * 0.5 + 0.5).clamp(0.0, 1.0);
+        let bottom = Rgb::new(0.79, 0.82, 0.86);
+        let top = Rgb::new(0.93, 0.95, 0.97);
+        return bottom.lerp(top, t);
+    }
     let mut c = ctx.sky.base(dx, dy, dz, ctx.view, oy);
 
     // Classic 3D Fancy Minecraft clouds: 4-block thick slabs at y = 192..196.
