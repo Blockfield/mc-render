@@ -1903,8 +1903,8 @@ pub fn compose_contact_sheet_rgb(
     let total_w = cols * tile_w + (cols + 1) * pad;
     let total_h = rows * tile_h + (rows + 1) * pad;
     let mut canvas = vec![0u8; total_w as usize * total_h as usize * 3];
-    for px in canvas.chunks_exact_mut(3) {
-        px.copy_from_slice(&border);
+    for px in canvas.as_chunks_mut::<3>().0 {
+        *px = border;
     }
     let scale = if tile_w >= 400 { 2 } else { 1 };
     for (idx, (label, tile)) in tiles.iter().enumerate() {
@@ -1938,8 +1938,8 @@ pub fn compose_contact_sheet_rgba(
     let total_w = cols * tile_w + (cols + 1) * pad;
     let total_h = rows * tile_h + (rows + 1) * pad;
     let mut canvas = vec![0u8; total_w as usize * total_h as usize * 4];
-    for px in canvas.chunks_exact_mut(4) {
-        px.copy_from_slice(&border);
+    for px in canvas.as_chunks_mut::<4>().0 {
+        *px = border;
     }
     let scale = if tile_w >= 400 { 2 } else { 1 };
     for (idx, (label, tile)) in tiles.iter().enumerate() {

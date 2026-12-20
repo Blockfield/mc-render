@@ -232,7 +232,9 @@ fn preview_block_and_scene_render_expected_colors_and_variants() {
     assert_eq!(w, 2 * 128 + 3 * 2);
     assert_eq!(h, 2 * 128 + 3 * 2);
     let red_pixels = sheet_rgb
-        .chunks_exact(3)
+        .as_chunks::<3>()
+        .0
+        .iter()
         .filter(|px| px[0] > 140 && px[1] < 80 && px[2] < 80)
         .count();
     assert!(
@@ -248,10 +250,14 @@ fn preview_block_and_scene_render_expected_colors_and_variants() {
     let (_, _, vrgb) =
         render_scene_contact_sheet(&vscene, Some(&assets), vbounds, 128, 128, Backdrop::Studio);
     let has_blue = vrgb
-        .chunks_exact(3)
+        .as_chunks::<3>()
+        .0
+        .iter()
         .any(|px| px[2] > 140 && px[0] < 80 && px[1] < 110);
     let has_green = vrgb
-        .chunks_exact(3)
+        .as_chunks::<3>()
+        .0
+        .iter()
         .any(|px| px[1] > 130 && px[0] < 80 && px[2] < 100);
     assert!(
         has_blue && has_green,
@@ -296,8 +302,16 @@ fn preview_block_and_scene_render_expected_colors_and_variants() {
     );
     assert_eq!(bp_rgb.len(), 160 * 120 * 3);
     assert!(bp_bounds.max_y >= 1.9);
-    let bp_has_blue = bp_rgb.chunks_exact(3).any(|px| px[2] > 140 && px[0] < 80);
-    let bp_has_green = bp_rgb.chunks_exact(3).any(|px| px[1] > 130 && px[0] < 80);
+    let bp_has_blue = bp_rgb
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .any(|px| px[2] > 140 && px[0] < 80);
+    let bp_has_green = bp_rgb
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .any(|px| px[1] > 130 && px[0] < 80);
     assert!(bp_has_blue && bp_has_green);
 }
 
@@ -560,8 +574,18 @@ fn bedrock_animation_interpolation_attachments_filmstrip_and_raw_frames() {
     assert!(is_rgba);
     assert_eq!(sw, 3 * 120 + 4 * 2);
     assert_eq!(sh, 2 * 90 + 3 * 2);
-    let transparent_px = sheet_rgba.chunks_exact(4).filter(|p| p[3] == 0).count();
-    let opaque_px = sheet_rgba.chunks_exact(4).filter(|p| p[3] == 255).count();
+    let transparent_px = sheet_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|p| p[3] == 0)
+        .count();
+    let opaque_px = sheet_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|p| p[3] == 255)
+        .count();
     assert!(transparent_px > 500 && opaque_px > 500);
 
     let (fw, fh, film_rgb, film_rgba) = render_weapon_filmstrip(
@@ -899,7 +923,9 @@ fn cli_attach_on_bone_and_turntable_raw_frames() {
     let (w, h, _, rgb) = decode_png_info(&std::fs::read(&shot_out).unwrap());
     assert_eq!((w, h), (160, 120));
     let green_scope_px = rgb
-        .chunks_exact(3)
+        .as_chunks::<3>()
+        .0
+        .iter()
         .filter(|px| px[1] > 120 && px[0] < 70 && px[2] < 70)
         .count();
     assert!(
