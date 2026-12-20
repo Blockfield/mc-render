@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::assets::{AssetPack, BakedElement, BakedFace, BakedModel, Mips, TexImage, Texel};
 use crate::bedrock::{BedrockClip, BedrockModel, BedrockPose, BedrockQuad};
 use crate::math::{Aabb, Affine3x4, Mat3, Vec3};
+use crate::player::{PlayerClip, PlayerRig, default_steve_skin, evaluate_player_pose};
 use crate::renderer::{Backdrop, Camera, render_rgb_with_backdrop};
 use crate::sky::Environment;
 use crate::world::{DisplayEntity, WorldScene, WorldSceneBuilder, parse_block_spec};
@@ -71,6 +72,9 @@ pub enum WeaponView {
     IsoFl,
     IsoBr,
     Ads,
+    FirstPerson,
+    ThirdPerson,
+    Fp3p,
     Custom(f64, f64),
 }
 
@@ -85,6 +89,9 @@ impl WeaponView {
             "iso-fl" | "front-3/4" => Ok(Self::IsoFl),
             "iso-br" | "rear-3/4" => Ok(Self::IsoBr),
             "ads" => Ok(Self::Ads),
+            "firstperson" | "fp" | "1p" => Ok(Self::FirstPerson),
+            "thirdperson" | "3p" | "tp" => Ok(Self::ThirdPerson),
+            "fp+3p" | "fp3p" | "both" => Ok(Self::Fp3p),
             other => {
                 let (yaw, pitch) = parse_yaw_pitch(other)?;
                 Ok(Self::Custom(yaw, pitch))
@@ -102,6 +109,9 @@ impl WeaponView {
             Self::IsoFl => (-52.0, 18.0, 36.0, "FRONT 3/4"),
             Self::IsoBr => (132.0, 20.0, 36.0, "REAR 3/4"),
             Self::Ads => (180.0, 3.0, 28.0, "ADS"),
+            Self::FirstPerson => (180.0, 0.0, 70.0, "1ST PERSON"),
+            Self::ThirdPerson => (38.0, 14.0, 38.0, "3RD PERSON"),
+            Self::Fp3p => (38.0, 14.0, 70.0, "FP + 3P"),
             Self::Custom(yaw, pitch) => (yaw, pitch, 36.0, "CUSTOM"),
         }
     }
@@ -187,20 +197,224 @@ impl WeaponAssembly {
 
     /// Computes a union bounding box across `samples` frames of `clip` so animations stay steadily framed.
     pub fn animation_bounds(&self, clip: Option<&BedrockClip>) -> Aabb {
-        let Some(c) = clip else {
-            return self.bounds_at(None, 0.0);
+        let cfg = WeaponRenderConfig {
+            overlay_clip: clip,
+            ..WeaponRenderConfig::default()
         };
-        if c.length <= 1e-6 {
-            return self.bounds_at(Some(c), 0.0);
+        self.animation_bounds_with_config(&cfg)
+    }
+
+    /// Computes a union bounding box across sampled frames using blended animation config.
+    pub fn animation_bounds_with_config(&self, cfg: &WeaponRenderConfig<'_>) -> Aabb {
+        let len = cfg.weapon_duration();
+        if len <= 1e-6 {
+            return self.bounds_at_config(cfg, 0.0);
         }
         let samples = 13usize;
-        let mut acc = self.bounds_at(Some(c), 0.0);
+        let mut acc = self.bounds_at_config(cfg, 0.0);
         for i in 1..samples {
-            let t = c.length * (i as f64) / ((samples - 1) as f64);
-            acc = acc.union(self.bounds_at(Some(c), t));
+            let t = len * (i as f64) / ((samples - 1) as f64);
+            acc = acc.union(self.bounds_at_config(cfg, t));
         }
         acc
     }
+
+    /// Computes the world-space weapon bounds at `time_s` using blended animation config.
+    pub fn bounds_at_config(&self, cfg: &WeaponRenderConfig<'_>, time_s: f64) -> Aabb {
+        let mut pose = BedrockPose::default();
+        let mut att_pose = BedrockPose::default();
+        cfg.evaluate_weapon_pose(&self.model, time_s, &mut pose);
+        let mut acc = self.model.bounds(&pose, &Affine3x4::IDENTITY);
+        for att in &self.attachments {
+            let Some((mount_mat, visible)) = self.model.mount_transform(&pose, &att.target) else {
+                continue;
+            };
+            if !visible {
+                continue;
+            }
+            att.model.evaluate_pose(None, 0.0, &mut att_pose);
+            let att_root = mount_mat
+                .mul(&Affine3x4::scale(att.scale, att.scale, att.scale))
+                .mul(&Affine3x4::translation(
+                    -att.anchor[0],
+                    -att.anchor[1],
+                    -att.anchor[2],
+                ));
+            if let Some(b) = att.model.bounds(&att_pose, &att_root) {
+                acc = Some(acc.map_or(b, |cur| cur.union(b)));
+            }
+        }
+        acc.unwrap_or(Aabb::new(-0.5, 0.0, -0.5, 0.5, 0.5, 0.5))
+    }
+
+    /// Computes stable 3rd-person player + weapon bounds across the clip duration.
+    pub fn thirdperson_bounds(
+        &self,
+        cfg: &WeaponRenderConfig<'_>,
+        rig: &PlayerRig,
+        duration_s: f64,
+    ) -> Aabb {
+        let samples = if duration_s > 1e-6 { 13usize } else { 1usize };
+        let mut acc = Aabb::new(-0.65, 0.0, -0.85, 0.65, 2.05, 0.55);
+        let mut pose = BedrockPose::default();
+        let mut att_pose = BedrockPose::default();
+        for i in 0..samples {
+            let t = if samples <= 1 {
+                0.0
+            } else {
+                duration_s * (i as f64) / ((samples - 1) as f64)
+            };
+            let player_pose = evaluate_player_pose(cfg.player_clip, cfg.player_lower_clip, t);
+            acc = acc.union(rig.bounds(&player_pose));
+            cfg.evaluate_weapon_pose_3p(&self.model, t, &mut pose);
+            let weapon_root =
+                thirdperson_weapon_root(&self.model, &pose, &player_pose, cfg.tp_scale);
+            if let Some(wb) = self.model.bounds(&pose, &weapon_root) {
+                acc = acc.union(wb);
+            }
+            for att in &self.attachments {
+                let Some((mount_mat, visible)) = self.model.mount_transform(&pose, &att.target)
+                else {
+                    continue;
+                };
+                if !visible {
+                    continue;
+                }
+                att.model.evaluate_pose(None, 0.0, &mut att_pose);
+                let att_root = weapon_root
+                    .mul(&mount_mat)
+                    .mul(&Affine3x4::scale(att.scale, att.scale, att.scale))
+                    .mul(&Affine3x4::translation(
+                        -att.anchor[0],
+                        -att.anchor[1],
+                        -att.anchor[2],
+                    ));
+                if let Some(ab) = att.model.bounds(&att_pose, &att_root) {
+                    acc = acc.union(ab);
+                }
+            }
+        }
+        acc
+    }
+}
+
+/// Configuration for TaCZ weapon rendering including additive tracks, FP hands, and 3P player rig.
+#[derive(Clone)]
+pub struct WeaponRenderConfig<'a> {
+    pub base_clip: Option<&'a BedrockClip>,
+    pub overlay_clip: Option<&'a BedrockClip>,
+    pub additive: bool,
+    pub hands: bool,
+    pub skin: Option<Arc<TexImage>>,
+    pub fov: Option<f64>,
+    pub player_clip: Option<&'a PlayerClip>,
+    pub player_lower_clip: Option<&'a PlayerClip>,
+    pub tp_scale: f64,
+}
+
+impl Default for WeaponRenderConfig<'_> {
+    fn default() -> Self {
+        Self {
+            base_clip: None,
+            overlay_clip: None,
+            additive: false,
+            hands: false,
+            skin: None,
+            fov: None,
+            player_clip: None,
+            player_lower_clip: None,
+            tp_scale: 0.75,
+        }
+    }
+}
+
+impl WeaponRenderConfig<'_> {
+    /// Returns the primary weapon animation duration in seconds.
+    pub fn weapon_duration(&self) -> f64 {
+        let base_len = self.base_clip.map_or(0.0, |c| c.length);
+        let overlay_len = self.overlay_clip.map_or(0.0, |c| c.length);
+        base_len.max(overlay_len)
+    }
+
+    /// Returns the combined animation duration across weapon and 3rd-person player clips.
+    pub fn effective_duration(&self) -> f64 {
+        let player_len = self.player_clip.map_or(0.0, |c| c.length);
+        self.weapon_duration().max(player_len)
+    }
+
+    /// Returns whether any weapon or player animation clip is configured.
+    pub fn has_any_clip(&self) -> bool {
+        self.base_clip.is_some() || self.overlay_clip.is_some() || self.player_clip.is_some()
+    }
+
+    /// Evaluates the weapon pose with base + overlay track blending.
+    pub fn evaluate_weapon_pose(&self, model: &BedrockModel, time_s: f64, out: &mut BedrockPose) {
+        if self.base_clip.is_some() {
+            model.evaluate_pose_blended(
+                self.base_clip,
+                time_s,
+                self.overlay_clip,
+                time_s,
+                self.additive,
+                out,
+            );
+        } else {
+            model.evaluate_pose_blended(self.overlay_clip, time_s, None, 0.0, false, out);
+        }
+    }
+
+    /// Evaluates the 3rd-person weapon pose keeping root locked to the hand while animating sub-parts.
+    pub fn evaluate_weapon_pose_3p(
+        &self,
+        model: &BedrockModel,
+        time_s: f64,
+        out: &mut BedrockPose,
+    ) {
+        if self.base_clip.is_some() {
+            model.evaluate_pose_third_person(
+                self.base_clip,
+                time_s,
+                self.overlay_clip,
+                time_s,
+                self.additive,
+                out,
+            );
+        } else {
+            model.evaluate_pose_third_person(self.overlay_clip, time_s, None, 0.0, false, out);
+        }
+    }
+}
+
+/// Pre-built player geometry and skin texture shared across frames and threads.
+pub struct PlayerRenderAssets {
+    pub rig: PlayerRig,
+    pub skin: Arc<TexImage>,
+}
+
+impl PlayerRenderAssets {
+    /// Builds player rig geometry and resolves the skin texture (custom PNG or procedural Steve).
+    pub fn from_skin(skin: Option<Arc<TexImage>>) -> Self {
+        let has_custom = skin.is_some();
+        let resolved = skin.unwrap_or_else(default_steve_skin);
+        Self {
+            rig: PlayerRig::new(has_custom),
+            skin: resolved,
+        }
+    }
+}
+
+fn thirdperson_weapon_root(
+    model: &BedrockModel,
+    pose: &BedrockPose,
+    player_pose: &crate::player::PlayerPose,
+    tp_scale: f64,
+) -> Affine3x4 {
+    let tp_inv = model
+        .thirdperson_hand_transform(pose)
+        .and_then(|m| m.invert())
+        .unwrap_or(Affine3x4::IDENTITY);
+    let weapon_in_hand = Affine3x4::scale(tp_scale, tp_scale, tp_scale).mul(&tp_inv);
+    player_pose.right_hand_item_mount.mul(&weapon_in_hand)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -260,6 +474,27 @@ impl StudioCam {
             forward,
             right,
             up,
+            half_w: half_h * aspect,
+            half_h,
+        }
+    }
+
+    fn from_basis(
+        eye: [f64; 3],
+        right: [f64; 3],
+        up: [f64; 3],
+        forward: [f64; 3],
+        fov_deg: f64,
+        width: u32,
+        height: u32,
+    ) -> Self {
+        let aspect = f64::from(width.max(1)) / f64::from(height.max(1));
+        let half_h = (fov_deg.clamp(10.0, 150.0).to_radians() * 0.5).tan();
+        Self {
+            eye: Vec3::new(eye[0], eye[1], eye[2]),
+            forward: Vec3::new(forward[0], forward[1], forward[2]),
+            right: Vec3::new(right[0], right[1], right[2]),
+            up: Vec3::new(up[0], up[1], up[2]),
             half_w: half_h * aspect,
             half_h,
         }
@@ -977,6 +1212,329 @@ impl MeshRenderer {
         scratch.downsample_rgba(out_rgba);
     }
 
+    /// Renders any `WeaponView` (including `FirstPerson`, `Ads`, `ThirdPerson`, and `Fp3p`) to RGB24.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_view_rgb(
+        assembly: &WeaponAssembly,
+        cfg: &WeaponRenderConfig<'_>,
+        player_assets: &PlayerRenderAssets,
+        view: WeaponView,
+        time_s: f64,
+        bounds: Aabb,
+        tp_bounds: Aabb,
+        yaw_override: Option<f64>,
+        out_w: u32,
+        out_h: u32,
+        scratch: &mut ViewScratch,
+        out_rgb: &mut Vec<u8>,
+    ) {
+        if view == WeaponView::Fp3p {
+            let left_w = out_w / 2;
+            let right_w = out_w.saturating_sub(left_w);
+            let mut fp_cfg = cfg.clone();
+            fp_cfg.hands = true;
+            Self::rasterize_single_view(
+                assembly,
+                &fp_cfg,
+                player_assets,
+                WeaponView::FirstPerson,
+                time_s,
+                bounds,
+                tp_bounds,
+                None,
+                left_w,
+                out_h,
+                &mut scratch.primary,
+            );
+            scratch.primary.downsample_rgb(&mut scratch.left_buf);
+
+            Self::rasterize_single_view(
+                assembly,
+                cfg,
+                player_assets,
+                WeaponView::ThirdPerson,
+                time_s,
+                bounds,
+                tp_bounds,
+                yaw_override,
+                right_w,
+                out_h,
+                scratch.secondary.as_mut().unwrap_or(&mut scratch.primary),
+            );
+            let right_scratch = scratch.secondary.as_ref().unwrap_or(&scratch.primary);
+            right_scratch.downsample_rgb(&mut scratch.right_buf);
+            blit_side_by_side_rgb(
+                &scratch.left_buf,
+                left_w,
+                &scratch.right_buf,
+                right_w,
+                out_h,
+                scratch.primary.bg,
+                out_rgb,
+            );
+            return;
+        }
+
+        Self::rasterize_single_view(
+            assembly,
+            cfg,
+            player_assets,
+            view,
+            time_s,
+            bounds,
+            tp_bounds,
+            yaw_override,
+            out_w,
+            out_h,
+            &mut scratch.primary,
+        );
+        scratch.primary.downsample_rgb(out_rgb);
+    }
+
+    /// Renders any `WeaponView` (including `FirstPerson`, `Ads`, `ThirdPerson`, and `Fp3p`) to RGBA32.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_view_rgba(
+        assembly: &WeaponAssembly,
+        cfg: &WeaponRenderConfig<'_>,
+        player_assets: &PlayerRenderAssets,
+        view: WeaponView,
+        time_s: f64,
+        bounds: Aabb,
+        tp_bounds: Aabb,
+        yaw_override: Option<f64>,
+        out_w: u32,
+        out_h: u32,
+        scratch: &mut ViewScratch,
+        out_rgba: &mut Vec<u8>,
+    ) {
+        if view == WeaponView::Fp3p {
+            let left_w = out_w / 2;
+            let right_w = out_w.saturating_sub(left_w);
+            let mut fp_cfg = cfg.clone();
+            fp_cfg.hands = true;
+            Self::rasterize_single_view(
+                assembly,
+                &fp_cfg,
+                player_assets,
+                WeaponView::FirstPerson,
+                time_s,
+                bounds,
+                tp_bounds,
+                None,
+                left_w,
+                out_h,
+                &mut scratch.primary,
+            );
+            scratch.primary.downsample_rgba(&mut scratch.left_buf);
+
+            Self::rasterize_single_view(
+                assembly,
+                cfg,
+                player_assets,
+                WeaponView::ThirdPerson,
+                time_s,
+                bounds,
+                tp_bounds,
+                yaw_override,
+                right_w,
+                out_h,
+                scratch.secondary.as_mut().unwrap_or(&mut scratch.primary),
+            );
+            let right_scratch = scratch.secondary.as_ref().unwrap_or(&scratch.primary);
+            right_scratch.downsample_rgba(&mut scratch.right_buf);
+            blit_side_by_side_rgba(
+                &scratch.left_buf,
+                left_w,
+                &scratch.right_buf,
+                right_w,
+                out_h,
+                scratch.primary.bg,
+                out_rgba,
+            );
+            return;
+        }
+
+        Self::rasterize_single_view(
+            assembly,
+            cfg,
+            player_assets,
+            view,
+            time_s,
+            bounds,
+            tp_bounds,
+            yaw_override,
+            out_w,
+            out_h,
+            &mut scratch.primary,
+        );
+        scratch.primary.downsample_rgba(out_rgba);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rasterize_single_view(
+        assembly: &WeaponAssembly,
+        cfg: &WeaponRenderConfig<'_>,
+        player_assets: &PlayerRenderAssets,
+        view: WeaponView,
+        time_s: f64,
+        bounds: Aabb,
+        tp_bounds: Aabb,
+        yaw_override: Option<f64>,
+        out_w: u32,
+        out_h: u32,
+        scratch: &mut FrameScratch,
+    ) {
+        if view == WeaponView::ThirdPerson {
+            Self::rasterize_third_person(
+                assembly,
+                cfg,
+                player_assets,
+                time_s,
+                tp_bounds,
+                yaw_override,
+                out_w,
+                out_h,
+                scratch,
+            );
+            return;
+        }
+
+        scratch.clear();
+        cfg.evaluate_weapon_pose(&assembly.model, time_s, &mut scratch.pose);
+
+        let cam = match view {
+            WeaponView::FirstPerson => {
+                let fov = cfg.fov.unwrap_or(70.0);
+                if let Some(basis) = assembly
+                    .model
+                    .first_person_camera(&scratch.pose, false)
+                    .or_else(|| assembly.model.first_person_camera(&scratch.pose, true))
+                {
+                    StudioCam::from_basis(
+                        basis.eye,
+                        basis.right,
+                        basis.up,
+                        basis.forward,
+                        fov,
+                        out_w,
+                        out_h,
+                    )
+                } else {
+                    StudioCam::from_bounds(bounds, 180.0, 0.0, fov, out_w, out_h, 0.10)
+                }
+            }
+            WeaponView::Ads => {
+                if let Some(basis) = assembly.model.first_person_camera(&scratch.pose, true) {
+                    let fov = cfg.fov.unwrap_or(70.0);
+                    StudioCam::from_basis(
+                        basis.eye,
+                        basis.right,
+                        basis.up,
+                        basis.forward,
+                        fov,
+                        out_w,
+                        out_h,
+                    )
+                } else {
+                    let (yaw, pitch, default_fov, _) = view.angles_fov_label();
+                    StudioCam::from_bounds(
+                        bounds,
+                        yaw_override.unwrap_or(yaw),
+                        pitch,
+                        cfg.fov.unwrap_or(default_fov),
+                        out_w,
+                        out_h,
+                        0.10,
+                    )
+                }
+            }
+            other => {
+                let (yaw, pitch, default_fov, _) = other.angles_fov_label();
+                StudioCam::from_bounds(
+                    bounds,
+                    yaw_override.unwrap_or(yaw),
+                    pitch,
+                    cfg.fov.unwrap_or(default_fov),
+                    out_w,
+                    out_h,
+                    0.10,
+                )
+            }
+        };
+
+        let lights = StudioLights::for_camera(&cam);
+        Self::rasterize_weapon_with_root(assembly, &Affine3x4::IDENTITY, &cam, &lights, scratch);
+
+        if cfg.hands {
+            if let Some((rmat, true)) = assembly
+                .model
+                .mount_transform(&scratch.pose, "righthand_pos")
+            {
+                Self::rasterize_bone_quads(
+                    &player_assets.rig.fp_right_arm,
+                    &rmat,
+                    &player_assets.skin,
+                    &cam,
+                    &lights,
+                    scratch,
+                );
+            }
+            if let Some((lmat, true)) = assembly
+                .model
+                .mount_transform(&scratch.pose, "lefthand_pos")
+            {
+                Self::rasterize_bone_quads(
+                    &player_assets.rig.fp_left_arm,
+                    &lmat,
+                    &player_assets.skin,
+                    &cam,
+                    &lights,
+                    scratch,
+                );
+            }
+        }
+
+        Self::flush_translucent(scratch);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rasterize_third_person(
+        assembly: &WeaponAssembly,
+        cfg: &WeaponRenderConfig<'_>,
+        player_assets: &PlayerRenderAssets,
+        time_s: f64,
+        tp_bounds: Aabb,
+        yaw_override: Option<f64>,
+        out_w: u32,
+        out_h: u32,
+        scratch: &mut FrameScratch,
+    ) {
+        scratch.clear();
+        let (default_yaw, pitch, default_fov, _) = WeaponView::ThirdPerson.angles_fov_label();
+        let cam = StudioCam::from_bounds(
+            tp_bounds,
+            yaw_override.unwrap_or(default_yaw),
+            pitch,
+            cfg.fov.unwrap_or(default_fov),
+            out_w,
+            out_h,
+            0.14,
+        );
+        let lights = StudioLights::for_camera(&cam);
+
+        let player_pose = evaluate_player_pose(cfg.player_clip, cfg.player_lower_clip, time_s);
+        for (quads, mat) in player_assets.rig.posed_parts(&player_pose) {
+            Self::rasterize_bone_quads(quads, &mat, &player_assets.skin, &cam, &lights, scratch);
+        }
+
+        cfg.evaluate_weapon_pose_3p(&assembly.model, time_s, &mut scratch.pose);
+        let weapon_root =
+            thirdperson_weapon_root(&assembly.model, &scratch.pose, &player_pose, cfg.tp_scale);
+        Self::rasterize_weapon_with_root(assembly, &weapon_root, &cam, &lights, scratch);
+
+        Self::flush_translucent(scratch);
+    }
+
     fn rasterize_assembly(
         assembly: &WeaponAssembly,
         clip: Option<&BedrockClip>,
@@ -989,13 +1547,23 @@ impl MeshRenderer {
         assembly
             .model
             .evaluate_pose(clip, time_s, &mut scratch.pose);
+        Self::rasterize_weapon_with_root(assembly, &Affine3x4::IDENTITY, cam, &lights, scratch);
+        Self::flush_translucent(scratch);
+    }
 
+    fn rasterize_weapon_with_root(
+        assembly: &WeaponAssembly,
+        root: &Affine3x4,
+        cam: &StudioCam,
+        lights: &StudioLights,
+        scratch: &mut FrameScratch,
+    ) {
         for (bone_idx, bone) in assembly.model.bones.iter().enumerate() {
             if !scratch.pose.visible[bone_idx] || bone.quads.is_empty() {
                 continue;
             }
-            let mat = scratch.pose.world_mats[bone_idx];
-            Self::rasterize_bone_quads(&bone.quads, &mat, &assembly.texture, cam, &lights, scratch);
+            let mat = root.mul(&scratch.pose.world_mats[bone_idx]);
+            Self::rasterize_bone_quads(&bone.quads, &mat, &assembly.texture, cam, lights, scratch);
         }
 
         for att in &assembly.attachments {
@@ -1008,7 +1576,8 @@ impl MeshRenderer {
                 continue;
             }
             att.model.evaluate_pose(None, 0.0, &mut scratch.att_pose);
-            let att_root = mount_mat
+            let att_root = root
+                .mul(&mount_mat)
                 .mul(&Affine3x4::scale(att.scale, att.scale, att.scale))
                 .mul(&Affine3x4::translation(
                     -att.anchor[0],
@@ -1020,10 +1589,12 @@ impl MeshRenderer {
                     continue;
                 }
                 let mat = att_root.mul(&scratch.att_pose.world_mats[bone_idx]);
-                Self::rasterize_bone_quads(&bone.quads, &mat, &att.texture, cam, &lights, scratch);
+                Self::rasterize_bone_quads(&bone.quads, &mat, &att.texture, cam, lights, scratch);
             }
         }
+    }
 
+    fn flush_translucent(scratch: &mut FrameScratch) {
         if !scratch.translucent.is_empty() {
             scratch
                 .translucent
@@ -1459,7 +2030,26 @@ pub fn render_weapon_contact_sheet(
     ssaa: u32,
     bg: BgMode,
 ) -> (u32, u32, Vec<u8>, bool) {
-    let bounds = assembly.bounds_at(clip, time_s);
+    let cfg = WeaponRenderConfig {
+        overlay_clip: clip,
+        ..WeaponRenderConfig::default()
+    };
+    render_weapon_contact_sheet_with_config(assembly, &cfg, time_s, tile_w, tile_h, ssaa, bg)
+}
+
+/// Renders a 6-view weapon contact sheet with blended animation and optional hand/player config.
+pub fn render_weapon_contact_sheet_with_config(
+    assembly: &WeaponAssembly,
+    cfg: &WeaponRenderConfig<'_>,
+    time_s: f64,
+    tile_w: u32,
+    tile_h: u32,
+    ssaa: u32,
+    bg: BgMode,
+) -> (u32, u32, Vec<u8>, bool) {
+    let bounds = assembly.bounds_at_config(cfg, time_s);
+    let player_assets = PlayerRenderAssets::from_skin(cfg.skin.clone());
+    let tp_bounds = assembly.thirdperson_bounds(cfg, &player_assets.rig, 0.0);
     let views = [
         WeaponView::Left,
         WeaponView::Right,
@@ -1472,32 +2062,34 @@ pub fn render_weapon_contact_sheet(
     let tiles: Vec<(&str, Vec<u8>)> = views
         .par_iter()
         .map(|&v| {
-            let (yaw, pitch, fov, label) = v.angles_fov_label();
-            let mut scratch = FrameScratch::new(tile_w, tile_h, ssaa, bg);
+            let (_, _, _, label) = v.angles_fov_label();
+            let mut scratch = ViewScratch::new(tile_w, tile_h, ssaa, bg, v);
             let mut buf = Vec::new();
             if is_rgba {
-                MeshRenderer::render_frame_rgba(
+                MeshRenderer::render_view_rgba(
                     assembly,
-                    clip,
+                    cfg,
+                    &player_assets,
+                    v,
                     time_s,
                     bounds,
-                    yaw,
-                    pitch,
-                    fov,
+                    tp_bounds,
+                    None,
                     tile_w,
                     tile_h,
                     &mut scratch,
                     &mut buf,
                 );
             } else {
-                MeshRenderer::render_frame_rgb(
+                MeshRenderer::render_view_rgb(
                     assembly,
-                    clip,
+                    cfg,
+                    &player_assets,
+                    v,
                     time_s,
                     bounds,
-                    yaw,
-                    pitch,
-                    fov,
+                    tp_bounds,
+                    None,
                     tile_w,
                     tile_h,
                     &mut scratch,
@@ -1533,45 +2125,72 @@ pub fn render_weapon_filmstrip(
     ssaa: u32,
     bg: BgMode,
 ) -> (u32, u32, Vec<u8>, bool) {
+    let cfg = WeaponRenderConfig {
+        overlay_clip: Some(clip),
+        ..WeaponRenderConfig::default()
+    };
+    render_weapon_filmstrip_with_config(assembly, &cfg, count, view, tile_w, tile_h, ssaa, bg)
+}
+
+/// Renders an N-frame filmstrip of weapon/player animations across any `WeaponView`.
+#[allow(clippy::too_many_arguments)]
+pub fn render_weapon_filmstrip_with_config(
+    assembly: &WeaponAssembly,
+    cfg: &WeaponRenderConfig<'_>,
+    count: usize,
+    view: WeaponView,
+    tile_w: u32,
+    tile_h: u32,
+    ssaa: u32,
+    bg: BgMode,
+) -> (u32, u32, Vec<u8>, bool) {
     let n = count.clamp(1, 64);
-    let bounds = assembly.animation_bounds(Some(clip));
-    let (yaw, pitch, fov, _) = view.angles_fov_label();
+    let duration = cfg.effective_duration();
+    let bounds = assembly.animation_bounds_with_config(cfg);
+    let player_assets = PlayerRenderAssets::from_skin(cfg.skin.clone());
+    let tp_bounds = if matches!(view, WeaponView::ThirdPerson | WeaponView::Fp3p) {
+        assembly.thirdperson_bounds(cfg, &player_assets.rig, duration)
+    } else {
+        bounds
+    };
     let is_rgba = bg == BgMode::Transparent;
 
     let tiles: Vec<(String, Vec<u8>)> = (0..n)
         .into_par_iter()
         .map_init(
-            || FrameScratch::new(tile_w, tile_h, ssaa, bg),
+            || ViewScratch::new(tile_w, tile_h, ssaa, bg, view),
             |scratch, i| {
-                let t = if n <= 1 || clip.length <= 1e-6 {
+                let t = if n <= 1 || duration <= 1e-6 {
                     0.0
                 } else {
-                    clip.length * (i as f64) / ((n - 1) as f64)
+                    duration * (i as f64) / ((n - 1) as f64)
                 };
                 let mut buf = Vec::new();
                 if is_rgba {
-                    MeshRenderer::render_frame_rgba(
+                    MeshRenderer::render_view_rgba(
                         assembly,
-                        Some(clip),
+                        cfg,
+                        &player_assets,
+                        view,
                         t,
                         bounds,
-                        yaw,
-                        pitch,
-                        fov,
+                        tp_bounds,
+                        None,
                         tile_w,
                         tile_h,
                         scratch,
                         &mut buf,
                     );
                 } else {
-                    MeshRenderer::render_frame_rgb(
+                    MeshRenderer::render_view_rgb(
                         assembly,
-                        Some(clip),
+                        cfg,
+                        &player_assets,
+                        view,
                         t,
                         bounds,
-                        yaw,
-                        pitch,
-                        fov,
+                        tp_bounds,
+                        None,
                         tile_w,
                         tile_h,
                         scratch,
@@ -1583,7 +2202,9 @@ pub fn render_weapon_filmstrip(
         )
         .collect();
 
-    let cols = if n <= 4 {
+    let cols = if view == WeaponView::Fp3p {
+        if n <= 2 { n as u32 } else { 2 }
+    } else if n <= 4 {
         n as u32
     } else if n <= 12 {
         4
@@ -1619,15 +2240,54 @@ pub fn render_weapon_video(
     bg: BgMode,
     out_path: &Path,
 ) -> Result<BenchMetrics, String> {
+    let cfg = WeaponRenderConfig {
+        overlay_clip: clip,
+        ..WeaponRenderConfig::default()
+    };
+    render_weapon_video_with_config(
+        assembly,
+        &cfg,
+        turntable_secs,
+        view,
+        width,
+        height,
+        fps,
+        ssaa,
+        bg,
+        out_path,
+    )
+}
+
+/// Renders an animated weapon/player video (24-60 fps MP4/WebM/RAW) for any `WeaponView`.
+#[allow(clippy::too_many_arguments)]
+pub fn render_weapon_video_with_config(
+    assembly: &WeaponAssembly,
+    cfg: &WeaponRenderConfig<'_>,
+    turntable_secs: Option<f64>,
+    view: WeaponView,
+    width: u32,
+    height: u32,
+    fps: u32,
+    ssaa: u32,
+    bg: BgMode,
+    out_path: &Path,
+) -> Result<BenchMetrics, String> {
     let t0 = Instant::now();
-    let duration = match (turntable_secs, clip) {
-        (Some(secs), _) => secs.max(1.0 / f64::from(fps)),
-        (None, Some(c)) => c.length.max(1.0 / f64::from(fps)),
-        (None, None) => return Err("animation clip or --turntable duration is required".into()),
+    let clip_duration = cfg.effective_duration();
+    let duration = match turntable_secs {
+        Some(secs) => secs.max(1.0 / f64::from(fps)),
+        None if cfg.has_any_clip() => clip_duration.max(1.0 / f64::from(fps)),
+        None => return Err("animation clip or --turntable duration is required".into()),
     };
     let total_frames = ((duration * f64::from(fps)).round() as usize).max(1);
-    let bounds = assembly.animation_bounds(clip);
-    let (base_yaw, base_pitch, fov, _) = view.angles_fov_label();
+    let bounds = assembly.animation_bounds_with_config(cfg);
+    let player_assets = PlayerRenderAssets::from_skin(cfg.skin.clone());
+    let tp_bounds = if matches!(view, WeaponView::ThirdPerson | WeaponView::Fp3p) {
+        assembly.thirdperson_bounds(cfg, &player_assets.rig, duration)
+    } else {
+        bounds
+    };
+    let (base_yaw, _, _, _) = view.angles_fov_label();
 
     let mut sink = VideoSink::open(out_path, width, height, fps)?;
     let mut start = 0usize;
@@ -1636,30 +2296,31 @@ pub fn render_weapon_video(
         let chunk: Vec<Vec<u8>> = (start..end)
             .into_par_iter()
             .map_init(
-                || FrameScratch::new(width, height, ssaa, bg),
+                || ViewScratch::new(width, height, ssaa, bg, view),
                 |scratch, frame_idx| {
                     let frac = (frame_idx as f64) / (total_frames as f64);
-                    let time_s = match clip {
-                        Some(c) if c.length > 1e-6 => {
-                            if turntable_secs.is_some() {
-                                (frame_idx as f64 / f64::from(fps)) % c.length
-                            } else if total_frames > 1 {
-                                c.length * (frame_idx as f64) / ((total_frames - 1) as f64)
-                            } else {
-                                0.0
-                            }
-                        }
-                        _ => 0.0,
-                    };
-                    let yaw = if turntable_secs.is_some() {
-                        base_yaw + 360.0 * frac
+                    let time_s = if turntable_secs.is_some() {
+                        frame_idx as f64 / f64::from(fps)
+                    } else if total_frames > 1 {
+                        duration * (frame_idx as f64) / ((total_frames - 1) as f64)
                     } else {
-                        base_yaw
+                        0.0
                     };
+                    let yaw_override = turntable_secs.map(|_| base_yaw + 360.0 * frac);
                     let mut rgb = Vec::new();
-                    MeshRenderer::render_frame_rgb(
-                        assembly, clip, time_s, bounds, yaw, base_pitch, fov, width, height,
-                        scratch, &mut rgb,
+                    MeshRenderer::render_view_rgb(
+                        assembly,
+                        cfg,
+                        &player_assets,
+                        view,
+                        time_s,
+                        bounds,
+                        tp_bounds,
+                        yaw_override,
+                        width,
+                        height,
+                        scratch,
+                        &mut rgb,
                     );
                     rgb
                 },
@@ -1692,6 +2353,111 @@ pub fn render_weapon_video(
         effective_fps,
         peak_rss_kb: peak_rss_kb(),
     })
+}
+
+/// Reusable per-thread raster scratch covering both single-pane and side-by-side `fp+3p` views.
+pub struct ViewScratch {
+    primary: FrameScratch,
+    secondary: Option<FrameScratch>,
+    left_buf: Vec<u8>,
+    right_buf: Vec<u8>,
+}
+
+impl ViewScratch {
+    /// Allocates rasterization buffers sized for `view`.
+    pub fn new(out_w: u32, out_h: u32, ssaa: u32, bg: BgMode, view: WeaponView) -> Self {
+        if view == WeaponView::Fp3p {
+            let left_w = out_w / 2;
+            let right_w = out_w.saturating_sub(left_w);
+            Self {
+                primary: FrameScratch::new(left_w.max(1), out_h, ssaa, bg),
+                secondary: Some(FrameScratch::new(right_w.max(1), out_h, ssaa, bg)),
+                left_buf: Vec::new(),
+                right_buf: Vec::new(),
+            }
+        } else {
+            Self {
+                primary: FrameScratch::new(out_w, out_h, ssaa, bg),
+                secondary: None,
+                left_buf: Vec::new(),
+                right_buf: Vec::new(),
+            }
+        }
+    }
+}
+
+fn blit_side_by_side_rgb(
+    left: &[u8],
+    left_w: u32,
+    right: &[u8],
+    right_w: u32,
+    height: u32,
+    bg: BgMode,
+    out: &mut Vec<u8>,
+) {
+    let total_w = (left_w + right_w) as usize;
+    let lw = left_w as usize;
+    let rw = right_w as usize;
+    let h = height as usize;
+    out.clear();
+    out.resize(total_w * h * 3, 0);
+    for y in 0..h {
+        let dst_row = y * total_w * 3;
+        let l_src = y * lw * 3;
+        let r_src = y * rw * 3;
+        out[dst_row..dst_row + lw * 3].copy_from_slice(&left[l_src..l_src + lw * 3]);
+        out[dst_row + lw * 3..dst_row + total_w * 3].copy_from_slice(&right[r_src..r_src + rw * 3]);
+    }
+    if lw >= 2 && rw >= 2 {
+        let div = if bg == BgMode::Light {
+            [168u8, 176, 188]
+        } else {
+            [18u8, 22, 30]
+        };
+        for y in 0..h {
+            for x in [lw - 1, lw] {
+                let idx = (y * total_w + x) * 3;
+                out[idx..idx + 3].copy_from_slice(&div);
+            }
+        }
+    }
+}
+
+fn blit_side_by_side_rgba(
+    left: &[u8],
+    left_w: u32,
+    right: &[u8],
+    right_w: u32,
+    height: u32,
+    bg: BgMode,
+    out: &mut Vec<u8>,
+) {
+    let total_w = (left_w + right_w) as usize;
+    let lw = left_w as usize;
+    let rw = right_w as usize;
+    let h = height as usize;
+    out.clear();
+    out.resize(total_w * h * 4, 0);
+    for y in 0..h {
+        let dst_row = y * total_w * 4;
+        let l_src = y * lw * 4;
+        let r_src = y * rw * 4;
+        out[dst_row..dst_row + lw * 4].copy_from_slice(&left[l_src..l_src + lw * 4]);
+        out[dst_row + lw * 4..dst_row + total_w * 4].copy_from_slice(&right[r_src..r_src + rw * 4]);
+    }
+    if lw >= 2 && rw >= 2 && bg != BgMode::Transparent {
+        let div = if bg == BgMode::Light {
+            [168u8, 176, 188, 255]
+        } else {
+            [18u8, 22, 30, 255]
+        };
+        for y in 0..h {
+            for x in [lw - 1, lw] {
+                let idx = (y * total_w + x) * 4;
+                out[idx..idx + 4].copy_from_slice(&div);
+            }
+        }
+    }
 }
 
 pub enum VideoSink {

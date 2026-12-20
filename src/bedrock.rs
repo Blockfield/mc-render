@@ -47,6 +47,15 @@ pub struct BedrockModel {
     pub total_quads: usize,
 }
 
+/// Evaluated first-person camera frame in world coordinates.
+#[derive(Debug, Clone, Copy)]
+pub struct FirstPersonCameraBasis {
+    pub eye: [f64; 3],
+    pub right: [f64; 3],
+    pub up: [f64; 3],
+    pub forward: [f64; 3],
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct BedrockPose {
     pub world_mats: Vec<Affine3x4>,
@@ -306,20 +315,123 @@ impl BedrockModel {
 
     /// Evaluates hierarchical bone world matrices at `time_s`, reusing buffers in `out`.
     pub fn evaluate_pose(&self, clip: Option<&BedrockClip>, time_s: f64, out: &mut BedrockPose) {
+        self.evaluate_pose_blended(clip, time_s, None, 0.0, false, out);
+    }
+
+    /// Evaluates hierarchical bone world matrices with optional base and overlay clips.
+    ///
+    /// When `additive` is true, overlay position and rotation deltas are added onto the base track
+    /// and overlay scales are multiplied, matching TaCZ blending track semantics.
+    pub fn evaluate_pose_blended(
+        &self,
+        base_clip: Option<&BedrockClip>,
+        base_time_s: f64,
+        overlay_clip: Option<&BedrockClip>,
+        overlay_time_s: f64,
+        additive: bool,
+        out: &mut BedrockPose,
+    ) {
+        self.evaluate_pose_internal(
+            base_clip,
+            base_time_s,
+            overlay_clip,
+            overlay_time_s,
+            additive,
+            false,
+            out,
+        );
+    }
+
+    /// Evaluates bone matrices for 3rd-person rendering, keeping the weapon root anchored to the
+    /// player's hand while animating mechanical sub-parts such as magazines, barrels, and bolts.
+    pub fn evaluate_pose_third_person(
+        &self,
+        base_clip: Option<&BedrockClip>,
+        base_time_s: f64,
+        overlay_clip: Option<&BedrockClip>,
+        overlay_time_s: f64,
+        additive: bool,
+        out: &mut BedrockPose,
+    ) {
+        self.evaluate_pose_internal(
+            base_clip,
+            base_time_s,
+            overlay_clip,
+            overlay_time_s,
+            additive,
+            true,
+            out,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_pose_internal(
+        &self,
+        base_clip: Option<&BedrockClip>,
+        base_time_s: f64,
+        overlay_clip: Option<&BedrockClip>,
+        overlay_time_s: f64,
+        additive: bool,
+        lock_root_for_third_person: bool,
+        out: &mut BedrockPose,
+    ) {
         out.world_mats.resize(self.bones.len(), Affine3x4::IDENTITY);
         out.visible.resize(self.bones.len(), true);
 
+        let base_t = base_clip.map_or(base_time_s, |c| sample_clip_time(c, base_time_s));
+        let overlay_t =
+            overlay_clip.map_or(overlay_time_s, |c| sample_clip_time(c, overlay_time_s));
+
         for (i, bone) in self.bones.iter().enumerate() {
-            let b_anim = clip.and_then(|c| c.bones.get(&bone.name));
-            let pos_px = b_anim
+            let skip_anim = lock_root_for_third_person && is_fp_only_bone(&bone.name);
+            let base_anim = if skip_anim {
+                None
+            } else {
+                base_clip.and_then(|c| c.bones.get(&bone.name))
+            };
+            let mut pos_px = base_anim
                 .and_then(|a| a.position.as_ref())
-                .map_or([0.0, 0.0, 0.0], |ch| ch.sample(time_s, [0.0, 0.0, 0.0]));
-            let rot_delta = b_anim
+                .map_or([0.0, 0.0, 0.0], |ch| ch.sample(base_t, [0.0, 0.0, 0.0]));
+            let mut rot_delta = base_anim
                 .and_then(|a| a.rotation.as_ref())
-                .map_or([0.0, 0.0, 0.0], |ch| ch.sample(time_s, [0.0, 0.0, 0.0]));
-            let scale = b_anim
+                .map_or([0.0, 0.0, 0.0], |ch| ch.sample(base_t, [0.0, 0.0, 0.0]));
+            let mut scale = base_anim
                 .and_then(|a| a.scale.as_ref())
-                .map_or([1.0, 1.0, 1.0], |ch| ch.sample(time_s, [1.0, 1.0, 1.0]));
+                .map_or([1.0, 1.0, 1.0], |ch| ch.sample(base_t, [1.0, 1.0, 1.0]));
+
+            if !skip_anim && let Some(ov_anim) = overlay_clip.and_then(|c| c.bones.get(&bone.name))
+            {
+                if let Some(ch) = ov_anim.position.as_ref() {
+                    let v = ch.sample(overlay_t, [0.0, 0.0, 0.0]);
+                    if additive {
+                        pos_px[0] += v[0];
+                        pos_px[1] += v[1];
+                        pos_px[2] += v[2];
+                    } else {
+                        pos_px = v;
+                    }
+                }
+                if let Some(ch) = ov_anim.rotation.as_ref() {
+                    let v = ch.sample(overlay_t, [0.0, 0.0, 0.0]);
+                    if additive {
+                        rot_delta[0] += v[0];
+                        rot_delta[1] += v[1];
+                        rot_delta[2] += v[2];
+                    } else {
+                        rot_delta = v;
+                    }
+                }
+                if let Some(ch) = ov_anim.scale.as_ref() {
+                    let v = ch.sample(overlay_t, [1.0, 1.0, 1.0]);
+                    if additive {
+                        scale[0] *= v[0];
+                        scale[1] *= v[1];
+                        scale[2] *= v[2];
+                    } else {
+                        scale = v;
+                    }
+                }
+            }
 
             let scale_visible =
                 scale[0].abs() > 1e-6 && scale[1].abs() > 1e-6 && scale[2].abs() > 1e-6;
@@ -351,6 +463,42 @@ impl BedrockModel {
                 out.visible[i] = scale_visible;
             }
         }
+    }
+
+    /// Evaluates the first-person camera basis from `idle_view` or `iron_view` with optional `camera` bone shake.
+    pub fn first_person_camera(
+        &self,
+        pose: &BedrockPose,
+        ads: bool,
+    ) -> Option<FirstPersonCameraBasis> {
+        let view_bone = if ads { "iron_view" } else { "idle_view" };
+        let &view_idx = self.bone_index.get(view_bone)?;
+        let view_mat = pose.world_mats.get(view_idx)?;
+        let pivot = self.bones[view_idx].pivot;
+        let (ex, ey, ez) = view_mat.apply_point(pivot[0], pivot[1], pivot[2]);
+        let view_lin = view_mat.linear_mat3().0;
+        let combined = if let Some(&cam_idx) = self.bone_index.get("camera")
+            && let Some(cam_mat) = pose.world_mats.get(cam_idx)
+        {
+            mul_mat3(&cam_mat.linear_mat3().0, &view_lin)
+        } else {
+            view_lin
+        };
+        let right = normalize3([combined[0], combined[3], combined[6]]);
+        let up = normalize3([combined[1], combined[4], combined[7]]);
+        let forward = normalize3([-combined[2], -combined[5], -combined[8]]);
+        Some(FirstPersonCameraBasis {
+            eye: [ex, ey, ez],
+            right,
+            up,
+            forward,
+        })
+    }
+
+    /// Evaluates the world transform of the `thirdperson_hand` bone if present.
+    pub fn thirdperson_hand_transform(&self, pose: &BedrockPose) -> Option<Affine3x4> {
+        self.mount_transform(pose, "thirdperson_hand")
+            .map(|(mat, _)| mat)
     }
 
     /// Evaluates the world transform of a locator or bone mount target at the given pose.
@@ -548,6 +696,59 @@ pub fn bedrock_euler(rx_deg: f64, ry_deg: f64, rz_deg: f64) -> Affine3x4 {
     let ry = Affine3x4::from_axis_angle(0.0, 1.0, 0.0, (-ry_deg).to_radians());
     let rz = Affine3x4::from_axis_angle(0.0, 0.0, 1.0, rz_deg.to_radians());
     rz.mul(&ry).mul(&rx)
+}
+
+/// Maps `time_s` into the clip's valid playback range, wrapping when looped and clamping otherwise.
+pub fn sample_clip_time(clip: &BedrockClip, time_s: f64) -> f64 {
+    if clip.length <= 1e-6 {
+        0.0
+    } else if clip.looped {
+        time_s.rem_euclid(clip.length)
+    } else {
+        time_s.clamp(0.0, clip.length)
+    }
+}
+
+/// Returns whether a TaCZ animation clip runs on an additive blending track by default.
+pub fn is_default_additive_clip(clip_name: &str) -> bool {
+    let lower = clip_name.to_ascii_lowercase();
+    lower == "idle" || lower == "shoot" || lower.starts_with("run") || lower.starts_with("walk_")
+}
+
+fn is_fp_only_bone(name: &str) -> bool {
+    matches!(
+        name,
+        "root"
+            | "gun"
+            | "camera"
+            | "idle_view"
+            | "iron_view"
+            | "righthand"
+            | "righthand_pos"
+            | "lefthand"
+            | "lefthand_pos"
+            | "r"
+            | "l"
+    )
+}
+
+fn mul_mat3(a: &[f64; 9], b: &[f64; 9]) -> [f64; 9] {
+    let mut out = [0.0; 9];
+    for r in 0..3 {
+        for c in 0..3 {
+            out[r * 3 + c] = a[r * 3] * b[c] + a[r * 3 + 1] * b[3 + c] + a[r * 3 + 2] * b[6 + c];
+        }
+    }
+    out
+}
+
+fn normalize3(v: [f64; 3]) -> [f64; 3] {
+    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if len < 1e-12 {
+        [0.0, 1.0, 0.0]
+    } else {
+        [v[0] / len, v[1] / len, v[2] / len]
+    }
 }
 
 fn topological_bone_order(bones: &[RawBone]) -> Vec<usize> {

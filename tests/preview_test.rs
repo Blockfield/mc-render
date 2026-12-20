@@ -6,13 +6,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use mc_render::assets::{AssetPack, Mips, TexImage, Texel, decode_png};
-use mc_render::bedrock::{BedrockAnimationSet, BedrockModel, BedrockPose};
+use mc_render::bedrock::{
+    BedrockAnimationSet, BedrockModel, BedrockPose, is_default_additive_clip,
+};
 use mc_render::math::Affine3x4;
+use mc_render::player::{PlayerAnimationSet, PlayerRig, default_steve_skin, evaluate_player_pose};
 use mc_render::preview::{
-    BgMode, FrameScratch, MeshRenderer, SceneBlueprint, WeaponAssembly, WeaponAttachment,
-    WeaponView, build_block_preview_scene, build_scene_blueprint, encode_rgb_png,
-    render_scene_contact_sheet, render_weapon_contact_sheet, render_weapon_filmstrip,
-    render_weapon_video,
+    BgMode, FrameScratch, MeshRenderer, PlayerRenderAssets, SceneBlueprint, ViewScratch,
+    WeaponAssembly, WeaponAttachment, WeaponRenderConfig, WeaponView, build_block_preview_scene,
+    build_scene_blueprint, encode_rgb_png, render_scene_contact_sheet, render_weapon_contact_sheet,
+    render_weapon_filmstrip, render_weapon_video,
 };
 use mc_render::renderer::{Backdrop, Camera, render_rgb_with_backdrop};
 use mc_render::sky::Environment;
@@ -944,4 +947,399 @@ fn cli_attach_on_bone_and_turntable_raw_frames() {
         green_scope_px > 50,
         "expected visible green scope mounted on bone, got {green_scope_px}"
     );
+}
+
+#[test]
+fn additive_blending_composes_base_and_overlay_tracks() {
+    let geo = br#"{
+        "format_version": "1.12.0",
+        "minecraft:geometry": [{
+            "description": {"identifier": "geometry.blend_test", "texture_width": 16, "texture_height": 16},
+            "bones": [
+                {"name": "root", "pivot": [0, 0, 0]},
+                {"name": "righthand", "parent": "root", "pivot": [0, 0, 0]},
+                {"name": "gun", "parent": "root", "pivot": [0, 0, 0], "cubes": [{"origin": [-1, -1, -4], "size": [2, 2, 8], "uv": [0, 0]}]}
+            ]
+        }]
+    }"#;
+    let anim = br#"{
+        "format_version": "1.8.0",
+        "animations": {
+            "static_idle": {
+                "animation_length": 0.04,
+                "loop": true,
+                "bones": {
+                    "righthand": {"position": [4, 2, 0], "rotation": [10, 0, 0]},
+                    "gun": {"position": [0, 4, 0], "scale": [2, 2, 2]}
+                }
+            },
+            "idle": {
+                "animation_length": 1.0,
+                "loop": true,
+                "bones": {
+                    "gun": {"position": {"0.0": [0, 4, 0], "1.0": [0, 4, 0]}, "scale": [0.5, 0.5, 0.5]}
+                }
+            }
+        }
+    }"#;
+
+    let model = BedrockModel::parse(geo, None).unwrap();
+    let set = BedrockAnimationSet::parse(anim).unwrap();
+    let base = set.clips.get("static_idle").unwrap();
+    let overlay = set.clips.get("idle").unwrap();
+
+    assert!(is_default_additive_clip("idle"));
+    assert!(is_default_additive_clip("shoot"));
+    assert!(is_default_additive_clip("run_start"));
+    assert!(is_default_additive_clip("walk_forward"));
+    assert!(!is_default_additive_clip("reload_empty"));
+
+    let mut pose_add = BedrockPose::default();
+    model.evaluate_pose_blended(Some(base), 0.5, Some(overlay), 0.5, true, &mut pose_add);
+    let gun_idx = model.bone_index["gun"];
+    let rh_idx = model.bone_index["righthand"];
+    let (_, gy, _) = pose_add.world_mats[gun_idx].apply_point(0.0, 0.0, 0.0);
+    assert!((gy - 0.5).abs() < 1e-6, "additive gun y={gy}");
+    assert!((pose_add.world_mats[gun_idx].0[0] - 1.0).abs() < 1e-6);
+    let (rx, ry, _) = pose_add.world_mats[rh_idx].apply_point(0.0, 0.0, 0.0);
+    assert!((rx - (-0.25)).abs() < 1e-6 && (ry - 0.125).abs() < 1e-6);
+
+    let mut pose_ovr = BedrockPose::default();
+    model.evaluate_pose_blended(Some(base), 0.5, Some(overlay), 0.5, false, &mut pose_ovr);
+    let (_, gy_ovr, _) = pose_ovr.world_mats[gun_idx].apply_point(0.0, 0.0, 0.0);
+    assert!((gy_ovr - 0.25).abs() < 1e-6, "override gun y={gy_ovr}");
+    assert!((pose_ovr.world_mats[gun_idx].0[0] - 0.5).abs() < 1e-6);
+}
+
+#[test]
+fn first_person_camera_hands_and_camera_shake() {
+    let geo = br#"{
+        "format_version": "1.12.0",
+        "minecraft:geometry": [{
+            "description": {"identifier": "geometry.fp_test", "texture_width": 16, "texture_height": 16},
+            "bones": [
+                {"name": "root", "pivot": [0, 0, 0]},
+                {"name": "gun", "parent": "root", "pivot": [0, 0, 0], "cubes": [{"origin": [-1.5, -1.5, -8], "size": [3, 3, 12], "uv": [0, 0]}]},
+                {"name": "righthand_pos", "parent": "root", "pivot": [6, -6, -4]},
+                {"name": "lefthand_pos", "parent": "root", "pivot": [-6, -6, -4]},
+                {"name": "idle_view", "pivot": [3, 2, 12]},
+                {"name": "iron_view", "pivot": [0, 2.5, 6]},
+                {"name": "camera", "pivot": [3, 2, 12]}
+            ]
+        }]
+    }"#;
+    let anim = br#"{
+        "format_version": "1.8.0",
+        "animations": {
+            "kick": {
+                "animation_length": 0.5,
+                "bones": {
+                    "camera": {"rotation": {"0.0": [0, 0, 0], "0.25": [-12, 0, 0], "0.5": [0, 0, 0]}}
+                }
+            }
+        }
+    }"#;
+
+    let model = BedrockModel::parse(geo, None).unwrap();
+    let anim_set = BedrockAnimationSet::parse(anim).unwrap();
+    let clip = anim_set.clips.get("kick").unwrap();
+    let mut pose0 = BedrockPose::default();
+    let mut pose_kick = BedrockPose::default();
+    model.evaluate_pose(Some(clip), 0.0, &mut pose0);
+    model.evaluate_pose(Some(clip), 0.25, &mut pose_kick);
+
+    let basis0 = model.first_person_camera(&pose0, false).unwrap();
+    assert!((basis0.eye[0] - (-3.0 / 16.0)).abs() < 1e-6);
+    assert!(basis0.forward[2] < -0.99);
+    let basis_kick = model.first_person_camera(&pose_kick, false).unwrap();
+    assert!(
+        basis_kick.forward[1] > 0.15,
+        "expected upward recoil camera pitch, got fwd={:?}",
+        basis_kick.forward
+    );
+    let ads_basis = model.first_person_camera(&pose0, true).unwrap();
+    assert!(ads_basis.eye[0].abs() < 1e-6);
+
+    let assembly = WeaponAssembly {
+        model,
+        texture: Arc::new(decode_png(&solid_png_bytes(16, 16, 70, 80, 90)).unwrap()),
+        attachments: Vec::new(),
+    };
+    let bounds = assembly.bounds_at(None, 0.0);
+    let player_assets = PlayerRenderAssets::from_skin(None);
+    let mut scratch = ViewScratch::new(160, 90, 1, BgMode::Dark, WeaponView::FirstPerson);
+
+    let cfg_no_hands = WeaponRenderConfig {
+        hands: false,
+        ..WeaponRenderConfig::default()
+    };
+    let mut rgb_no_hands = Vec::new();
+    MeshRenderer::render_view_rgb(
+        &assembly,
+        &cfg_no_hands,
+        &player_assets,
+        WeaponView::FirstPerson,
+        0.0,
+        bounds,
+        bounds,
+        None,
+        160,
+        90,
+        &mut scratch,
+        &mut rgb_no_hands,
+    );
+
+    let cfg_hands = WeaponRenderConfig {
+        hands: true,
+        ..WeaponRenderConfig::default()
+    };
+    let mut rgb_hands = Vec::new();
+    MeshRenderer::render_view_rgb(
+        &assembly,
+        &cfg_hands,
+        &player_assets,
+        WeaponView::FirstPerson,
+        0.0,
+        bounds,
+        bounds,
+        None,
+        160,
+        90,
+        &mut scratch,
+        &mut rgb_hands,
+    );
+
+    let diff_px = rgb_no_hands
+        .chunks_exact(3)
+        .zip(rgb_hands.chunks_exact(3))
+        .filter(|(a, b)| a != b)
+        .count();
+    assert!(
+        diff_px > 200,
+        "expected FP hands to draw visible pixels, diff={diff_px}"
+    );
+}
+
+#[test]
+fn player_animator_rig_easing_and_hand_mount() {
+    let pa_json = br#"{
+        "format_version": "1.8.0",
+        "animations": {
+            "hold_upper": {
+                "animation_length": 2.0,
+                "loop": true,
+                "bones": {
+                    "torso": {"rotation": {"0.0": {"post": [3, -20, 0], "lerp_mode": "INOUTSINE"}, "2.0": {"post": [3, -20, 0], "lerp_mode": "INOUTSINE"}}},
+                    "right_arm": {
+                        "rotation": {"0.0": {"post": [-108, -10, 6], "lerp_mode": "INOUTSINE"}, "1.0": {"post": [-90, 0, 0], "lerp_mode": "OUTQUAD"}},
+                        "position": {"0.0": {"post": [0, 1.2, -0.6], "lerp_mode": "INOUTSINE"}}
+                    },
+                    "leftArm": {"rotation": {"0.0": {"post": [-96, 36, -8], "lerp_mode": "step"}, "1.0": {"post": [-60, 10, 0], "lerp_mode": "catmullrom"}}}
+                }
+            },
+            "hold_lower": {
+                "animation_length": 2.0,
+                "loop": true,
+                "bones": {
+                    "rightLeg": {"rotation": {"0.0": {"post": [10, -12, 5], "lerp_mode": "INOUTSINE"}}},
+                    "left_leg": {"rotation": {"0.0": {"post": [-8, 8, -4], "lerp_mode": "INOUTSINE"}}}
+                }
+            }
+        }
+    }"#;
+
+    let set = PlayerAnimationSet::parse(pa_json).unwrap();
+    let hold = set.resolve_clip(Some("hold_upper")).unwrap().unwrap();
+    let lower = set.lower_fallback_for(Some(hold));
+    assert!(lower.is_some());
+
+    let pose = evaluate_player_pose(Some(hold), lower, 0.0);
+    let (wx, wy, wz) = pose.right_hand_item_mount.apply_point(0.0, 0.0, 0.0);
+    assert!(wx > 0.0 && wy > 1.5 && wz < -0.4, "wrist=({wx},{wy},{wz})");
+
+    let (mx, my, mz) = pose.right_hand_item_mount.apply_point(0.0, 0.0, -1.0);
+    assert!(
+        mz < wz && my > wy,
+        "RPG-7 forward points forward and up: ({mx},{my},{mz})"
+    );
+
+    let rig = PlayerRig::new(false);
+    let skin = default_steve_skin();
+    assert_eq!((skin.w, skin.h), (64, 64));
+    let bounds = rig.bounds(&pose);
+    assert!(bounds.max_y > 1.8 && bounds.min_y < 0.2);
+}
+
+#[test]
+fn cli_fp_3p_side_by_side_png_and_video() {
+    let bin = env!("CARGO_BIN_EXE_mc-render");
+    let tmp = TempDir::new("cli_fp3p");
+
+    let geo_path = tmp.write_file(
+        "launcher.geo.json",
+        br#"{
+            "format_version": "1.12.0",
+            "minecraft:geometry": [{
+                "description": {"identifier": "geometry.launcher", "texture_width": 16, "texture_height": 16},
+                "bones": [
+                    {"name": "root", "pivot": [0, 0, 0]},
+                    {"name": "gun", "parent": "root", "pivot": [0, 0, 0], "cubes": [{"origin": [-1.5, -1.5, -14], "size": [3, 3, 24], "uv": [0, 0]}]},
+                    {"name": "righthand_pos", "parent": "root", "pivot": [6, -5, -2]},
+                    {"name": "lefthand_pos", "parent": "root", "pivot": [-6, -5, -6]},
+                    {"name": "idle_view", "pivot": [3, 2, 10]},
+                    {"name": "iron_view", "pivot": [0, 2.2, 6]},
+                    {"name": "camera", "pivot": [3, 2, 10]},
+                    {"name": "positioning", "pivot": [0, 0, 0]},
+                    {"name": "thirdperson_hand", "parent": "positioning", "pivot": [0, -2, -2]}
+                ]
+            }]
+        }"#,
+    );
+    let tex_path = tmp.write_file("launcher.png", &solid_png_bytes(16, 16, 130, 95, 55));
+    let skin_path = tmp.write_file("skin.png", &solid_png_bytes(64, 64, 210, 150, 110));
+    let anim_path = tmp.write_file(
+        "launcher.animation.json",
+        br#"{
+            "format_version": "1.8.0",
+            "animations": {
+                "static_idle": {
+                    "animation_length": 0.04,
+                    "loop": true,
+                    "bones": {
+                        "righthand_pos": {"rotation": [90, 0, 0]},
+                        "lefthand_pos": {"rotation": [90, 0, 0]}
+                    }
+                },
+                "idle": {
+                    "animation_length": 0.5,
+                    "loop": true,
+                    "bones": {
+                        "root": {"position": {"0.0": [0, 0, 0], "0.25": [0, 0.5, 0], "0.5": [0, 0, 0]}}
+                    }
+                }
+            }
+        }"#,
+    );
+    let player_anim_path = tmp.write_file(
+        "launcher.player_animation.json",
+        br#"{
+            "format_version": "1.8.0",
+            "animations": {
+                "hold_upper": {
+                    "animation_length": 0.5,
+                    "loop": true,
+                    "bones": {
+                        "torso": {"rotation": {"0.0": {"post": [2, -16, 0], "lerp_mode": "INOUTSINE"}}},
+                        "rightArm": {"rotation": {"0.0": {"post": [-95, -10, 0], "lerp_mode": "INOUTSINE"}, "0.5": {"post": [-98, -10, 0], "lerp_mode": "INOUTSINE"}}},
+                        "leftArm": {"rotation": {"0.0": {"post": [-85, 30, 0], "lerp_mode": "INOUTSINE"}}}
+                    }
+                }
+            }
+        }"#,
+    );
+
+    let fp3p_png = tmp.path().join("fp3p.png");
+    let status = Command::new(bin)
+        .args([
+            "preview-weapon",
+            "--geo",
+            geo_path.to_str().unwrap(),
+            "--texture",
+            tex_path.to_str().unwrap(),
+            "--anim",
+            anim_path.to_str().unwrap(),
+            "--base-anim",
+            "static_idle",
+            "--clip",
+            "idle",
+            "--additive",
+            "--hands",
+            "--skin",
+            skin_path.to_str().unwrap(),
+            "--fov",
+            "70",
+            "--player-anim",
+            player_anim_path.to_str().unwrap(),
+            "--player-clip",
+            "hold_upper",
+            "--tp-scale",
+            "0.78",
+            "--view",
+            "fp+3p",
+            "--width",
+            "320",
+            "--height",
+            "90",
+            "--out",
+            fp3p_png.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let (w, h, _, rgb) = decode_png_info(&std::fs::read(&fp3p_png).unwrap());
+    assert_eq!((w, h), (320, 90));
+
+    let left_non_bg = (0..h as usize)
+        .flat_map(|y| (0..158usize).map(move |x| (x, y)))
+        .filter(|&(x, y)| {
+            let i = (y * w as usize + x) * 3;
+            rgb[i] > 60 || rgb[i + 1] > 60
+        })
+        .count();
+    let right_non_bg = (0..h as usize)
+        .flat_map(|y| (162..w as usize).map(move |x| (x, y)))
+        .filter(|&(x, y)| {
+            let i = (y * w as usize + x) * 3;
+            rgb[i] > 60 || rgb[i + 1] > 60
+        })
+        .count();
+    assert!(left_non_bg > 50, "expected FP geometry on left half");
+    assert!(right_non_bg > 50, "expected 3P Steve+gun on right half");
+
+    let has_ffmpeg = Command::new("ffmpeg")
+        .arg("-version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if has_ffmpeg {
+        let fp3p_mp4 = tmp.path().join("fp3p.mp4");
+        let out = Command::new(bin)
+            .args([
+                "preview-weapon",
+                "--geo",
+                geo_path.to_str().unwrap(),
+                "--texture",
+                tex_path.to_str().unwrap(),
+                "--anim",
+                anim_path.to_str().unwrap(),
+                "--base-anim",
+                "static_idle",
+                "--clip",
+                "idle",
+                "--player-anim",
+                player_anim_path.to_str().unwrap(),
+                "--player-clip",
+                "hold_upper",
+                "--view",
+                "fp+3p",
+                "--fps",
+                "60",
+                "--width",
+                "320",
+                "--height",
+                "90",
+                "--bench",
+                "--out",
+                fp3p_mp4.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert!(std::fs::metadata(&fp3p_mp4).unwrap().len() > 500);
+        let metrics_val: serde_json::Value =
+            serde_json::from_slice(&out.stdout).expect("valid bench json");
+        assert_eq!(metrics_val["frames"], 30);
+        assert_eq!(metrics_val["fps"], 60);
+    }
 }

@@ -5,13 +5,14 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use mc_render::assets::{AssetPack, decode_png};
-use mc_render::bedrock::{BedrockAnimationSet, BedrockModel};
+use mc_render::bedrock::{BedrockAnimationSet, BedrockModel, is_default_additive_clip};
+use mc_render::player::{PlayerAnimationSet, load_player_skin};
 use mc_render::preview::{
-    BenchMetrics, BgMode, FrameScratch, MeshRenderer, SceneBlueprint, WeaponAssembly,
-    WeaponAttachment, WeaponView, auto_frame_camera, build_block_preview_scene,
-    build_scene_blueprint, parse_yaw_pitch, peak_rss_kb, render_scene_contact_sheet,
-    render_scene_turntable, render_weapon_contact_sheet, render_weapon_filmstrip,
-    render_weapon_video, write_image_output,
+    BenchMetrics, BgMode, MeshRenderer, PlayerRenderAssets, SceneBlueprint, ViewScratch,
+    WeaponAssembly, WeaponAttachment, WeaponRenderConfig, WeaponView, auto_frame_camera,
+    build_block_preview_scene, build_scene_blueprint, parse_yaw_pitch, peak_rss_kb,
+    render_scene_contact_sheet, render_scene_turntable, render_weapon_contact_sheet_with_config,
+    render_weapon_filmstrip_with_config, render_weapon_video_with_config, write_image_output,
 };
 use mc_render::renderer::{
     Backdrop, Camera, render_panorama, render_png_env, render_rgb_with_backdrop,
@@ -602,6 +603,14 @@ fn run_preview_weapon(args: &[String]) -> ExitCode {
     let mut attach_specs: Vec<String> = Vec::new();
     let mut anim_path: Option<PathBuf> = None;
     let mut clip_name: Option<String> = None;
+    let mut base_anim_name: Option<String> = None;
+    let mut force_additive = false;
+    let mut hands = false;
+    let mut skin_path: Option<PathBuf> = None;
+    let mut fov_override: Option<f64> = None;
+    let mut player_anim_path: Option<PathBuf> = None;
+    let mut player_clip_name: Option<String> = None;
+    let mut tp_scale: f64 = 0.75;
     let mut list_clips = false;
     let mut sheet = false;
     let mut filmstrip: Option<usize> = None;
@@ -635,6 +644,16 @@ fn run_preview_weapon(args: &[String]) -> ExitCode {
                 i += 1;
                 continue;
             }
+            "--hands" => {
+                hands = true;
+                i += 1;
+                continue;
+            }
+            "--additive" => {
+                force_additive = true;
+                i += 1;
+                continue;
+            }
             "--help" | "-h" => {
                 print_usage();
                 return ExitCode::SUCCESS;
@@ -649,6 +668,19 @@ fn run_preview_weapon(args: &[String]) -> ExitCode {
             ("--attach", Some(v)) => attach_specs.push(v.to_owned()),
             ("--anim", Some(v)) => anim_path = Some(PathBuf::from(v)),
             ("--clip", Some(v)) => clip_name = Some(v.to_owned()),
+            ("--base-anim", Some(v)) => base_anim_name = Some(v.to_owned()),
+            ("--skin", Some(v)) => skin_path = Some(PathBuf::from(v)),
+            ("--fov", Some(v)) => fov_override = Some(parse_or_exit("--fov", v)),
+            ("--player-anim", Some(v)) => player_anim_path = Some(PathBuf::from(v)),
+            ("--player-clip", Some(v)) => player_clip_name = Some(v.to_owned()),
+            ("--tp-scale", Some(v)) => {
+                let s: f64 = parse_or_exit("--tp-scale", v);
+                if !s.is_finite() || s <= 0.0 {
+                    eprintln!("mc-render preview-weapon: --tp-scale must be positive");
+                    return ExitCode::from(2);
+                }
+                tp_scale = s;
+            }
             ("--filmstrip", Some(v)) => filmstrip = Some(parse_or_exit("--filmstrip", v)),
             ("--fps", Some(v)) => fps = Some(parse_or_exit::<u32>("--fps", v).clamp(1, 120)),
             ("--turntable", Some(v)) => turntable = Some(parse_or_exit("--turntable", v)),
@@ -694,21 +726,51 @@ fn run_preview_weapon(args: &[String]) -> ExitCode {
         None
     };
 
-    if list_clips {
-        let Some(ref set) = anim_set else {
-            eprintln!(
-                "mc-render preview-weapon: --list-clips requires --anim <file.animation.json>"
-            );
-            return ExitCode::from(2);
+    let player_anim_set = if let Some(ref ppath) = player_anim_path {
+        let bytes = match std::fs::read(ppath) {
+            Ok(b) => b,
+            Err(err) => {
+                eprintln!("mc-render preview-weapon: read {}: {err}", ppath.display());
+                return ExitCode::FAILURE;
+            }
         };
-        for clip in set.clips.values() {
-            println!(
-                "{}\t{:.3}s\tloop={}\tbones={}",
-                clip.name,
-                clip.length,
-                clip.looped,
-                clip.bones.len()
-            );
+        match PlayerAnimationSet::parse(&bytes) {
+            Ok(set) => Some(set),
+            Err(err) => {
+                eprintln!("mc-render preview-weapon: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+
+    if list_clips {
+        if anim_set.is_none() && player_anim_set.is_none() {
+            eprintln!("mc-render preview-weapon: --list-clips requires --anim or --player-anim");
+            return ExitCode::from(2);
+        }
+        if let Some(ref set) = anim_set {
+            for clip in set.clips.values() {
+                println!(
+                    "{}\t{:.3}s\tloop={}\tbones={}",
+                    clip.name,
+                    clip.length,
+                    clip.looped,
+                    clip.bones.len()
+                );
+            }
+        }
+        if let Some(ref pset) = player_anim_set {
+            for clip in pset.clips.values() {
+                println!(
+                    "player:{}\t{:.3}s\tloop={}\tbones={}",
+                    clip.name,
+                    clip.length,
+                    clip.looped,
+                    clip.bones.len()
+                );
+            }
         }
         return ExitCode::SUCCESS;
     }
@@ -749,6 +811,17 @@ fn run_preview_weapon(args: &[String]) -> ExitCode {
             eprintln!("mc-render preview-weapon: {err}");
             return ExitCode::FAILURE;
         }
+    };
+    let skin = if let Some(ref spath) = skin_path {
+        match load_player_skin(spath) {
+            Ok(s) => Some(s),
+            Err(err) => {
+                eprintln!("mc-render preview-weapon: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
     };
 
     let mut attachments = Vec::with_capacity(attach_specs.len());
@@ -797,7 +870,23 @@ fn run_preview_weapon(args: &[String]) -> ExitCode {
         });
     }
 
-    let clip = if let Some(ref cname) = clip_name {
+    let base_clip = if let Some(ref bname) = base_anim_name {
+        let Some(ref set) = anim_set else {
+            eprintln!("mc-render preview-weapon: --base-anim requires --anim");
+            return ExitCode::from(2);
+        };
+        match set.clips.get(bname) {
+            Some(c) => Some(c),
+            None => {
+                eprintln!("mc-render preview-weapon: base clip {bname:?} not found");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+
+    let overlay_clip = if let Some(ref cname) = clip_name {
         let Some(ref set) = anim_set else {
             eprintln!("mc-render preview-weapon: --clip requires --anim");
             return ExitCode::from(2);
@@ -813,6 +902,39 @@ fn run_preview_weapon(args: &[String]) -> ExitCode {
         None
     };
 
+    let (player_clip, player_lower_clip) = if let Some(ref pset) = player_anim_set {
+        let primary = match pset.resolve_clip(player_clip_name.as_deref()) {
+            Ok(c) => c,
+            Err(err) => {
+                eprintln!("mc-render preview-weapon: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let lower = pset.lower_fallback_for(primary);
+        (primary, lower)
+    } else {
+        if player_clip_name.is_some() {
+            eprintln!("mc-render preview-weapon: --player-clip requires --player-anim");
+            return ExitCode::from(2);
+        }
+        (None, None)
+    };
+
+    let additive = force_additive
+        || (base_clip.is_some() && clip_name.as_deref().is_some_and(is_default_additive_clip));
+
+    let cfg = WeaponRenderConfig {
+        base_clip,
+        overlay_clip,
+        additive,
+        hands,
+        skin,
+        fov: fov_override,
+        player_clip,
+        player_lower_clip,
+        tp_scale,
+    };
+
     let assembly = WeaponAssembly {
         model,
         texture,
@@ -820,17 +942,22 @@ fn run_preview_weapon(args: &[String]) -> ExitCode {
     };
 
     if let Some(count) = filmstrip {
-        let Some(c) = clip else {
-            eprintln!("mc-render preview-weapon: --filmstrip requires --anim and --clip");
+        if !cfg.has_any_clip() {
+            eprintln!(
+                "mc-render preview-weapon: --filmstrip requires --anim/--clip, --base-anim, or --player-anim"
+            );
             return ExitCode::from(2);
-        };
-        let tile_w = width.unwrap_or(480);
-        let tile_h = height.unwrap_or(320);
-        let aa = ssaa.unwrap_or(2);
+        }
         let wview = view.unwrap_or(WeaponView::IsoFl);
+        let default_w = if wview == WeaponView::Fp3p { 640 } else { 480 };
+        let default_h = if wview == WeaponView::Fp3p { 180 } else { 320 };
+        let tile_w = width.unwrap_or(default_w);
+        let tile_h = height.unwrap_or(default_h);
+        let aa = ssaa.unwrap_or(2);
         let t0 = Instant::now();
-        let (out_w, out_h, pixels, is_rgba) =
-            render_weapon_filmstrip(&assembly, c, count, wview, tile_w, tile_h, aa, bg);
+        let (out_w, out_h, pixels, is_rgba) = render_weapon_filmstrip_with_config(
+            &assembly, &cfg, count, wview, tile_w, tile_h, aa, bg,
+        );
         if let Err(err) = write_image_output(&out, out_w, out_h, &pixels, is_rgba) {
             eprintln!("mc-render preview-weapon: {err}");
             return ExitCode::FAILURE;
@@ -857,12 +984,14 @@ fn run_preview_weapon(args: &[String]) -> ExitCode {
     let is_video = fps.is_some() || turntable.is_some();
     if is_video && !sheet {
         let target_fps = fps.unwrap_or(30);
-        let w = width.unwrap_or(960);
-        let h = height.unwrap_or(540);
-        let aa = ssaa.unwrap_or(1);
         let wview = view.unwrap_or(WeaponView::IsoFl);
-        match render_weapon_video(
-            &assembly, clip, turntable, wview, w, h, target_fps, aa, bg, &out,
+        let default_w = if wview == WeaponView::Fp3p { 1280 } else { 960 };
+        let default_h = if wview == WeaponView::Fp3p { 360 } else { 540 };
+        let w = width.unwrap_or(default_w);
+        let h = height.unwrap_or(default_h);
+        let aa = ssaa.unwrap_or(1);
+        match render_weapon_video_with_config(
+            &assembly, &cfg, turntable, wview, w, h, target_fps, aa, bg, &out,
         ) {
             Ok(metrics) => {
                 if bench {
@@ -891,40 +1020,49 @@ fn run_preview_weapon(args: &[String]) -> ExitCode {
 
     let is_single = !sheet && (time_s.is_some() || view.is_some());
     if is_single {
-        let w = width.unwrap_or(960);
-        let h = height.unwrap_or(540);
+        let wview = view.unwrap_or(WeaponView::IsoFl);
+        let default_w = if wview == WeaponView::Fp3p { 1280 } else { 960 };
+        let default_h = if wview == WeaponView::Fp3p { 360 } else { 540 };
+        let w = width.unwrap_or(default_w);
+        let h = height.unwrap_or(default_h);
         let aa = ssaa.unwrap_or(2);
         let t = time_s.unwrap_or(0.0);
-        let wview = view.unwrap_or(WeaponView::IsoFl);
-        let (yaw, pitch, fov, _) = wview.angles_fov_label();
-        let bounds = assembly.bounds_at(clip, t);
+        let bounds = assembly.bounds_at_config(&cfg, t);
+        let player_assets = PlayerRenderAssets::from_skin(cfg.skin.clone());
+        let tp_bounds = if matches!(wview, WeaponView::ThirdPerson | WeaponView::Fp3p) {
+            assembly.thirdperson_bounds(&cfg, &player_assets.rig, cfg.effective_duration())
+        } else {
+            bounds
+        };
         let t0 = Instant::now();
-        let mut scratch = FrameScratch::new(w, h, aa, bg);
+        let mut scratch = ViewScratch::new(w, h, aa, bg, wview);
         let mut pixels = Vec::new();
         let is_rgba = bg == BgMode::Transparent;
         if is_rgba {
-            MeshRenderer::render_frame_rgba(
+            MeshRenderer::render_view_rgba(
                 &assembly,
-                clip,
+                &cfg,
+                &player_assets,
+                wview,
                 t,
                 bounds,
-                yaw,
-                pitch,
-                fov,
+                tp_bounds,
+                None,
                 w,
                 h,
                 &mut scratch,
                 &mut pixels,
             );
         } else {
-            MeshRenderer::render_frame_rgb(
+            MeshRenderer::render_view_rgb(
                 &assembly,
-                clip,
+                &cfg,
+                &player_assets,
+                wview,
                 t,
                 bounds,
-                yaw,
-                pitch,
-                fov,
+                tp_bounds,
+                None,
                 w,
                 h,
                 &mut scratch,
@@ -960,7 +1098,7 @@ fn run_preview_weapon(args: &[String]) -> ExitCode {
     let t = time_s.unwrap_or(0.0);
     let t0 = Instant::now();
     let (out_w, out_h, pixels, is_rgba) =
-        render_weapon_contact_sheet(&assembly, clip, t, tile_w, tile_h, aa, bg);
+        render_weapon_contact_sheet_with_config(&assembly, &cfg, t, tile_w, tile_h, aa, bg);
     if let Err(err) = write_image_output(&out, out_w, out_h, &pixels, is_rgba) {
         eprintln!("mc-render preview-weapon: {err}");
         return ExitCode::FAILURE;
@@ -1017,8 +1155,10 @@ fn print_usage() {
                [--angle <yaw,pitch> | --turntable <frames> --fps 30]\n\
            mc-render preview-weapon --geo <model.geo.json> --texture <tex.png> --out <out.png|webp|mp4|webm|raw|->\n\
                [--geo-name <id>] [--attach <bone>=<geo>:<tex>[:scale=1.0]]... [--anim <file.animation.json>]\n\
-               [--clip <name>] [--list-clips] [--sheet | --filmstrip <N> | --fps <24..60> | --turntable <sec>]\n\
-               [--time <sec>] [--view left|right|front|back|top|iso-fl|iso-br|ads|yaw,pitch]\n\
+               [--clip <name>] [--base-anim <clip>] [--additive] [--hands] [--skin <skin.png>] [--fov <deg>]\n\
+               [--player-anim <file.player_animation.json>] [--player-clip <name>] [--tp-scale <0.75>]\n\
+               [--list-clips] [--sheet | --filmstrip <N> | --fps <24..60> | --turntable <sec>] [--time <sec>]\n\
+               [--view left|right|front|back|top|iso-fl|iso-br|ads|firstperson|thirdperson|fp+3p|yaw,pitch]\n\
                [--width <W> --height <H> --ssaa <1|2> --bg dark|light|transparent --bench]",
         env!("CARGO_PKG_VERSION")
     );
