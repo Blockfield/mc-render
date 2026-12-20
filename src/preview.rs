@@ -542,8 +542,8 @@ fn add_scale_ref_and_grid(
     let head_tex = solid_tex(148, 154, 162);
     let leg_tex = solid_tex(116, 122, 130);
 
-    let px = asset_bounds.max_x + 0.75;
-    let pz = (asset_bounds.min_z + asset_bounds.max_z) * 0.5;
+    let px = asset_bounds.max_x + 0.85;
+    let pz = asset_bounds.max_z + 0.55;
     let elements = vec![
         box_element([-0.24, 0.0, -0.12], [-0.02, 0.70, 0.12], &leg_tex, 1.0, 1.0),
         box_element([0.02, 0.0, -0.12], [0.24, 0.70, 0.12], &leg_tex, 1.0, 1.0),
