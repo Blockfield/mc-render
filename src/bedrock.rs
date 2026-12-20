@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::Value;
 
 use crate::math::{Aabb, Affine3x4};
@@ -47,10 +47,58 @@ pub struct BedrockModel {
     pub total_quads: usize,
 }
 
+/// Evaluated first-person camera frame in world coordinates.
+#[derive(Debug, Clone, Copy)]
+pub struct FirstPersonCameraBasis {
+    pub eye: [f64; 3],
+    pub right: [f64; 3],
+    pub up: [f64; 3],
+    pub forward: [f64; 3],
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct BedrockPose {
     pub world_mats: Vec<Affine3x4>,
     pub visible: Vec<bool>,
+    pub skip_self_quads: Vec<bool>,
+    pub additional_magazine_active: bool,
+}
+
+/// Pre-blended local transform delta for a single Bedrock bone.
+#[derive(Debug, Clone, Copy)]
+pub struct BoneSample {
+    pub pos_px: [f64; 3],
+    pub rot_quat: [f64; 4],
+    pub scale: [f64; 3],
+}
+
+impl Default for BoneSample {
+    fn default() -> Self {
+        Self {
+            pos_px: [0.0, 0.0, 0.0],
+            rot_quat: [0.0, 0.0, 0.0, 1.0],
+            scale: [1.0, 1.0, 1.0],
+        }
+    }
+}
+
+/// Manual bone visibility and transform overrides composed on top of static or animated poses.
+#[derive(Debug, Clone, Default)]
+pub struct BedrockPoseOverrides {
+    pub hide_bones: FxHashSet<String>,
+    pub show_bones: FxHashSet<String>,
+    pub bone_rot: FxHashMap<String, [f64; 3]>,
+    pub bone_pos: FxHashMap<String, [f64; 3]>,
+}
+
+impl BedrockPoseOverrides {
+    /// Returns true when no bone visibility or transform overrides are configured.
+    pub fn is_empty(&self) -> bool {
+        self.hide_bones.is_empty()
+            && self.show_bones.is_empty()
+            && self.bone_rot.is_empty()
+            && self.bone_pos.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -306,20 +354,306 @@ impl BedrockModel {
 
     /// Evaluates hierarchical bone world matrices at `time_s`, reusing buffers in `out`.
     pub fn evaluate_pose(&self, clip: Option<&BedrockClip>, time_s: f64, out: &mut BedrockPose) {
+        self.evaluate_pose_blended(clip, time_s, None, 0.0, false, out);
+    }
+
+    /// Evaluates hierarchical bone world matrices with optional base and overlay clips.
+    ///
+    /// When `additive` is true, overlay position and rotation deltas are added onto the base track
+    /// and overlay scales are multiplied, matching TaCZ blending track semantics.
+    pub fn evaluate_pose_blended(
+        &self,
+        base_clip: Option<&BedrockClip>,
+        base_time_s: f64,
+        overlay_clip: Option<&BedrockClip>,
+        overlay_time_s: f64,
+        additive: bool,
+        out: &mut BedrockPose,
+    ) {
+        self.evaluate_pose_internal(
+            base_clip,
+            base_time_s,
+            overlay_clip,
+            overlay_time_s,
+            additive,
+            false,
+            None,
+            out,
+        );
+    }
+
+    /// Evaluates hierarchical bone world matrices with optional clips and manual bone overrides.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_pose_with_overrides(
+        &self,
+        base_clip: Option<&BedrockClip>,
+        base_time_s: f64,
+        overlay_clip: Option<&BedrockClip>,
+        overlay_time_s: f64,
+        additive: bool,
+        overrides: Option<&BedrockPoseOverrides>,
+        out: &mut BedrockPose,
+    ) {
+        self.evaluate_pose_internal(
+            base_clip,
+            base_time_s,
+            overlay_clip,
+            overlay_time_s,
+            additive,
+            false,
+            overrides,
+            out,
+        );
+    }
+
+    /// Evaluates bone matrices for 3rd-person rendering, keeping the weapon root anchored to the
+    /// player's hand while animating mechanical sub-parts such as magazines, barrels, and bolts.
+    pub fn evaluate_pose_third_person(
+        &self,
+        base_clip: Option<&BedrockClip>,
+        base_time_s: f64,
+        overlay_clip: Option<&BedrockClip>,
+        overlay_time_s: f64,
+        additive: bool,
+        out: &mut BedrockPose,
+    ) {
+        self.evaluate_pose_internal(
+            base_clip,
+            base_time_s,
+            overlay_clip,
+            overlay_time_s,
+            additive,
+            true,
+            None,
+            out,
+        );
+    }
+
+    /// Evaluates 3rd-person bone matrices with optional manual bone visibility and transform overrides.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_pose_third_person_with_overrides(
+        &self,
+        base_clip: Option<&BedrockClip>,
+        base_time_s: f64,
+        overlay_clip: Option<&BedrockClip>,
+        overlay_time_s: f64,
+        additive: bool,
+        overrides: Option<&BedrockPoseOverrides>,
+        out: &mut BedrockPose,
+    ) {
+        self.evaluate_pose_internal(
+            base_clip,
+            base_time_s,
+            overlay_clip,
+            overlay_time_s,
+            additive,
+            true,
+            overrides,
+            out,
+        );
+    }
+
+    /// Evaluates hierarchical bone world matrices from pre-blended per-bone transform samples.
+    pub fn evaluate_pose_from_samples(
+        &self,
+        samples: &FxHashMap<String, BoneSample>,
+        lock_root_for_third_person: bool,
+        overrides: Option<&BedrockPoseOverrides>,
+        out: &mut BedrockPose,
+    ) {
         out.world_mats.resize(self.bones.len(), Affine3x4::IDENTITY);
         out.visible.resize(self.bones.len(), true);
+        out.skip_self_quads.resize(self.bones.len(), false);
+        out.skip_self_quads.fill(false);
+        out.additional_magazine_active = samples.contains_key("additional_magazine");
+
+        let active_overrides = overrides.filter(|ov| !ov.is_empty());
+        let mut hidden_override = if active_overrides.is_some() {
+            vec![false; self.bones.len()]
+        } else {
+            Vec::new()
+        };
 
         for (i, bone) in self.bones.iter().enumerate() {
-            let b_anim = clip.and_then(|c| c.bones.get(&bone.name));
-            let pos_px = b_anim
+            let skip_anim = lock_root_for_third_person && is_fp_only_bone(&bone.name);
+            let sample = if skip_anim {
+                BoneSample::default()
+            } else {
+                samples.get(&bone.name).copied().unwrap_or_default()
+            };
+            let mut pos_px = sample.pos_px;
+            let mut rot_q = quat_mul(
+                bedrock_euler_quat(
+                    bone.bind_rotation[0],
+                    bone.bind_rotation[1],
+                    bone.bind_rotation[2],
+                ),
+                sample.rot_quat,
+            );
+            let mut scale = sample.scale;
+
+            let mut force_show = false;
+            if let Some(ov) = active_overrides {
+                if let Some(&dp) = ov.bone_pos.get(&bone.name) {
+                    pos_px[0] += dp[0];
+                    pos_px[1] += dp[1];
+                    pos_px[2] += dp[2];
+                }
+                if let Some(&dr) = ov.bone_rot.get(&bone.name) {
+                    rot_q = quat_mul(rot_q, bedrock_euler_quat(dr[0], dr[1], dr[2]));
+                }
+                let parent_hidden = bone
+                    .parent
+                    .and_then(|p| hidden_override.get(p).copied())
+                    .unwrap_or(false);
+                if ov.show_bones.contains(&bone.name) {
+                    hidden_override[i] = false;
+                    force_show = true;
+                    if scale[0].abs() <= 1e-6 || scale[1].abs() <= 1e-6 || scale[2].abs() <= 1e-6 {
+                        scale = [1.0, 1.0, 1.0];
+                    }
+                } else if ov.hide_bones.contains(&bone.name) || parent_hidden {
+                    hidden_override[i] = true;
+                }
+            }
+
+            let scale_visible =
+                scale[0].abs() > 1e-6 && scale[1].abs() > 1e-6 && scale[2].abs() > 1e-6;
+            let pos_world = bedrock_point_to_world(pos_px);
+            let rot = Affine3x4::from_quat(rot_q[0], rot_q[1], rot_q[2], rot_q[3]);
+
+            let local = Affine3x4::translation(
+                bone.pivot[0] + pos_world[0],
+                bone.pivot[1] + pos_world[1],
+                bone.pivot[2] + pos_world[2],
+            )
+            .mul(&rot)
+            .mul(&Affine3x4::scale(scale[0], scale[1], scale[2]))
+            .mul(&Affine3x4::translation(
+                -bone.pivot[0],
+                -bone.pivot[1],
+                -bone.pivot[2],
+            ));
+
+            let ov_hidden = hidden_override.get(i).copied().unwrap_or(false);
+            if let Some(parent_idx) = bone.parent {
+                out.world_mats[i] = out.world_mats[parent_idx].mul(&local);
+                out.visible[i] =
+                    !ov_hidden && (force_show || (out.visible[parent_idx] && scale_visible));
+            } else {
+                out.world_mats[i] = local;
+                out.visible[i] = !ov_hidden && (force_show || scale_visible);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_pose_internal(
+        &self,
+        base_clip: Option<&BedrockClip>,
+        base_time_s: f64,
+        overlay_clip: Option<&BedrockClip>,
+        overlay_time_s: f64,
+        additive: bool,
+        lock_root_for_third_person: bool,
+        overrides: Option<&BedrockPoseOverrides>,
+        out: &mut BedrockPose,
+    ) {
+        out.world_mats.resize(self.bones.len(), Affine3x4::IDENTITY);
+        out.visible.resize(self.bones.len(), true);
+        out.skip_self_quads.resize(self.bones.len(), false);
+        out.skip_self_quads.fill(false);
+        out.additional_magazine_active = base_clip
+            .is_some_and(|c| c.bones.contains_key("additional_magazine"))
+            || overlay_clip.is_some_and(|c| c.bones.contains_key("additional_magazine"));
+
+        let base_t = base_clip.map_or(base_time_s, |c| sample_clip_time(c, base_time_s));
+        let overlay_t =
+            overlay_clip.map_or(overlay_time_s, |c| sample_clip_time(c, overlay_time_s));
+        let active_overrides = overrides.filter(|ov| !ov.is_empty());
+        let mut hidden_override = if active_overrides.is_some() {
+            vec![false; self.bones.len()]
+        } else {
+            Vec::new()
+        };
+
+        for (i, bone) in self.bones.iter().enumerate() {
+            let skip_anim = lock_root_for_third_person && is_fp_only_bone(&bone.name);
+            let base_anim = if skip_anim {
+                None
+            } else {
+                base_clip.and_then(|c| c.bones.get(&bone.name))
+            };
+            let mut pos_px = base_anim
                 .and_then(|a| a.position.as_ref())
-                .map_or([0.0, 0.0, 0.0], |ch| ch.sample(time_s, [0.0, 0.0, 0.0]));
-            let rot_delta = b_anim
+                .map_or([0.0, 0.0, 0.0], |ch| ch.sample(base_t, [0.0, 0.0, 0.0]));
+            let mut rot_delta = base_anim
                 .and_then(|a| a.rotation.as_ref())
-                .map_or([0.0, 0.0, 0.0], |ch| ch.sample(time_s, [0.0, 0.0, 0.0]));
-            let scale = b_anim
+                .map_or([0.0, 0.0, 0.0], |ch| ch.sample(base_t, [0.0, 0.0, 0.0]));
+            let mut scale = base_anim
                 .and_then(|a| a.scale.as_ref())
-                .map_or([1.0, 1.0, 1.0], |ch| ch.sample(time_s, [1.0, 1.0, 1.0]));
+                .map_or([1.0, 1.0, 1.0], |ch| ch.sample(base_t, [1.0, 1.0, 1.0]));
+
+            if !skip_anim && let Some(ov_anim) = overlay_clip.and_then(|c| c.bones.get(&bone.name))
+            {
+                if let Some(ch) = ov_anim.position.as_ref() {
+                    let v = ch.sample(overlay_t, [0.0, 0.0, 0.0]);
+                    if additive {
+                        pos_px[0] += v[0];
+                        pos_px[1] += v[1];
+                        pos_px[2] += v[2];
+                    } else {
+                        pos_px = v;
+                    }
+                }
+                if let Some(ch) = ov_anim.rotation.as_ref() {
+                    let v = ch.sample(overlay_t, [0.0, 0.0, 0.0]);
+                    if additive {
+                        rot_delta[0] += v[0];
+                        rot_delta[1] += v[1];
+                        rot_delta[2] += v[2];
+                    } else {
+                        rot_delta = v;
+                    }
+                }
+                if let Some(ch) = ov_anim.scale.as_ref() {
+                    let v = ch.sample(overlay_t, [1.0, 1.0, 1.0]);
+                    if additive {
+                        scale[0] *= v[0];
+                        scale[1] *= v[1];
+                        scale[2] *= v[2];
+                    } else {
+                        scale = v;
+                    }
+                }
+            }
+
+            let mut force_show = false;
+            if let Some(ov) = active_overrides {
+                if let Some(&dp) = ov.bone_pos.get(&bone.name) {
+                    pos_px[0] += dp[0];
+                    pos_px[1] += dp[1];
+                    pos_px[2] += dp[2];
+                }
+                if let Some(&dr) = ov.bone_rot.get(&bone.name) {
+                    rot_delta[0] += dr[0];
+                    rot_delta[1] += dr[1];
+                    rot_delta[2] += dr[2];
+                }
+                let parent_hidden = bone
+                    .parent
+                    .and_then(|p| hidden_override.get(p).copied())
+                    .unwrap_or(false);
+                if ov.show_bones.contains(&bone.name) {
+                    hidden_override[i] = false;
+                    force_show = true;
+                    if scale[0].abs() <= 1e-6 || scale[1].abs() <= 1e-6 || scale[2].abs() <= 1e-6 {
+                        scale = [1.0, 1.0, 1.0];
+                    }
+                } else if ov.hide_bones.contains(&bone.name) || parent_hidden {
+                    hidden_override[i] = true;
+                }
+            }
 
             let scale_visible =
                 scale[0].abs() > 1e-6 && scale[1].abs() > 1e-6 && scale[2].abs() > 1e-6;
@@ -343,14 +677,107 @@ impl BedrockModel {
                 -bone.pivot[2],
             ));
 
+            let ov_hidden = hidden_override.get(i).copied().unwrap_or(false);
             if let Some(parent_idx) = bone.parent {
                 out.world_mats[i] = out.world_mats[parent_idx].mul(&local);
-                out.visible[i] = out.visible[parent_idx] && scale_visible;
+                out.visible[i] =
+                    !ov_hidden && (force_show || (out.visible[parent_idx] && scale_visible));
             } else {
                 out.world_mats[i] = local;
-                out.visible[i] = scale_visible;
+                out.visible[i] = !ov_hidden && (force_show || scale_visible);
             }
         }
+    }
+
+    /// Computes a per-bone boolean mask where each bone in `emissive_bones` and its descendants are true.
+    pub fn emissive_bone_mask(&self, emissive_bones: &FxHashSet<String>) -> Vec<bool> {
+        let mut mask = vec![false; self.bones.len()];
+        if emissive_bones.is_empty() {
+            return mask;
+        }
+        for (i, bone) in self.bones.iter().enumerate() {
+            let parent_emissive = bone
+                .parent
+                .and_then(|p| mask.get(p).copied())
+                .unwrap_or(false);
+            mask[i] = parent_emissive || emissive_bones.contains(&bone.name);
+        }
+        mask
+    }
+
+    /// Evaluates a camera basis from any named bone or locator, applying an optional root transform
+    /// and optional parent `camera` shake matrix.
+    pub fn camera_basis_for_target(
+        &self,
+        pose: &BedrockPose,
+        target: &str,
+        root: &Affine3x4,
+        camera_shake: Option<&[f64; 9]>,
+    ) -> Option<FirstPersonCameraBasis> {
+        let (local_mat, _) = self.mount_transform(pose, target)?;
+        let world_mat = root.mul(&local_mat);
+        let eye = [world_mat.0[3], world_mat.0[7], world_mat.0[11]];
+        let view_lin = world_mat.linear_mat3().0;
+        let combined = match camera_shake {
+            Some(shake) => mul_mat3(shake, &view_lin),
+            None => view_lin,
+        };
+        let right = normalize3([combined[0], combined[3], combined[6]]);
+        let up = normalize3([combined[1], combined[4], combined[7]]);
+        let forward = normalize3([-combined[2], -combined[5], -combined[8]]);
+        Some(FirstPersonCameraBasis {
+            eye,
+            right,
+            up,
+            forward,
+        })
+    }
+
+    /// Returns the linear 3x3 rotation of the `camera` shake bone if present in `pose`.
+    pub fn camera_shake_mat3(&self, pose: &BedrockPose) -> Option<[f64; 9]> {
+        let &cam_idx = self.bone_index.get("camera")?;
+        let cam_mat = pose.world_mats.get(cam_idx)?;
+        Some(cam_mat.linear_mat3().0)
+    }
+
+    /// Evaluates the first-person camera basis from `idle_view` or `iron_view` with optional `camera` bone shake.
+    pub fn first_person_camera(
+        &self,
+        pose: &BedrockPose,
+        ads: bool,
+    ) -> Option<FirstPersonCameraBasis> {
+        let shake = self.camera_shake_mat3(pose);
+        if ads {
+            self.camera_basis_for_target(pose, "scope_view", &Affine3x4::IDENTITY, shake.as_ref())
+                .or_else(|| {
+                    self.camera_basis_for_target(
+                        pose,
+                        "iron_view",
+                        &Affine3x4::IDENTITY,
+                        shake.as_ref(),
+                    )
+                })
+        } else {
+            self.camera_basis_for_target(pose, "idle_view", &Affine3x4::IDENTITY, shake.as_ref())
+        }
+    }
+
+    /// Finds a named positioning bone or locator (such as `ground` or `fixed`) directly or under `positioning`.
+    pub fn positioning_transform(&self, pose: &BedrockPose, name: &str) -> Option<Affine3x4> {
+        if let Some((mat, _)) = self.mount_transform(pose, name) {
+            return Some(mat);
+        }
+        let prefixed = format!("positioning/{name}");
+        if let Some((mat, _)) = self.mount_transform(pose, &prefixed) {
+            return Some(mat);
+        }
+        None
+    }
+
+    /// Evaluates the world transform of the `thirdperson_hand` bone if present.
+    pub fn thirdperson_hand_transform(&self, pose: &BedrockPose) -> Option<Affine3x4> {
+        self.mount_transform(pose, "thirdperson_hand")
+            .map(|(mat, _)| mat)
     }
 
     /// Evaluates the world transform of a locator or bone mount target at the given pose.
@@ -550,6 +977,112 @@ pub fn bedrock_euler(rx_deg: f64, ry_deg: f64, rz_deg: f64) -> Affine3x4 {
     rz.mul(&ry).mul(&rx)
 }
 
+/// Converts Bedrock Euler angles (degrees) into a unit quaternion `[x, y, z, w]` matching `bedrock_euler`.
+pub fn bedrock_euler_quat(rx_deg: f64, ry_deg: f64, rz_deg: f64) -> [f64; 4] {
+    let hx = (-rx_deg).to_radians() * 0.5;
+    let hy = (-ry_deg).to_radians() * 0.5;
+    let hz = rz_deg.to_radians() * 0.5;
+    let qx = [hx.sin(), 0.0, 0.0, hx.cos()];
+    let qy = [0.0, hy.sin(), 0.0, hy.cos()];
+    let qz = [0.0, 0.0, hz.sin(), hz.cos()];
+    quat_mul(qz, quat_mul(qy, qx))
+}
+
+/// Multiplies two quaternions `[x, y, z, w]` in Hamilton order.
+pub fn quat_mul(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+    [
+        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+        a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+    ]
+}
+
+/// Spherically interpolates between two unit quaternions `[x, y, z, w]`.
+pub fn quat_slerp(a: [f64; 4], mut b: [f64; 4], t: f64) -> [f64; 4] {
+    let t = t.clamp(0.0, 1.0);
+    let mut dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+    if dot < 0.0 {
+        b = [-b[0], -b[1], -b[2], -b[3]];
+        dot = -dot;
+    }
+    let (w0, w1) = if 1.0 - dot > 1e-6 {
+        let theta = dot.clamp(-1.0, 1.0).acos();
+        let inv_sin = 1.0 / theta.sin();
+        (
+            ((1.0 - t) * theta).sin() * inv_sin,
+            (t * theta).sin() * inv_sin,
+        )
+    } else {
+        (1.0 - t, t)
+    };
+    let out = [
+        w0 * a[0] + w1 * b[0],
+        w0 * a[1] + w1 * b[1],
+        w0 * a[2] + w1 * b[2],
+        w0 * a[3] + w1 * b[3],
+    ];
+    let len = (out[0] * out[0] + out[1] * out[1] + out[2] * out[2] + out[3] * out[3]).sqrt();
+    if len < 1e-12 {
+        [0.0, 0.0, 0.0, 1.0]
+    } else {
+        [out[0] / len, out[1] / len, out[2] / len, out[3] / len]
+    }
+}
+
+/// Maps `time_s` into the clip's valid playback range, wrapping when looped and clamping otherwise.
+pub fn sample_clip_time(clip: &BedrockClip, time_s: f64) -> f64 {
+    if clip.length <= 1e-6 {
+        0.0
+    } else if clip.looped {
+        time_s.rem_euclid(clip.length)
+    } else {
+        time_s.clamp(0.0, clip.length)
+    }
+}
+
+/// Returns whether a TaCZ animation clip runs on an additive blending track by default.
+pub fn is_default_additive_clip(clip_name: &str) -> bool {
+    let lower = clip_name.to_ascii_lowercase();
+    lower == "idle" || lower == "shoot" || lower.starts_with("run") || lower.starts_with("walk_")
+}
+
+fn is_fp_only_bone(name: &str) -> bool {
+    matches!(
+        name,
+        "root"
+            | "gun"
+            | "camera"
+            | "idle_view"
+            | "iron_view"
+            | "righthand"
+            | "righthand_pos"
+            | "lefthand"
+            | "lefthand_pos"
+            | "r"
+            | "l"
+    )
+}
+
+fn mul_mat3(a: &[f64; 9], b: &[f64; 9]) -> [f64; 9] {
+    let mut out = [0.0; 9];
+    for r in 0..3 {
+        for c in 0..3 {
+            out[r * 3 + c] = a[r * 3] * b[c] + a[r * 3 + 1] * b[3 + c] + a[r * 3 + 2] * b[6 + c];
+        }
+    }
+    out
+}
+
+fn normalize3(v: [f64; 3]) -> [f64; 3] {
+    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if len < 1e-12 {
+        [0.0, 1.0, 0.0]
+    } else {
+        [v[0] / len, v[1] / len, v[2] / len]
+    }
+}
+
 fn topological_bone_order(bones: &[RawBone]) -> Vec<usize> {
     let name_to_idx: FxHashMap<&str, usize> = bones
         .iter()
@@ -687,7 +1220,12 @@ fn bake_cube(
                 let Some(uv_pos) = parse_vec2(fval.get("uv")) else {
                     continue;
                 };
-                let uv_size = parse_vec2(fval.get("uv_size")).unwrap_or([0.0, 0.0]);
+                let default_uv_size = match face.name {
+                    "north" | "south" => [size[0], size[1]],
+                    "east" | "west" => [size[2], size[1]],
+                    _ => [size[0], size[2]],
+                };
+                let uv_size = parse_vec2(fval.get("uv_size")).unwrap_or(default_uv_size);
                 if uv_size[0].abs() < 1e-6 || uv_size[1].abs() < 1e-6 {
                     continue;
                 }
