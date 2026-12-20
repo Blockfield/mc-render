@@ -424,8 +424,23 @@ pub fn render_rgb_with_backdrop(
     env: Environment,
     backdrop: Backdrop,
 ) -> (Camera, Vec<u8>) {
-    let (cam, rgb, _) = render_rgb_internal(scene, assets, camera, env, 0., false, backdrop);
+    let (cam, rgb, _, _) =
+        render_rgb_internal(scene, assets, camera, env, 0., false, backdrop, false);
     (cam, rgb)
+}
+
+/// Renders `scene` from `camera` into raw RGB8 pixels and a matching camera-space inverse-depth
+/// (`1.0 / cz`, `0.0` for sky) buffer for compositing external meshes with exact occlusion.
+pub fn render_rgb_depth_with_backdrop(
+    scene: &WorldScene,
+    assets: Option<&AssetPack>,
+    camera: Camera,
+    env: Environment,
+    backdrop: Backdrop,
+) -> (Camera, Vec<u8>, Vec<f32>) {
+    let (cam, rgb, depth, _) =
+        render_rgb_internal(scene, assets, camera, env, 0., false, backdrop, true);
+    (cam, rgb, depth)
 }
 
 /// A 2:1 equirectangular sphere. Longitude zero faces camera yaw, latitude zero is level.
@@ -470,7 +485,7 @@ pub(crate) fn render_rgb_with_overlay_warnings(
     distance: f64,
     panorama: bool,
 ) -> (Camera, Vec<u8>, usize) {
-    render_rgb_internal(
+    let (cam, rgb, _, dropped) = render_rgb_internal(
         scene,
         assets,
         camera,
@@ -478,9 +493,12 @@ pub(crate) fn render_rgb_with_overlay_warnings(
         distance,
         panorama,
         Backdrop::World,
-    )
+        false,
+    );
+    (cam, rgb, dropped)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_rgb_internal(
     scene: &WorldScene,
     assets: Option<&AssetPack>,
@@ -489,7 +507,8 @@ fn render_rgb_internal(
     distance: f64,
     panorama: bool,
     backdrop: Backdrop,
-) -> (Camera, Vec<u8>, usize) {
+    want_depth: bool,
+) -> (Camera, Vec<u8>, Vec<f32>, usize) {
     let cam = if panorama {
         camera.panorama()
     } else {
@@ -594,7 +613,31 @@ fn render_rgb_internal(
         })
         .sum();
 
-    (cam, rgba, primary_drops + aa_drops)
+    let inv_z = if want_depth {
+        let mut depth = vec![0.0f32; w * h];
+        depth.par_chunks_mut(w).enumerate().for_each(|(py, drow)| {
+            let v = 1.0 - 2.0 * (py as f64 + 0.5) / h as f64;
+            let vy_sq = (v * cb.half_h) * (v * cb.half_h);
+            let row_off = py * w;
+            for (px, slot) in drow.iter_mut().enumerate() {
+                let dist = metas[row_off + px].dist;
+                if dist > 0.0 {
+                    let u = 2.0 * (px as f64 + 0.5) / w as f64 - 1.0;
+                    let ux = u * cb.half_w;
+                    let cos_theta = 1.0 / (1.0 + ux * ux + vy_sq).sqrt();
+                    let cz = f64::from(dist) * cos_theta;
+                    if cz > 1e-6 {
+                        *slot = (1.0 / cz) as f32;
+                    }
+                }
+            }
+        });
+        depth
+    } else {
+        Vec::new()
+    };
+
+    (cam, rgba, inv_z, primary_drops + aa_drops)
 }
 
 pub(crate) fn encode_png(cam: Camera, rgba: &[u8]) -> Result<Vec<u8>, String> {

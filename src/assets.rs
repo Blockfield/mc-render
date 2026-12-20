@@ -1168,14 +1168,48 @@ impl AssetPack {
         false
     }
 
+    /// Resolves an arbitrary item model JSON payload using this pack for parent models and textures.
+    pub fn resolve_item_json(&self, raw_json: &[u8], name: &str) -> Result<Arc<BakedItem>, String> {
+        let model: RawModel = serde_json::from_slice(raw_json)
+            .map_err(|e| format!("invalid item model JSON: {e}"))?;
+        match self.build_item_with_first(Some(model), name) {
+            Some(ItemBuild::Baked(baked)) => Ok(Arc::new(baked)),
+            Some(ItemBuild::BuiltinEntity(_)) => Err(format!(
+                "item model {name:?} uses builtin/entity without JSON geometry"
+            )),
+            None => Err(format!(
+                "item model {name:?} produced no renderable geometry"
+            )),
+        }
+    }
+
     fn build_item_from(&self, model_ref: &str) -> Option<ItemBuild> {
+        self.build_item_with_first(None, model_ref)
+    }
+
+    fn build_item_with_first(
+        &self,
+        mut first_model: Option<RawModel>,
+        model_ref: &str,
+    ) -> Option<ItemBuild> {
         let mut cur = model_ref.to_owned();
         let mut textures = FxHashMap::default();
         let mut display: FxHashMap<String, RawDisplayEntry> = FxHashMap::default();
         let mut elements: Vec<RawElement> = Vec::new();
         let mut generated = false;
         for _ in 0..16 {
-            let m = self.model(&cur)?;
+            let owned_first = first_model.take();
+            let loaded_model;
+            let m = if let Some(ref fm) = owned_first {
+                fm
+            } else if let Some(found) = self.model(&cur) {
+                loaded_model = found;
+                &loaded_model
+            } else if apply_builtin_parent_defaults(&cur, &mut display, &mut generated) {
+                break;
+            } else {
+                return None;
+            };
             for (k, v) in &m.display {
                 display.entry(k.clone()).or_insert_with(|| v.clone());
             }
@@ -2614,6 +2648,107 @@ fn item_model_ref(id: &str) -> String {
         return format!("{ns}:{path}");
     }
     format!("{ns}:item/{path}")
+}
+
+fn apply_builtin_parent_defaults(
+    parent_ref: &str,
+    display: &mut FxHashMap<String, RawDisplayEntry>,
+    generated: &mut bool,
+) -> bool {
+    let mut insert = |key: &str, rotation: [f64; 3], translation: [f64; 3], scale: [f64; 3]| {
+        display.entry(key.to_owned()).or_insert(RawDisplayEntry {
+            rotation,
+            translation,
+            scale,
+        });
+    };
+    match parent_ref {
+        "minecraft:item/handheld" => {
+            insert(
+                "thirdperson_righthand",
+                [0.0, -90.0, 55.0],
+                [0.0, 4.0, 0.5],
+                [0.85, 0.85, 0.85],
+            );
+            insert(
+                "thirdperson_lefthand",
+                [0.0, 90.0, -55.0],
+                [0.0, 4.0, 0.5],
+                [0.85, 0.85, 0.85],
+            );
+            insert(
+                "firstperson_righthand",
+                [0.0, -90.0, 25.0],
+                [1.13, 3.2, 1.13],
+                [0.68, 0.68, 0.68],
+            );
+            insert(
+                "firstperson_lefthand",
+                [0.0, 90.0, -25.0],
+                [1.13, 3.2, 1.13],
+                [0.68, 0.68, 0.68],
+            );
+            insert("ground", [0.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.5, 0.5, 0.5]);
+            insert("head", [0.0, 180.0, 0.0], [0.0, 13.0, 7.0], [1.0, 1.0, 1.0]);
+            insert("fixed", [0.0, 180.0, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
+            *generated = true;
+            true
+        }
+        "minecraft:item/generated" => {
+            insert("ground", [0.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.5, 0.5, 0.5]);
+            insert("head", [0.0, 180.0, 0.0], [0.0, 13.0, 7.0], [1.0, 1.0, 1.0]);
+            insert(
+                "thirdperson_righthand",
+                [0.0, 0.0, 0.0],
+                [0.0, 3.0, 1.0],
+                [0.55, 0.55, 0.55],
+            );
+            insert(
+                "firstperson_righthand",
+                [0.0, -90.0, 25.0],
+                [1.13, 3.2, 1.13],
+                [0.68, 0.68, 0.68],
+            );
+            insert("fixed", [0.0, 180.0, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
+            *generated = true;
+            true
+        }
+        "minecraft:block/block" | "minecraft:block/cube_all" | "minecraft:block/cube" => {
+            insert(
+                "gui",
+                [30.0, 225.0, 0.0],
+                [0.0, 0.0, 0.0],
+                [0.625, 0.625, 0.625],
+            );
+            insert(
+                "ground",
+                [0.0, 0.0, 0.0],
+                [0.0, 3.0, 0.0],
+                [0.25, 0.25, 0.25],
+            );
+            insert("fixed", [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.5, 0.5, 0.5]);
+            insert(
+                "thirdperson_righthand",
+                [75.0, 45.0, 0.0],
+                [0.0, 2.5, 0.0],
+                [0.375, 0.375, 0.375],
+            );
+            insert(
+                "firstperson_righthand",
+                [0.0, 45.0, 0.0],
+                [0.0, 0.0, 0.0],
+                [0.4, 0.4, 0.4],
+            );
+            insert(
+                "firstperson_lefthand",
+                [0.0, 225.0, 0.0],
+                [0.0, 0.0, 0.0],
+                [0.4, 0.4, 0.4],
+            );
+            true
+        }
+        _ => false,
+    }
 }
 
 /// An override `model` value to a full model reference.

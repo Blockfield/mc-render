@@ -4,19 +4,27 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
 
+use rustc_hash::FxHashSet;
+
 use mc_render::assets::{AssetPack, decode_png};
-use mc_render::bedrock::{BedrockAnimationSet, BedrockModel, is_default_additive_clip};
-use mc_render::player::{PlayerAnimationSet, load_player_skin};
+use mc_render::bedrock::{
+    BedrockAnimationSet, BedrockModel, BedrockPoseOverrides, is_default_additive_clip,
+};
+use mc_render::player::{
+    PlayerAnimationSet, Wearable, load_armor_texture, load_player_skin, parse_hex_tint,
+};
 use mc_render::preview::{
-    BenchMetrics, BgMode, MeshRenderer, PlayerRenderAssets, SceneBlueprint, ViewScratch,
-    WeaponAssembly, WeaponAttachment, WeaponRenderConfig, WeaponView, auto_frame_camera,
-    build_block_preview_scene, build_scene_blueprint, parse_yaw_pitch, peak_rss_kb,
-    render_scene_contact_sheet, render_scene_turntable, render_weapon_contact_sheet_with_config,
+    BenchMetrics, BgMode, CharacterAppearance, CharacterRenderConfig, CharacterView,
+    ItemRenderConfig, ItemRenderMesh, ItemView, LoadedSceneEntity, MeshRenderer, PassengerSpec,
+    SceneBlueprint, ViewScratch, WeaponAssembly, WeaponAttachment, WeaponRenderConfig, WeaponView,
+    auto_frame_camera, build_block_preview_scene, build_scene_blueprint, load_blueprint_entities,
+    parse_passenger_spec, parse_yaw_pitch, peak_rss_kb, render_character_sheet,
+    render_character_single, render_character_video, render_item_sheet, render_item_single,
+    render_item_video, render_scene_contact_sheet_with_entities, render_scene_frame_with_entities,
+    render_scene_turntable_with_entities, render_weapon_contact_sheet_with_config,
     render_weapon_filmstrip_with_config, render_weapon_video_with_config, write_image_output,
 };
-use mc_render::renderer::{
-    Backdrop, Camera, render_panorama, render_png_env, render_rgb_with_backdrop,
-};
+use mc_render::renderer::{Backdrop, Camera, render_panorama, render_png_env};
 use mc_render::sky::{Environment, Weather};
 use mc_render::worker::run_stdio_loop;
 use mc_render::world::load_world;
@@ -59,7 +67,10 @@ fn main() -> ExitCode {
         Some("worker") => run_worker(&args[1..]),
         Some("preview-block") => run_preview_block(&args[1..]),
         Some("preview-scene") => run_preview_scene(&args[1..]),
-        Some("preview-weapon") => run_preview_weapon(&args[1..]),
+        Some("preview-weapon") => run_preview_weapon(&args[1..], "preview-weapon"),
+        Some("preview-entity") => run_preview_weapon(&args[1..], "preview-entity"),
+        Some("preview-character") => run_preview_character(&args[1..]),
+        Some("preview-item") => run_preview_item(&args[1..]),
         _ => run_worker(&args),
     }
 }
@@ -292,6 +303,8 @@ fn run_preview_block(args: &[String]) -> ExitCode {
     let mut out_path: Option<PathBuf> = None;
     let mut angle: Option<(f64, f64)> = None;
     let mut turntable: Option<usize> = None;
+    let mut turntable_flag = false;
+    let mut duration: Option<f64> = None;
     let mut fps: u32 = 30;
 
     let mut i = 0;
@@ -306,6 +319,19 @@ fn run_preview_block(args: &[String]) -> ExitCode {
             "--scale-ref" => {
                 scale_ref = true;
                 i += 1;
+                continue;
+            }
+            "--turntable" => {
+                turntable_flag = true;
+                if let Some(next_tok) = args.get(i + 1)
+                    && !next_tok.starts_with('-')
+                    && let Ok(n) = next_tok.parse::<usize>()
+                {
+                    turntable = Some(n);
+                    i += 2;
+                } else {
+                    i += 1;
+                }
                 continue;
             }
             "--help" | "-h" => {
@@ -331,7 +357,7 @@ fn run_preview_block(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 }
             },
-            ("--turntable", Some(v)) => turntable = Some(parse_or_exit("--turntable", v)),
+            ("--duration", Some(v)) => duration = Some(parse_or_exit("--duration", v)),
             ("--fps", Some(v)) => fps = parse_or_exit::<u32>("--fps", v).clamp(1, 120),
             _ => {
                 eprintln!("mc-render preview-block: invalid or incomplete flag {key:?}");
@@ -339,6 +365,11 @@ fn run_preview_block(args: &[String]) -> ExitCode {
             }
         }
         i += 2;
+    }
+
+    if turntable_flag && turntable.is_none() {
+        let secs = duration.unwrap_or(3.0).max(1.0 / f64::from(fps));
+        turntable = Some((secs * f64::from(fps)).round().max(1.0) as usize);
     }
 
     let Some(spec) = block_spec else {
@@ -370,6 +401,7 @@ fn run_preview_block(args: &[String]) -> ExitCode {
         "preview-block",
         &scene,
         assets.as_ref(),
+        &[],
         bounds,
         width,
         height,
@@ -392,6 +424,8 @@ fn run_preview_scene(args: &[String]) -> ExitCode {
     let mut out_path: Option<PathBuf> = None;
     let mut angle: Option<(f64, f64)> = None;
     let mut turntable: Option<usize> = None;
+    let mut turntable_flag = false;
+    let mut duration: Option<f64> = None;
     let mut fps: u32 = 30;
 
     let mut i = 0;
@@ -401,6 +435,19 @@ fn run_preview_scene(args: &[String]) -> ExitCode {
             "--scale-ref" => {
                 scale_ref = true;
                 i += 1;
+                continue;
+            }
+            "--turntable" => {
+                turntable_flag = true;
+                if let Some(next_tok) = args.get(i + 1)
+                    && !next_tok.starts_with('-')
+                    && let Ok(n) = next_tok.parse::<usize>()
+                {
+                    turntable = Some(n);
+                    i += 2;
+                } else {
+                    i += 1;
+                }
                 continue;
             }
             "--help" | "-h" => {
@@ -426,7 +473,7 @@ fn run_preview_scene(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 }
             },
-            ("--turntable", Some(v)) => turntable = Some(parse_or_exit("--turntable", v)),
+            ("--duration", Some(v)) => duration = Some(parse_or_exit("--duration", v)),
             ("--fps", Some(v)) => fps = parse_or_exit::<u32>("--fps", v).clamp(1, 120),
             _ => {
                 eprintln!("mc-render preview-scene: invalid or incomplete flag {key:?}");
@@ -434,6 +481,11 @@ fn run_preview_scene(args: &[String]) -> ExitCode {
             }
         }
         i += 2;
+    }
+
+    if turntable_flag && turntable.is_none() {
+        let secs = duration.unwrap_or(3.0).max(1.0 / f64::from(fps));
+        turntable = Some((secs * f64::from(fps)).round().max(1.0) as usize);
     }
 
     let Some(bp_path) = scene_path else {
@@ -469,18 +521,40 @@ fn run_preview_scene(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let (scene, bounds) = match build_scene_blueprint(assets.as_ref(), &blueprint, scale_ref) {
+    let has_blocks = !blueprint.blocks.is_empty() || !blueprint.layers.is_empty();
+    let (scene, mut bounds) = match build_scene_blueprint(assets.as_ref(), &blueprint, scale_ref) {
         Ok(v) => v,
         Err(err) => {
             eprintln!("mc-render preview-scene: {err}");
             return ExitCode::FAILURE;
         }
     };
+    let entities = match load_blueprint_entities(&blueprint, bp_path.parent()) {
+        Ok(e) => e,
+        Err(err) => {
+            eprintln!("mc-render preview-scene: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut ent_bounds: Option<mc_render::math::Aabb> = None;
+    for ent in &entities {
+        if let Some(eb) = ent.bounds {
+            ent_bounds = Some(ent_bounds.map_or(eb, |cur| cur.union(eb)));
+        }
+    }
+    if let Some(eb) = ent_bounds {
+        bounds = if has_blocks || scale_ref || blueprint.scale_ref {
+            bounds.union(eb)
+        } else {
+            eb
+        };
+    }
 
     finish_scene_preview(
         "preview-scene",
         &scene,
         assets.as_ref(),
+        &entities,
         bounds,
         width,
         height,
@@ -497,6 +571,7 @@ fn finish_scene_preview(
     subcmd: &str,
     scene: &mc_render::world::WorldScene,
     assets: Option<&AssetPack>,
+    entities: &[LoadedSceneEntity],
     bounds: mc_render::math::Aabb,
     width: u32,
     height: u32,
@@ -508,8 +583,8 @@ fn finish_scene_preview(
 ) -> ExitCode {
     let t0 = Instant::now();
     if let Some(frames) = turntable {
-        if let Err(err) = render_scene_turntable(
-            scene, assets, bounds, width, height, frames, fps, backdrop, out,
+        if let Err(err) = render_scene_turntable_with_entities(
+            scene, assets, entities, bounds, width, height, frames, fps, backdrop, out,
         ) {
             eprintln!("mc-render {subcmd}: {err}");
             return ExitCode::FAILURE;
@@ -528,11 +603,12 @@ fn finish_scene_preview(
 
     let (out_w, out_h, rgb) = if let Some((yaw, pitch)) = angle {
         let cam = auto_frame_camera(bounds, yaw, pitch, 36.0, width, height, 0.14);
-        let (norm, rgb) =
-            render_rgb_with_backdrop(scene, assets, cam, Environment::default(), backdrop);
+        let (norm, rgb) = render_scene_frame_with_entities(scene, assets, entities, cam, backdrop);
         (norm.width, norm.height, rgb)
     } else {
-        render_scene_contact_sheet(scene, assets, bounds, width, height, backdrop)
+        render_scene_contact_sheet_with_entities(
+            scene, assets, entities, bounds, width, height, backdrop,
+        )
     };
 
     match write_image_output(out, out_w, out_h, &rgb, false) {
@@ -596,26 +672,174 @@ fn load_texture_file(path: &Path) -> Result<Arc<mc_render::assets::TexImage>, St
         .ok_or_else(|| format!("invalid PNG texture: {}", path.display()))
 }
 
-fn run_preview_weapon(args: &[String]) -> ExitCode {
+#[derive(Default)]
+struct CharacterCliArgs {
+    skin_path: Option<PathBuf>,
+    slim: bool,
+    hide_skin_outer: bool,
+    keep_skin_outer: bool,
+    armor_layer1_path: Option<PathBuf>,
+    armor_layer2_path: Option<PathBuf>,
+    armor_tint: Option<String>,
+    wearable_specs: Vec<String>,
+}
+
+impl CharacterCliArgs {
+    fn try_consume(&mut self, args: &[String], idx: &mut usize) -> bool {
+        let key = args[*idx].as_str();
+        match key {
+            "--slim" => {
+                self.slim = true;
+                *idx += 1;
+                return true;
+            }
+            "--hide-skin-outer" => {
+                self.hide_skin_outer = true;
+                *idx += 1;
+                return true;
+            }
+            "--keep-skin-outer" => {
+                self.keep_skin_outer = true;
+                *idx += 1;
+                return true;
+            }
+            _ => {}
+        }
+        let Some(val) = args.get(*idx + 1).map(String::as_str) else {
+            return false;
+        };
+        match key {
+            "--skin" => self.skin_path = Some(PathBuf::from(val)),
+            "--armor-layer1" => self.armor_layer1_path = Some(PathBuf::from(val)),
+            "--armor-layer2" => self.armor_layer2_path = Some(PathBuf::from(val)),
+            "--armor-tint" => self.armor_tint = Some(val.to_owned()),
+            "--wearable" => self.wearable_specs.push(val.to_owned()),
+            _ => return false,
+        }
+        *idx += 2;
+        true
+    }
+
+    fn load(&self) -> Result<CharacterAppearance, String> {
+        let skin = match &self.skin_path {
+            Some(p) => Some(load_player_skin(p)?),
+            None => None,
+        };
+        let tint = match &self.armor_tint {
+            Some(spec) => Some(parse_hex_tint(spec)?),
+            None => None,
+        };
+        let armor_layer1 = match &self.armor_layer1_path {
+            Some(p) => Some(load_armor_texture(p, tint)?),
+            None => None,
+        };
+        let armor_layer2 = match &self.armor_layer2_path {
+            Some(p) => Some(load_armor_texture(p, tint)?),
+            None => None,
+        };
+        let mut wearables = Vec::with_capacity(self.wearable_specs.len());
+        for spec in &self.wearable_specs {
+            let Some((geo_str, tex_str)) = spec.split_once('=') else {
+                return Err(format!(
+                    "invalid --wearable {spec:?}: expected <geo.json>=<tex.png>"
+                ));
+            };
+            let w = Wearable::load(Path::new(geo_str.trim()), Path::new(tex_str.trim()))?;
+            wearables.push(Arc::new(w));
+        }
+        Ok(CharacterAppearance {
+            skin,
+            slim: self.slim,
+            hide_skin_outer: self.hide_skin_outer,
+            keep_skin_outer: self.keep_skin_outer,
+            armor_layer1,
+            armor_layer2,
+            wearables,
+        })
+    }
+}
+
+fn parse_bone_vec3_spec(flag: &str, spec: &str) -> Result<(String, [f64; 3]), String> {
+    let Some((bone, vals)) = spec.split_once('=') else {
+        return Err(format!(
+            "invalid {flag} {spec:?}: expected <bone>=<x>,<y>,<z>"
+        ));
+    };
+    let bone = bone.trim();
+    if bone.is_empty() {
+        return Err(format!("empty bone name in {flag} {spec:?}"));
+    }
+    let parts: Vec<&str> = vals.split(',').collect();
+    if parts.len() != 3 {
+        return Err(format!(
+            "invalid {flag} {spec:?}: expected 3 comma-separated values"
+        ));
+    }
+    let mut out = [0.0f64; 3];
+    for (dst, raw) in out.iter_mut().zip(parts.iter()) {
+        let v: f64 = raw
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid number {raw:?} in {flag} {spec:?}"))?;
+        if !v.is_finite() {
+            return Err(format!("non-finite number in {flag} {spec:?}"));
+        }
+        *dst = v;
+    }
+    Ok((bone.to_owned(), out))
+}
+
+fn insert_csv_names(set: &mut FxHashSet<String>, raw: &str) {
+    for tok in raw.split(',') {
+        let trimmed = tok.trim();
+        if !trimmed.is_empty() {
+            set.insert(trimmed.to_owned());
+        }
+    }
+}
+
+fn is_video_output_path(path: &Path) -> bool {
+    if path == Path::new("-") {
+        return true;
+    }
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("mp4")
+                || ext.eq_ignore_ascii_case("webm")
+                || ext.eq_ignore_ascii_case("raw")
+        })
+}
+
+fn run_preview_weapon(args: &[String], subcmd: &str) -> ExitCode {
     let mut geo_path: Option<PathBuf> = None;
     let mut geo_name: Option<String> = None;
     let mut tex_path: Option<PathBuf> = None;
+    let mut emissive_tex_path: Option<PathBuf> = None;
     let mut attach_specs: Vec<String> = Vec::new();
     let mut anim_path: Option<PathBuf> = None;
     let mut clip_name: Option<String> = None;
     let mut base_anim_name: Option<String> = None;
     let mut force_additive = false;
     let mut hands = false;
-    let mut skin_path: Option<PathBuf> = None;
+    let mut char_args = CharacterCliArgs::default();
     let mut fov_override: Option<f64> = None;
     let mut player_anim_path: Option<PathBuf> = None;
     let mut player_clip_name: Option<String> = None;
     let mut tp_scale: f64 = 0.75;
+    let mut overrides = BedrockPoseOverrides::default();
+    let mut emissive_bones: FxHashSet<String> = FxHashSet::default();
+    let mut camera_bone: Option<String> = None;
+    let mut passengers: Vec<PassengerSpec> = Vec::new();
+    let mut floor = false;
+    let mut scale_ref = false;
     let mut list_clips = false;
     let mut sheet = false;
     let mut filmstrip: Option<usize> = None;
     let mut fps: Option<u32> = None;
     let mut turntable: Option<f64> = None;
+    let mut turntable_flag = false;
+    let mut duration_override: Option<f64> = None;
     let mut time_s: Option<f64> = None;
     let mut view: Option<WeaponView> = None;
     let mut width: Option<u32> = None;
@@ -627,6 +851,9 @@ fn run_preview_weapon(args: &[String]) -> ExitCode {
 
     let mut i = 0;
     while i < args.len() {
+        if char_args.try_consume(args, &mut i) {
+            continue;
+        }
         let key = args[i].as_str();
         match key {
             "--list-clips" => {
@@ -654,6 +881,34 @@ fn run_preview_weapon(args: &[String]) -> ExitCode {
                 i += 1;
                 continue;
             }
+            "--floor" => {
+                floor = true;
+                i += 1;
+                continue;
+            }
+            "--scale-ref" => {
+                scale_ref = true;
+                i += 1;
+                continue;
+            }
+            "--transparent" => {
+                bg = BgMode::Transparent;
+                i += 1;
+                continue;
+            }
+            "--turntable" => {
+                turntable_flag = true;
+                if let Some(next_tok) = args.get(i + 1)
+                    && !next_tok.starts_with('-')
+                    && let Ok(secs) = next_tok.parse::<f64>()
+                {
+                    turntable = Some(secs);
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
             "--help" | "-h" => {
                 print_usage();
                 return ExitCode::SUCCESS;
@@ -665,30 +920,59 @@ fn run_preview_weapon(args: &[String]) -> ExitCode {
             ("--geo", Some(v)) => geo_path = Some(PathBuf::from(v)),
             ("--geo-name", Some(v)) => geo_name = Some(v.to_owned()),
             ("--texture", Some(v)) => tex_path = Some(PathBuf::from(v)),
+            ("--emissive-texture", Some(v)) => emissive_tex_path = Some(PathBuf::from(v)),
             ("--attach", Some(v)) => attach_specs.push(v.to_owned()),
             ("--anim", Some(v)) => anim_path = Some(PathBuf::from(v)),
             ("--clip", Some(v)) => clip_name = Some(v.to_owned()),
             ("--base-anim", Some(v)) => base_anim_name = Some(v.to_owned()),
-            ("--skin", Some(v)) => skin_path = Some(PathBuf::from(v)),
             ("--fov", Some(v)) => fov_override = Some(parse_or_exit("--fov", v)),
             ("--player-anim", Some(v)) => player_anim_path = Some(PathBuf::from(v)),
             ("--player-clip", Some(v)) => player_clip_name = Some(v.to_owned()),
+            ("--hide-bones", Some(v)) => insert_csv_names(&mut overrides.hide_bones, v),
+            ("--show-bones", Some(v)) => insert_csv_names(&mut overrides.show_bones, v),
+            ("--emissive-bones", Some(v)) => insert_csv_names(&mut emissive_bones, v),
+            ("--camera-bone", Some(v)) => camera_bone = Some(v.to_owned()),
+            ("--bone-rot", Some(v)) => match parse_bone_vec3_spec("--bone-rot", v) {
+                Ok((b, rot)) => {
+                    overrides.bone_rot.insert(b, rot);
+                }
+                Err(e) => {
+                    eprintln!("mc-render {subcmd}: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            ("--bone-pos", Some(v)) => match parse_bone_vec3_spec("--bone-pos", v) {
+                Ok((b, pos)) => {
+                    overrides.bone_pos.insert(b, pos);
+                }
+                Err(e) => {
+                    eprintln!("mc-render {subcmd}: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            ("--passenger", Some(v)) => match parse_passenger_spec(v) {
+                Ok(spec) => passengers.push(spec),
+                Err(e) => {
+                    eprintln!("mc-render {subcmd}: {e}");
+                    return ExitCode::from(2);
+                }
+            },
             ("--tp-scale", Some(v)) => {
                 let s: f64 = parse_or_exit("--tp-scale", v);
                 if !s.is_finite() || s <= 0.0 {
-                    eprintln!("mc-render preview-weapon: --tp-scale must be positive");
+                    eprintln!("mc-render {subcmd}: --tp-scale must be positive");
                     return ExitCode::from(2);
                 }
                 tp_scale = s;
             }
             ("--filmstrip", Some(v)) => filmstrip = Some(parse_or_exit("--filmstrip", v)),
             ("--fps", Some(v)) => fps = Some(parse_or_exit::<u32>("--fps", v).clamp(1, 120)),
-            ("--turntable", Some(v)) => turntable = Some(parse_or_exit("--turntable", v)),
+            ("--duration", Some(v)) => duration_override = Some(parse_or_exit("--duration", v)),
             ("--time", Some(v)) => time_s = Some(parse_or_exit("--time", v)),
             ("--view", Some(v)) => match WeaponView::parse(v) {
                 Ok(wv) => view = Some(wv),
                 Err(e) => {
-                    eprintln!("mc-render preview-weapon: {e}");
+                    eprintln!("mc-render {subcmd}: {e}");
                     return ExitCode::from(2);
                 }
             },
@@ -700,7 +984,7 @@ fn run_preview_weapon(args: &[String]) -> ExitCode {
             ("--bg", Some("transparent")) => bg = BgMode::Transparent,
             ("--out" | "-o", Some(v)) => out_path = Some(PathBuf::from(v)),
             _ => {
-                eprintln!("mc-render preview-weapon: invalid or incomplete flag {key:?}");
+                eprintln!("mc-render {subcmd}: invalid or incomplete flag {key:?}");
                 return ExitCode::from(2);
             }
         }
@@ -711,14 +995,14 @@ fn run_preview_weapon(args: &[String]) -> ExitCode {
         let bytes = match std::fs::read(apath) {
             Ok(b) => b,
             Err(err) => {
-                eprintln!("mc-render preview-weapon: read {}: {err}", apath.display());
+                eprintln!("mc-render {subcmd}: read {}: {err}", apath.display());
                 return ExitCode::FAILURE;
             }
         };
         match BedrockAnimationSet::parse(&bytes) {
             Ok(set) => Some(set),
             Err(err) => {
-                eprintln!("mc-render preview-weapon: {err}");
+                eprintln!("mc-render {subcmd}: {err}");
                 return ExitCode::FAILURE;
             }
         }
@@ -730,14 +1014,14 @@ fn run_preview_weapon(args: &[String]) -> ExitCode {
         let bytes = match std::fs::read(ppath) {
             Ok(b) => b,
             Err(err) => {
-                eprintln!("mc-render preview-weapon: read {}: {err}", ppath.display());
+                eprintln!("mc-render {subcmd}: read {}: {err}", ppath.display());
                 return ExitCode::FAILURE;
             }
         };
         match PlayerAnimationSet::parse(&bytes) {
             Ok(set) => Some(set),
             Err(err) => {
-                eprintln!("mc-render preview-weapon: {err}");
+                eprintln!("mc-render {subcmd}: {err}");
                 return ExitCode::FAILURE;
             }
         }
@@ -747,7 +1031,7 @@ fn run_preview_weapon(args: &[String]) -> ExitCode {
 
     if list_clips {
         if anim_set.is_none() && player_anim_set.is_none() {
-            eprintln!("mc-render preview-weapon: --list-clips requires --anim or --player-anim");
+            eprintln!("mc-render {subcmd}: --list-clips requires --anim or --player-anim");
             return ExitCode::from(2);
         }
         if let Some(ref set) = anim_set {
@@ -776,52 +1060,56 @@ fn run_preview_weapon(args: &[String]) -> ExitCode {
     }
 
     let Some(geo_file) = geo_path else {
-        eprintln!("mc-render preview-weapon: --geo <model.geo.json> is required");
+        eprintln!("mc-render {subcmd}: --geo <model.geo.json> is required");
         return ExitCode::from(2);
     };
     let Some(tex_file) = tex_path else {
-        eprintln!("mc-render preview-weapon: --texture <tex.png> is required");
+        eprintln!("mc-render {subcmd}: --texture <tex.png> is required");
         return ExitCode::from(2);
     };
     let Some(out) = out_path else {
-        eprintln!("mc-render preview-weapon: --out <path> is required");
+        eprintln!("mc-render {subcmd}: --out <path> is required");
         return ExitCode::from(2);
     };
 
     let geo_bytes = match std::fs::read(&geo_file) {
         Ok(b) => b,
         Err(err) => {
-            eprintln!(
-                "mc-render preview-weapon: read {}: {err}",
-                geo_file.display()
-            );
+            eprintln!("mc-render {subcmd}: read {}: {err}", geo_file.display());
             return ExitCode::FAILURE;
         }
     };
     let model = match BedrockModel::parse(&geo_bytes, geo_name.as_deref()) {
         Ok(m) => m,
         Err(err) => {
-            eprintln!("mc-render preview-weapon: {err}");
+            eprintln!("mc-render {subcmd}: {err}");
             return ExitCode::FAILURE;
         }
     };
     let texture = match load_texture_file(&tex_file) {
         Ok(t) => t,
         Err(err) => {
-            eprintln!("mc-render preview-weapon: {err}");
+            eprintln!("mc-render {subcmd}: {err}");
             return ExitCode::FAILURE;
         }
     };
-    let skin = if let Some(ref spath) = skin_path {
-        match load_player_skin(spath) {
-            Ok(s) => Some(s),
+    let emissive_texture = if let Some(ref em_file) = emissive_tex_path {
+        match load_texture_file(em_file) {
+            Ok(t) => Some(t),
             Err(err) => {
-                eprintln!("mc-render preview-weapon: {err}");
+                eprintln!("mc-render {subcmd}: {err}");
                 return ExitCode::FAILURE;
             }
         }
     } else {
         None
+    };
+    let appearance = match char_args.load() {
+        Ok(a) => a,
+        Err(err) => {
+            eprintln!("mc-render {subcmd}: {err}");
+            return ExitCode::FAILURE;
+        }
     };
 
     let mut attachments = Vec::with_capacity(attach_specs.len());
@@ -829,17 +1117,14 @@ fn run_preview_weapon(args: &[String]) -> ExitCode {
         let (target, att_geo, att_tex, scale) = match parse_attach_spec(spec) {
             Ok(v) => v,
             Err(err) => {
-                eprintln!("mc-render preview-weapon: {err}");
+                eprintln!("mc-render {subcmd}: {err}");
                 return ExitCode::from(2);
             }
         };
         let att_bytes = match std::fs::read(&att_geo) {
             Ok(b) => b,
             Err(err) => {
-                eprintln!(
-                    "mc-render preview-weapon: read {}: {err}",
-                    att_geo.display()
-                );
+                eprintln!("mc-render {subcmd}: read {}: {err}", att_geo.display());
                 return ExitCode::FAILURE;
             }
         };
@@ -847,7 +1132,7 @@ fn run_preview_weapon(args: &[String]) -> ExitCode {
             Ok(m) => m,
             Err(err) => {
                 eprintln!(
-                    "mc-render preview-weapon: attachment {}: {err}",
+                    "mc-render {subcmd}: attachment {}: {err}",
                     att_geo.display()
                 );
                 return ExitCode::FAILURE;
@@ -856,7 +1141,7 @@ fn run_preview_weapon(args: &[String]) -> ExitCode {
         let att_texture = match load_texture_file(&att_tex) {
             Ok(t) => t,
             Err(err) => {
-                eprintln!("mc-render preview-weapon: {err}");
+                eprintln!("mc-render {subcmd}: {err}");
                 return ExitCode::FAILURE;
             }
         };
@@ -872,13 +1157,13 @@ fn run_preview_weapon(args: &[String]) -> ExitCode {
 
     let base_clip = if let Some(ref bname) = base_anim_name {
         let Some(ref set) = anim_set else {
-            eprintln!("mc-render preview-weapon: --base-anim requires --anim");
+            eprintln!("mc-render {subcmd}: --base-anim requires --anim");
             return ExitCode::from(2);
         };
         match set.clips.get(bname) {
             Some(c) => Some(c),
             None => {
-                eprintln!("mc-render preview-weapon: base clip {bname:?} not found");
+                eprintln!("mc-render {subcmd}: base clip {bname:?} not found");
                 return ExitCode::FAILURE;
             }
         }
@@ -888,13 +1173,13 @@ fn run_preview_weapon(args: &[String]) -> ExitCode {
 
     let overlay_clip = if let Some(ref cname) = clip_name {
         let Some(ref set) = anim_set else {
-            eprintln!("mc-render preview-weapon: --clip requires --anim");
+            eprintln!("mc-render {subcmd}: --clip requires --anim");
             return ExitCode::from(2);
         };
         match set.clips.get(cname) {
             Some(c) => Some(c),
             None => {
-                eprintln!("mc-render preview-weapon: clip {cname:?} not found");
+                eprintln!("mc-render {subcmd}: clip {cname:?} not found");
                 return ExitCode::FAILURE;
             }
         }
@@ -906,7 +1191,7 @@ fn run_preview_weapon(args: &[String]) -> ExitCode {
         let primary = match pset.resolve_clip(player_clip_name.as_deref()) {
             Ok(c) => c,
             Err(err) => {
-                eprintln!("mc-render preview-weapon: {err}");
+                eprintln!("mc-render {subcmd}: {err}");
                 return ExitCode::FAILURE;
             }
         };
@@ -914,7 +1199,7 @@ fn run_preview_weapon(args: &[String]) -> ExitCode {
         (primary, lower)
     } else {
         if player_clip_name.is_some() {
-            eprintln!("mc-render preview-weapon: --player-clip requires --player-anim");
+            eprintln!("mc-render {subcmd}: --player-clip requires --player-anim");
             return ExitCode::from(2);
         }
         (None, None)
@@ -923,6 +1208,7 @@ fn run_preview_weapon(args: &[String]) -> ExitCode {
     let additive = force_additive
         || (base_clip.is_some() && clip_name.as_deref().is_some_and(is_default_additive_clip));
 
+    let skin = appearance.skin.clone();
     let cfg = WeaponRenderConfig {
         base_clip,
         overlay_clip,
@@ -933,6 +1219,14 @@ fn run_preview_weapon(args: &[String]) -> ExitCode {
         player_clip,
         player_lower_clip,
         tp_scale,
+        overrides,
+        emissive_bones,
+        emissive_texture,
+        camera_bone,
+        passengers,
+        floor,
+        scale_ref,
+        appearance,
     };
 
     let assembly = WeaponAssembly {
@@ -941,10 +1235,19 @@ fn run_preview_weapon(args: &[String]) -> ExitCode {
         attachments,
     };
 
+    if turntable_flag && turntable.is_none() {
+        let clip_dur = cfg.effective_duration();
+        turntable = Some(duration_override.unwrap_or(if clip_dur > 1e-6 { clip_dur } else { 3.0 }));
+    } else if let Some(dur) = duration_override
+        && turntable.is_some()
+    {
+        turntable = Some(dur);
+    }
+
     if let Some(count) = filmstrip {
         if !cfg.has_any_clip() {
             eprintln!(
-                "mc-render preview-weapon: --filmstrip requires --anim/--clip, --base-anim, or --player-anim"
+                "mc-render {subcmd}: --filmstrip requires --anim/--clip, --base-anim, or --player-anim"
             );
             return ExitCode::from(2);
         }
@@ -959,7 +1262,7 @@ fn run_preview_weapon(args: &[String]) -> ExitCode {
             &assembly, &cfg, count, wview, tile_w, tile_h, aa, bg,
         );
         if let Err(err) = write_image_output(&out, out_w, out_h, &pixels, is_rgba) {
-            eprintln!("mc-render preview-weapon: {err}");
+            eprintln!("mc-render {subcmd}: {err}");
             return ExitCode::FAILURE;
         }
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -981,7 +1284,7 @@ fn run_preview_weapon(args: &[String]) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let is_video = fps.is_some() || turntable.is_some();
+    let is_video = fps.is_some() || turntable.is_some() || is_video_output_path(&out);
     if is_video && !sheet {
         let target_fps = fps.unwrap_or(30);
         let wview = view.unwrap_or(WeaponView::IsoFl);
@@ -990,8 +1293,9 @@ fn run_preview_weapon(args: &[String]) -> ExitCode {
         let w = width.unwrap_or(default_w);
         let h = height.unwrap_or(default_h);
         let aa = ssaa.unwrap_or(1);
+        let tt_secs = turntable.or(duration_override);
         match render_weapon_video_with_config(
-            &assembly, &cfg, turntable, wview, w, h, target_fps, aa, bg, &out,
+            &assembly, &cfg, tt_secs, wview, w, h, target_fps, aa, bg, &out,
         ) {
             Ok(metrics) => {
                 if bench {
@@ -1012,7 +1316,7 @@ fn run_preview_weapon(args: &[String]) -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             Err(err) => {
-                eprintln!("mc-render preview-weapon: {err}");
+                eprintln!("mc-render {subcmd}: {err}");
                 return ExitCode::FAILURE;
             }
         }
@@ -1027,8 +1331,8 @@ fn run_preview_weapon(args: &[String]) -> ExitCode {
         let h = height.unwrap_or(default_h);
         let aa = ssaa.unwrap_or(2);
         let t = time_s.unwrap_or(0.0);
-        let bounds = assembly.bounds_at_config(&cfg, t);
-        let player_assets = PlayerRenderAssets::from_skin(cfg.skin.clone());
+        let player_assets = cfg.build_player_assets();
+        let bounds = assembly.framing_bounds_at_config(&cfg, &player_assets, t);
         let tp_bounds = if matches!(wview, WeaponView::ThirdPerson | WeaponView::Fp3p) {
             assembly.thirdperson_bounds(&cfg, &player_assets.rig, cfg.effective_duration())
         } else {
@@ -1070,7 +1374,7 @@ fn run_preview_weapon(args: &[String]) -> ExitCode {
             );
         }
         if let Err(err) = write_image_output(&out, w, h, &pixels, is_rgba) {
-            eprintln!("mc-render preview-weapon: {err}");
+            eprintln!("mc-render {subcmd}: {err}");
             return ExitCode::FAILURE;
         }
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1100,7 +1404,7 @@ fn run_preview_weapon(args: &[String]) -> ExitCode {
     let (out_w, out_h, pixels, is_rgba) =
         render_weapon_contact_sheet_with_config(&assembly, &cfg, t, tile_w, tile_h, aa, bg);
     if let Err(err) = write_image_output(&out, out_w, out_h, &pixels, is_rgba) {
-        eprintln!("mc-render preview-weapon: {err}");
+        eprintln!("mc-render {subcmd}: {err}");
         return ExitCode::FAILURE;
     }
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1120,6 +1424,556 @@ fn run_preview_weapon(args: &[String]) -> ExitCode {
         });
     }
     ExitCode::SUCCESS
+}
+
+fn run_preview_character(args: &[String]) -> ExitCode {
+    let mut char_args = CharacterCliArgs::default();
+    let mut player_anim_path: Option<PathBuf> = None;
+    let mut player_clip_name: Option<String> = None;
+    let mut time_s: f64 = 0.0;
+    let mut view: Option<CharacterView> = None;
+    let mut turntable_flag = false;
+    let mut duration: Option<f64> = None;
+    let mut fps: Option<u32> = None;
+    let mut fov: Option<f64> = None;
+    let mut width: Option<u32> = None;
+    let mut height: Option<u32> = None;
+    let mut ssaa: Option<u32> = None;
+    let mut floor_opt: Option<bool> = None;
+    let mut bg = BgMode::Dark;
+    let mut out_path: Option<PathBuf> = None;
+    let mut bench = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        if char_args.try_consume(args, &mut i) {
+            continue;
+        }
+        let key = args[i].as_str();
+        match key {
+            "--floor" => {
+                floor_opt = Some(true);
+                i += 1;
+                continue;
+            }
+            "--no-floor" => {
+                floor_opt = Some(false);
+                i += 1;
+                continue;
+            }
+            "--transparent" => {
+                bg = BgMode::Transparent;
+                i += 1;
+                continue;
+            }
+            "--bench" => {
+                bench = true;
+                i += 1;
+                continue;
+            }
+            "--turntable" => {
+                turntable_flag = true;
+                if let Some(next_tok) = args.get(i + 1)
+                    && !next_tok.starts_with('-')
+                    && let Ok(secs) = next_tok.parse::<f64>()
+                {
+                    duration = Some(secs);
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            "--help" | "-h" => {
+                print_usage();
+                return ExitCode::SUCCESS;
+            }
+            _ => {}
+        }
+        let next = args.get(i + 1).map(String::as_str);
+        match (key, next) {
+            ("--player-anim", Some(v)) => player_anim_path = Some(PathBuf::from(v)),
+            ("--player-clip", Some(v)) => player_clip_name = Some(v.to_owned()),
+            ("--time", Some(v)) => time_s = parse_or_exit("--time", v),
+            ("--view", Some(v)) => match CharacterView::parse(v) {
+                Ok(cv) => view = Some(cv),
+                Err(e) => {
+                    eprintln!("mc-render preview-character: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            ("--fps", Some(v)) => fps = Some(parse_or_exit::<u32>("--fps", v).clamp(1, 120)),
+            ("--duration", Some(v)) => duration = Some(parse_or_exit("--duration", v)),
+            ("--fov", Some(v)) => fov = Some(parse_or_exit("--fov", v)),
+            ("--width", Some(v)) => width = Some(parse_or_exit("--width", v)),
+            ("--height", Some(v)) => height = Some(parse_or_exit("--height", v)),
+            ("--ssaa", Some(v)) => ssaa = Some(parse_or_exit::<u32>("--ssaa", v).clamp(1, 2)),
+            ("--bg", Some("dark")) => bg = BgMode::Dark,
+            ("--bg", Some("light")) => bg = BgMode::Light,
+            ("--bg", Some("transparent")) => bg = BgMode::Transparent,
+            ("--out" | "-o", Some(v)) => out_path = Some(PathBuf::from(v)),
+            _ => {
+                eprintln!("mc-render preview-character: invalid or incomplete flag {key:?}");
+                return ExitCode::from(2);
+            }
+        }
+        i += 2;
+    }
+
+    let Some(out) = out_path else {
+        eprintln!("mc-render preview-character: --out <path> is required");
+        return ExitCode::from(2);
+    };
+
+    let appearance = match char_args.load() {
+        Ok(a) => a,
+        Err(err) => {
+            eprintln!("mc-render preview-character: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let player_anim_set = if let Some(ref ppath) = player_anim_path {
+        let bytes = match std::fs::read(ppath) {
+            Ok(b) => b,
+            Err(err) => {
+                eprintln!(
+                    "mc-render preview-character: read {}: {err}",
+                    ppath.display()
+                );
+                return ExitCode::FAILURE;
+            }
+        };
+        match PlayerAnimationSet::parse(&bytes) {
+            Ok(set) => Some(set),
+            Err(err) => {
+                eprintln!("mc-render preview-character: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+
+    let (player_clip, player_lower_clip) = if let Some(ref pset) = player_anim_set {
+        let primary = match pset.resolve_clip(player_clip_name.as_deref()) {
+            Ok(c) => c,
+            Err(err) => {
+                eprintln!("mc-render preview-character: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let lower = pset.lower_fallback_for(primary);
+        (primary, lower)
+    } else {
+        if player_clip_name.is_some() {
+            eprintln!("mc-render preview-character: --player-clip requires --player-anim");
+            return ExitCode::from(2);
+        }
+        (None, None)
+    };
+
+    let resolved_view = view.unwrap_or(CharacterView::Sheet);
+    let is_video = turntable_flag
+        || resolved_view == CharacterView::Turntable
+        || fps.is_some()
+        || is_video_output_path(&out);
+    let default_floor =
+        bg != BgMode::Transparent && (resolved_view == CharacterView::Sheet || is_video);
+    let floor = floor_opt.unwrap_or(default_floor);
+
+    let cfg = CharacterRenderConfig {
+        appearance,
+        player_clip,
+        player_lower_clip,
+        floor,
+        fov,
+    };
+
+    if is_video {
+        let target_fps = fps.unwrap_or(30);
+        let w = width.unwrap_or(640);
+        let h = height.unwrap_or(640);
+        let aa = ssaa.unwrap_or(1);
+        let v = if resolved_view == CharacterView::Sheet {
+            CharacterView::Front
+        } else {
+            resolved_view
+        };
+        match render_character_video(
+            &cfg,
+            v,
+            turntable_flag || resolved_view == CharacterView::Turntable,
+            duration,
+            w,
+            h,
+            target_fps,
+            aa,
+            bg,
+            &out,
+        ) {
+            Ok(metrics) => {
+                if bench {
+                    print_bench(&metrics);
+                } else {
+                    eprintln!(
+                        "rendered {} ({}x{}, {} frames @ {}fps, ssaa={}x) in {:.1}ms ({:.1} eff fps)",
+                        out.display(),
+                        metrics.width,
+                        metrics.height,
+                        metrics.frames,
+                        metrics.fps,
+                        metrics.ssaa,
+                        metrics.total_ms,
+                        metrics.effective_fps
+                    );
+                }
+                return ExitCode::SUCCESS;
+            }
+            Err(err) => {
+                eprintln!("mc-render preview-character: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    let t0 = Instant::now();
+    let (out_w, out_h, pixels, is_rgba) = if resolved_view == CharacterView::Sheet {
+        let tile_w = width.unwrap_or(360);
+        let tile_h = height.unwrap_or(480);
+        let aa = ssaa.unwrap_or(2);
+        render_character_sheet(&cfg, time_s, tile_w, tile_h, aa, bg)
+    } else {
+        let w = width.unwrap_or(512);
+        let h = height.unwrap_or(640);
+        let aa = ssaa.unwrap_or(2);
+        render_character_single(&cfg, resolved_view, time_s, w, h, aa, bg)
+    };
+    match write_image_output(&out, out_w, out_h, &pixels, is_rgba) {
+        Ok(bytes) => {
+            eprintln!(
+                "rendered {} ({}x{}, {} bytes) in {}ms",
+                out.display(),
+                out_w,
+                out_h,
+                bytes,
+                t0.elapsed().as_millis()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("mc-render preview-character: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_preview_item(args: &[String]) -> ExitCode {
+    let mut item_spec: Option<String> = None;
+    let mut assets_path: Option<PathBuf> = None;
+    let mut assets_dirs: Vec<PathBuf> = Vec::new();
+    let mut tint_spec: Option<String> = None;
+    let mut char_args = CharacterCliArgs::default();
+    let mut player_anim_path: Option<PathBuf> = None;
+    let mut player_clip_name: Option<String> = None;
+    let mut time_s: f64 = 0.0;
+    let mut view: Option<ItemView> = None;
+    let mut turntable_flag = false;
+    let mut duration: Option<f64> = None;
+    let mut fps: Option<u32> = None;
+    let mut fov: Option<f64> = None;
+    let mut floor = false;
+    let mut width: Option<u32> = None;
+    let mut height: Option<u32> = None;
+    let mut ssaa: Option<u32> = None;
+    let mut bg = BgMode::Dark;
+    let mut out_path: Option<PathBuf> = None;
+    let mut bench = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        if char_args.try_consume(args, &mut i) {
+            continue;
+        }
+        let key = args[i].as_str();
+        match key {
+            "--floor" => {
+                floor = true;
+                i += 1;
+                continue;
+            }
+            "--transparent" => {
+                bg = BgMode::Transparent;
+                i += 1;
+                continue;
+            }
+            "--bench" => {
+                bench = true;
+                i += 1;
+                continue;
+            }
+            "--turntable" => {
+                turntable_flag = true;
+                if let Some(next_tok) = args.get(i + 1)
+                    && !next_tok.starts_with('-')
+                    && let Ok(secs) = next_tok.parse::<f64>()
+                {
+                    duration = Some(secs);
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            "--help" | "-h" => {
+                print_usage();
+                return ExitCode::SUCCESS;
+            }
+            _ => {}
+        }
+        let next = args.get(i + 1).map(String::as_str);
+        match (key, next) {
+            ("--item" | "--model", Some(v)) => item_spec = Some(v.to_owned()),
+            ("--assets", Some(v)) => assets_path = Some(PathBuf::from(v)),
+            ("--assets-dir", Some(v)) => assets_dirs.push(PathBuf::from(v)),
+            ("--tint", Some(v)) => tint_spec = Some(v.to_owned()),
+            ("--player-anim", Some(v)) => player_anim_path = Some(PathBuf::from(v)),
+            ("--player-clip", Some(v)) => player_clip_name = Some(v.to_owned()),
+            ("--time", Some(v)) => time_s = parse_or_exit("--time", v),
+            ("--view", Some(v)) => match ItemView::parse(v) {
+                Ok(iv) => view = Some(iv),
+                Err(e) => {
+                    eprintln!("mc-render preview-item: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            ("--fps", Some(v)) => fps = Some(parse_or_exit::<u32>("--fps", v).clamp(1, 120)),
+            ("--duration", Some(v)) => duration = Some(parse_or_exit("--duration", v)),
+            ("--fov", Some(v)) => fov = Some(parse_or_exit("--fov", v)),
+            ("--width", Some(v)) => width = Some(parse_or_exit("--width", v)),
+            ("--height", Some(v)) => height = Some(parse_or_exit("--height", v)),
+            ("--ssaa", Some(v)) => ssaa = Some(parse_or_exit::<u32>("--ssaa", v).clamp(1, 2)),
+            ("--bg", Some("dark")) => bg = BgMode::Dark,
+            ("--bg", Some("light")) => bg = BgMode::Light,
+            ("--bg", Some("transparent")) => bg = BgMode::Transparent,
+            ("--out" | "-o", Some(v)) => out_path = Some(PathBuf::from(v)),
+            _ => {
+                eprintln!("mc-render preview-item: invalid or incomplete flag {key:?}");
+                return ExitCode::from(2);
+            }
+        }
+        i += 2;
+    }
+
+    let Some(spec) = item_spec else {
+        eprintln!("mc-render preview-item: --item <ns:id|model.json> is required");
+        return ExitCode::from(2);
+    };
+    let Some(out) = out_path else {
+        eprintln!("mc-render preview-item: --out <path> is required");
+        return ExitCode::from(2);
+    };
+
+    let assets = match load_assets_optional(assets_path, &assets_dirs) {
+        Ok(Some(a)) => a,
+        Ok(None) => {
+            eprintln!("mc-render preview-item: --assets-dir or --assets is required");
+            return ExitCode::from(2);
+        }
+        Err(err) => {
+            eprintln!("mc-render preview-item: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let baked_item = if Path::new(&spec).is_file() {
+        let raw = match std::fs::read(&spec) {
+            Ok(b) => b,
+            Err(err) => {
+                eprintln!("mc-render preview-item: read {spec}: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        match assets.resolve_item_json(&raw, &spec) {
+            Ok(item) => item,
+            Err(err) => {
+                eprintln!("mc-render preview-item: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        match assets.resolve_item(&spec) {
+            Some(item) => item,
+            None => {
+                eprintln!("mc-render preview-item: item model {spec:?} not found or empty");
+                return ExitCode::FAILURE;
+            }
+        }
+    };
+
+    let tint_override = match &tint_spec {
+        Some(t) => match parse_hex_tint(t) {
+            Ok(rgb) => Some(rgb),
+            Err(err) => {
+                eprintln!("mc-render preview-item: {err}");
+                return ExitCode::from(2);
+            }
+        },
+        None => None,
+    };
+
+    let appearance = match char_args.load() {
+        Ok(a) => a,
+        Err(err) => {
+            eprintln!("mc-render preview-item: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let player_anim_set = if let Some(ref ppath) = player_anim_path {
+        let bytes = match std::fs::read(ppath) {
+            Ok(b) => b,
+            Err(err) => {
+                eprintln!("mc-render preview-item: read {}: {err}", ppath.display());
+                return ExitCode::FAILURE;
+            }
+        };
+        match PlayerAnimationSet::parse(&bytes) {
+            Ok(set) => Some(set),
+            Err(err) => {
+                eprintln!("mc-render preview-item: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+
+    let (player_clip, player_lower_clip) = if let Some(ref pset) = player_anim_set {
+        let primary = match pset.resolve_clip(player_clip_name.as_deref()) {
+            Ok(c) => c,
+            Err(err) => {
+                eprintln!("mc-render preview-item: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let lower = pset.lower_fallback_for(primary);
+        (primary, lower)
+    } else {
+        if player_clip_name.is_some() {
+            eprintln!("mc-render preview-item: --player-clip requires --player-anim");
+            return ExitCode::from(2);
+        }
+        (None, None)
+    };
+
+    let mesh = ItemRenderMesh::from_baked_item(baked_item, tint_override);
+    let cfg = ItemRenderConfig {
+        appearance,
+        player_clip,
+        player_lower_clip,
+        fov,
+        floor,
+    };
+    let resolved_view = view.unwrap_or(ItemView::Sheet);
+    let is_video = turntable_flag || fps.is_some() || is_video_output_path(&out);
+
+    if is_video {
+        let target_fps = fps.unwrap_or(30);
+        let dur = duration.unwrap_or(3.0);
+        let default_w = if resolved_view == ItemView::Fp3p {
+            1280
+        } else {
+            640
+        };
+        let default_h = if resolved_view == ItemView::Fp3p {
+            360
+        } else {
+            640
+        };
+        let w = width.unwrap_or(default_w);
+        let h = height.unwrap_or(default_h);
+        let aa = ssaa.unwrap_or(1);
+        match render_item_video(
+            &mesh,
+            &cfg,
+            resolved_view,
+            dur,
+            w,
+            h,
+            target_fps,
+            aa,
+            bg,
+            &out,
+        ) {
+            Ok(metrics) => {
+                if bench {
+                    print_bench(&metrics);
+                } else {
+                    eprintln!(
+                        "rendered {} ({}x{}, {} frames @ {}fps, ssaa={}x) in {:.1}ms ({:.1} eff fps)",
+                        out.display(),
+                        metrics.width,
+                        metrics.height,
+                        metrics.frames,
+                        metrics.fps,
+                        metrics.ssaa,
+                        metrics.total_ms,
+                        metrics.effective_fps
+                    );
+                }
+                return ExitCode::SUCCESS;
+            }
+            Err(err) => {
+                eprintln!("mc-render preview-item: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    let t0 = Instant::now();
+    let (out_w, out_h, pixels, is_rgba) = if resolved_view == ItemView::Sheet {
+        let tile_w = width.unwrap_or(384);
+        let tile_h = height.unwrap_or(384);
+        let aa = ssaa.unwrap_or(2);
+        render_item_sheet(&mesh, &cfg, tile_w, tile_h, aa, bg)
+    } else {
+        let default_w = if resolved_view == ItemView::Fp3p {
+            1280
+        } else if resolved_view == ItemView::Gui {
+            256
+        } else {
+            640
+        };
+        let default_h = if resolved_view == ItemView::Fp3p {
+            360
+        } else if resolved_view == ItemView::Gui {
+            256
+        } else {
+            640
+        };
+        let w = width.unwrap_or(default_w);
+        let h = height.unwrap_or(default_h);
+        let aa = ssaa.unwrap_or(2);
+        render_item_single(&mesh, &cfg, resolved_view, time_s, w, h, aa, bg)
+    };
+    match write_image_output(&out, out_w, out_h, &pixels, is_rgba) {
+        Ok(bytes) => {
+            eprintln!(
+                "rendered {} ({}x{}, {} bytes) in {}ms",
+                out.display(),
+                out_w,
+                out_h,
+                bytes,
+                t0.elapsed().as_millis()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("mc-render preview-item: {err}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn print_bench(metrics: &BenchMetrics) {
@@ -1149,17 +2003,36 @@ fn print_usage() {
                --time-of-day 6000 --weather clear|rain|thunder]\n\
            mc-render preview-block --block <ns:id[k=v,...]> --out <out.png|webp|mp4|raw> [--variants] [--scale-ref]\n\
                [--assets <zip>] [--assets-dir <dir>]... [--backdrop studio|world] [--width 512 --height 512]\n\
-               [--angle <yaw,pitch> | --turntable <frames> --fps 30]\n\
-           mc-render preview-scene --scene <blueprint.json> --out <out.png|webp|mp4|raw> [--scale-ref]\n\
+               [--angle <yaw,pitch> | --turntable [frames] [--duration <sec>] --fps 30]\n\
+           mc-render preview-scene --scene <blueprint.json> --out <out.png|webp|mp4|webm|raw> [--scale-ref]\n\
                [--assets <zip>] [--assets-dir <dir>]... [--backdrop studio|world] [--width 512 --height 512]\n\
-               [--angle <yaw,pitch> | --turntable <frames> --fps 30]\n\
-           mc-render preview-weapon --geo <model.geo.json> --texture <tex.png> --out <out.png|webp|mp4|webm|raw|->\n\
+               [--angle <yaw,pitch> | --turntable [frames] [--duration <sec>] --fps 30]\n\
+           mc-render preview-character --out <out.png|webp|mp4|webm|raw>\n\
+               [--skin <skin.png>] [--slim] [--hide-skin-outer] [--keep-skin-outer]\n\
+               [--armor-layer1 <tex.png>] [--armor-layer2 <tex.png>] [--armor-tint <#rrggbb>]\n\
+               [--wearable <geo.json>=<tex.png>]... [--player-anim <file>] [--player-clip <name>] [--time <sec>]\n\
+               [--view sheet|front|back|side|left|right|front-3/4|rear-3/4|turntable|yaw,pitch]\n\
+               [--turntable [sec]] [--fps <24..60>] [--duration <sec>] [--floor|--no-floor] [--transparent]\n\
+               [--width <W> --height <H> --ssaa <1|2>]\n\
+           mc-render preview-item --item <ns:id|model.json> --out <out.png|webp|mp4|webm|raw>\n\
+               [--assets <zip>] [--assets-dir <dir>]... [--tint <#rrggbb>]\n\
+               [--skin <skin.png>] [--slim] [--hide-skin-outer] [--keep-skin-outer]\n\
+               [--armor-layer1 <tex.png>] [--armor-layer2 <tex.png>] [--armor-tint <#rrggbb>]\n\
+               [--wearable <geo.json>=<tex.png>]... [--player-anim <file>] [--player-clip <name>]\n\
+               [--view sheet|gui|firstperson|thirdperson|fp+3p|ground|fixed|head|yaw,pitch]\n\
+               [--turntable [sec]] [--fps <24..60>] [--duration <sec>] [--transparent] [--width <W> --height <H> --ssaa <1|2>]\n\
+           mc-render preview-weapon|preview-entity --geo <model.geo.json> --texture <tex.png> --out <out.png|webp|mp4|webm|raw|->\n\
                [--geo-name <id>] [--attach <bone>=<geo>:<tex>[:scale=1.0]]... [--anim <file.animation.json>]\n\
-               [--clip <name>] [--base-anim <clip>] [--additive] [--hands] [--skin <skin.png>] [--fov <deg>]\n\
-               [--player-anim <file.player_animation.json>] [--player-clip <name>] [--tp-scale <0.75>]\n\
-               [--list-clips] [--sheet | --filmstrip <N> | --fps <24..60> | --turntable <sec>] [--time <sec>]\n\
-               [--view left|right|front|back|top|iso-fl|iso-br|ads|firstperson|thirdperson|fp+3p|yaw,pitch]\n\
-               [--width <W> --height <H> --ssaa <1|2> --bg dark|light|transparent --bench]",
+               [--clip <name>] [--base-anim <clip>] [--additive] [--hands] [--fov <deg>]\n\
+               [--skin <skin.png>] [--slim] [--hide-skin-outer] [--keep-skin-outer]\n\
+               [--armor-layer1 <tex.png>] [--armor-layer2 <tex.png>] [--armor-tint <#rrggbb>]\n\
+               [--wearable <geo.json>=<tex.png>]... [--player-anim <file>] [--player-clip <name>] [--tp-scale <0.75>]\n\
+               [--hide-bones <a,b>] [--show-bones <a,b>] [--bone-rot <bone>=<rx,ry,rz>] [--bone-pos <bone>=<dx,dy,dz>]\n\
+               [--emissive-bones <a,b>] [--emissive-texture <tex.png>] [--camera-bone <name>]\n\
+               [--passenger <bone>[:sit|stand]]... [--floor] [--scale-ref]\n\
+               [--list-clips] [--sheet | --filmstrip <N> | --fps <24..60> | --turntable [sec] --duration <sec>] [--time <sec>]\n\
+               [--view left|right|front|back|top|iso-fl|iso-br|ads|firstperson|thirdperson|fp+3p|ground|fixed|yaw,pitch]\n\
+               [--width <W> --height <H> --ssaa <1|2> --bg dark|light|transparent --transparent --bench]",
         env!("CARGO_PKG_VERSION")
     );
 }

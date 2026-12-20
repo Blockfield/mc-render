@@ -9,7 +9,7 @@ use rustc_hash::FxHashMap;
 use serde_json::Value;
 
 use crate::assets::{Mips, TexImage, Texel, decode_png};
-use crate::bedrock::{BedrockQuad, bedrock_euler};
+use crate::bedrock::{BedrockModel, BedrockPose, BedrockQuad, bedrock_euler};
 use crate::math::{Aabb, Affine3x4};
 
 const PIXELS_PER_BLOCK: f64 = 16.0;
@@ -323,6 +323,147 @@ impl PlayerAnimationSet {
     }
 }
 
+/// Humanoid character body part slots matched by vanilla armor and 3D wearables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HumanoidSlot {
+    Head = 0,
+    Body = 1,
+    RightArm = 2,
+    LeftArm = 3,
+    RightLeg = 4,
+    LeftLeg = 5,
+}
+
+impl HumanoidSlot {
+    /// Matches a Bedrock or GeckoLib bone name (case-insensitive) to a humanoid body slot.
+    pub fn from_bone_name(raw: &str) -> Option<Self> {
+        let norm: String = raw
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        match norm.as_str() {
+            "head" | "armorhead" | "bipedhead" => Some(Self::Head),
+            "body" | "torso" | "armorbody" | "bipedbody" => Some(Self::Body),
+            "rightarm" | "armorrightarm" | "bipedrightarm" => Some(Self::RightArm),
+            "leftarm" | "armorleftarm" | "bipedleftarm" => Some(Self::LeftArm),
+            "rightleg" | "armorrightleg" | "bipedrightleg" | "rightboot" | "armorrightboot"
+            | "bipedrightboot" => Some(Self::RightLeg),
+            "leftleg" | "armorleftleg" | "bipedleftleg" | "leftboot" | "armorleftboot"
+            | "bipedleftboot" => Some(Self::LeftLeg),
+            _ => None,
+        }
+    }
+}
+
+/// Seated or standing stance for a vehicle passenger rig.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PassengerStance {
+    Sit,
+    Stand,
+}
+
+impl PassengerStance {
+    /// Parses `sit` or `stand` (case-insensitive).
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        match spec.trim().to_ascii_lowercase().as_str() {
+            "sit" | "sitting" | "seated" => Ok(Self::Sit),
+            "stand" | "standing" => Ok(Self::Stand),
+            other => Err(format!(
+                "invalid passenger stance {other:?}: expected sit or stand"
+            )),
+        }
+    }
+}
+
+/// Generic Bedrock/GeckoLib 3D wearable bound to humanoid character bones.
+#[derive(Debug, Clone)]
+pub struct Wearable {
+    pub model: BedrockModel,
+    pub texture: Arc<TexImage>,
+    pub bind_pose: BedrockPose,
+    pub bone_slots: Vec<Option<HumanoidSlot>>,
+    pub has_right_arm: bool,
+    pub has_left_arm: bool,
+}
+
+impl Wearable {
+    /// Builds a wearable from a parsed Bedrock geometry model and texture, mapping bones and
+    /// nested child subtrees onto humanoid slots.
+    pub fn new(model: BedrockModel, texture: Arc<TexImage>) -> Self {
+        let mut bind_pose = BedrockPose::default();
+        model.evaluate_pose(None, 0.0, &mut bind_pose);
+        let mut bone_slots = vec![None; model.bones.len()];
+        let mut has_right_arm = false;
+        let mut has_left_arm = false;
+
+        for (i, bone) in model.bones.iter().enumerate() {
+            let slot = HumanoidSlot::from_bone_name(&bone.name)
+                .or_else(|| bone.parent.and_then(|p| bone_slots[p]));
+            bone_slots[i] = slot;
+            if !bone.quads.is_empty() {
+                match slot {
+                    Some(HumanoidSlot::RightArm) => has_right_arm = true,
+                    Some(HumanoidSlot::LeftArm) => has_left_arm = true,
+                    _ => {}
+                }
+            }
+        }
+
+        Self {
+            model,
+            texture,
+            bind_pose,
+            bone_slots,
+            has_right_arm,
+            has_left_arm,
+        }
+    }
+
+    /// Loads a Bedrock/GeckoLib wearable geometry JSON and PNG texture from disk.
+    pub fn load(geo_path: &Path, tex_path: &Path) -> Result<Self, String> {
+        let geo_bytes = std::fs::read(geo_path)
+            .map_err(|e| format!("read wearable geo {}: {e}", geo_path.display()))?;
+        let model = BedrockModel::parse(&geo_bytes, None)
+            .map_err(|e| format!("wearable {}: {e}", geo_path.display()))?;
+        let tex_bytes = std::fs::read(tex_path)
+            .map_err(|e| format!("read wearable texture {}: {e}", tex_path.display()))?;
+        let texture = decode_png(&tex_bytes)
+            .map(Arc::new)
+            .ok_or_else(|| format!("invalid PNG wearable texture: {}", tex_path.display()))?;
+        Ok(Self::new(model, texture))
+    }
+
+    /// Computes the world-space AABB of all matched wearable bones in `pose`.
+    pub fn bounds(&self, pose: &PlayerPose) -> Option<Aabb> {
+        let deltas = pose.slot_deltas();
+        let mut acc: Option<Aabb> = None;
+        for (i, bone) in self.model.bones.iter().enumerate() {
+            let Some(slot) = self.bone_slots[i] else {
+                continue;
+            };
+            if bone.quads.is_empty() || !self.bind_pose.visible[i] {
+                continue;
+            }
+            let mat = deltas[slot as usize].mul(&self.bind_pose.world_mats[i]);
+            for q in &bone.quads {
+                for v in &q.verts {
+                    let (x, y, z) =
+                        mat.apply_point(f64::from(v[0]), f64::from(v[1]), f64::from(v[2]));
+                    let b = Aabb::new(x, y, z, x, y, z);
+                    acc = Some(acc.map_or(b, |cur| cur.union(b)));
+                }
+            }
+        }
+        acc
+    }
+}
+
+/// Converts Bedrock rest-pose humanoid world coordinates into TaCZ 1st-person ModelPart arm space.
+pub fn fp_from_humanoid_world() -> Affine3x4 {
+    Affine3x4::translation(0.0, 1.5, 0.0).mul(&Affine3x4::scale(-1.0, -1.0, 1.0))
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct PlayerPose {
     pub head: Affine3x4,
@@ -338,6 +479,150 @@ impl Default for PlayerPose {
     fn default() -> Self {
         evaluate_player_pose(None, None, 0.0)
     }
+}
+
+impl PlayerPose {
+    /// Returns world-space delta transforms mapping rest humanoid coordinates onto each posed slot.
+    pub fn slot_deltas(&self) -> [Affine3x4; 6] {
+        let rest = Self::default();
+        let delta = |posed: Affine3x4, base: Affine3x4| -> Affine3x4 {
+            base.invert()
+                .map_or(Affine3x4::IDENTITY, |inv| posed.mul(&inv))
+        };
+        [
+            delta(self.head, rest.head),
+            delta(self.torso, rest.torso),
+            delta(self.right_arm, rest.right_arm),
+            delta(self.left_arm, rest.left_arm),
+            delta(self.right_leg, rest.right_leg),
+            delta(self.left_leg, rest.left_leg),
+        ]
+    }
+}
+
+/// Evaluates a seated or standing vehicle passenger pose, optionally driven by a PlayerAnimator clip.
+pub fn evaluate_passenger_pose(
+    stance: PassengerStance,
+    primary: Option<&PlayerClip>,
+    lower_fallback: Option<&PlayerClip>,
+    time_s: f64,
+) -> PlayerPose {
+    if primary.is_some() {
+        let base = evaluate_player_pose(primary, lower_fallback, time_s);
+        if stance == PassengerStance::Sit {
+            let offset = Affine3x4::translation(0.0, -10.0 / PIXELS_PER_BLOCK, 0.0);
+            return PlayerPose {
+                head: offset.mul(&base.head),
+                torso: offset.mul(&base.torso),
+                right_arm: offset.mul(&base.right_arm),
+                left_arm: offset.mul(&base.left_arm),
+                right_leg: offset.mul(&base.right_leg),
+                left_leg: offset.mul(&base.left_leg),
+                right_hand_item_mount: offset.mul(&base.right_hand_item_mount),
+            };
+        }
+        return base;
+    }
+
+    let world_from_mp =
+        Affine3x4::scale(-1.0, -1.0, 1.0).mul(&Affine3x4::translation(0.0, -1.5, 0.0));
+    let (body_offset, r_arm_rot, l_arm_rot, r_leg_rot, l_leg_rot) = match stance {
+        PassengerStance::Sit => (
+            Affine3x4::translation(0.0, -10.0 / PIXELS_PER_BLOCK, 0.0),
+            [-40.0, 0.0, 0.0],
+            [-40.0, 0.0, 0.0],
+            [-85.0, 12.0, 0.0],
+            [-85.0, -12.0, 0.0],
+        ),
+        PassengerStance::Stand => (
+            Affine3x4::IDENTITY,
+            [-24.0, 0.0, 0.0],
+            [-24.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+        ),
+    };
+    let root_mp = body_offset.mul(&world_from_mp);
+
+    let head_mp = static_part_mp([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]);
+    let torso_mp = static_part_mp([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]);
+    let right_arm_mp = static_part_mp([-5.0, 2.0, 0.0], r_arm_rot);
+    let left_arm_mp = static_part_mp([5.0, 2.0, 0.0], l_arm_rot);
+    let right_leg_mp = static_part_mp([-1.9, 12.0, 0.0], r_leg_rot);
+    let left_leg_mp = static_part_mp([1.9, 12.0, 0.0], l_leg_rot);
+
+    let right_arm = root_mp.mul(&right_arm_mp);
+    let right_hand_item_mount = right_arm.mul(&right_hand_item_offset());
+
+    PlayerPose {
+        head: root_mp.mul(&head_mp),
+        torso: root_mp.mul(&torso_mp),
+        right_arm,
+        left_arm: root_mp.mul(&left_arm_mp),
+        right_leg: root_mp.mul(&right_leg_mp),
+        left_leg: root_mp.mul(&left_leg_mp),
+        right_hand_item_mount,
+    }
+}
+
+/// Evaluates a 3rd-person pose for holding an item, raising the right arm slightly when un-animated.
+pub fn evaluate_item_holding_pose(
+    primary: Option<&PlayerClip>,
+    lower_fallback: Option<&PlayerClip>,
+    time_s: f64,
+) -> PlayerPose {
+    if primary.is_some() {
+        return evaluate_player_pose(primary, lower_fallback, time_s);
+    }
+    let world_from_mp =
+        Affine3x4::scale(-1.0, -1.0, 1.0).mul(&Affine3x4::translation(0.0, -1.5, 0.0));
+    let head_mp = static_part_mp([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]);
+    let torso_mp = static_part_mp([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]);
+    let right_arm_mp = static_part_mp([-5.0, 2.0, 0.0], [-22.0, 0.0, 0.0]);
+    let left_arm_mp = static_part_mp([5.0, 2.0, 0.0], [0.0, 0.0, 0.0]);
+    let right_leg_mp = static_part_mp([-1.9, 12.0, 0.0], [0.0, 0.0, 0.0]);
+    let left_leg_mp = static_part_mp([1.9, 12.0, 0.0], [0.0, 0.0, 0.0]);
+
+    let right_arm = world_from_mp.mul(&right_arm_mp);
+    let right_hand_item_mount = right_arm.mul(&right_hand_item_offset());
+
+    PlayerPose {
+        head: world_from_mp.mul(&head_mp),
+        torso: world_from_mp.mul(&torso_mp),
+        right_arm,
+        left_arm: world_from_mp.mul(&left_arm_mp),
+        right_leg: world_from_mp.mul(&right_leg_mp),
+        left_leg: world_from_mp.mul(&left_leg_mp),
+        right_hand_item_mount,
+    }
+}
+
+fn static_part_mp(pivot_px: [f64; 3], rot_deg: [f64; 3]) -> Affine3x4 {
+    let px = pivot_px[0] / PIXELS_PER_BLOCK;
+    let py = pivot_px[1] / PIXELS_PER_BLOCK;
+    let pz = pivot_px[2] / PIXELS_PER_BLOCK;
+    let rx = Affine3x4::from_axis_angle(1.0, 0.0, 0.0, rot_deg[0].to_radians());
+    let ry = Affine3x4::from_axis_angle(0.0, 1.0, 0.0, rot_deg[1].to_radians());
+    let rz = Affine3x4::from_axis_angle(0.0, 0.0, 1.0, rot_deg[2].to_radians());
+    Affine3x4::translation(px, py, pz)
+        .mul(&rz)
+        .mul(&ry)
+        .mul(&rx)
+}
+
+fn right_hand_item_offset() -> Affine3x4 {
+    Affine3x4::from_axis_angle(1.0, 0.0, 0.0, (-90.0f64).to_radians())
+        .mul(&Affine3x4::from_axis_angle(
+            0.0,
+            1.0,
+            0.0,
+            180.0f64.to_radians(),
+        ))
+        .mul(&Affine3x4::translation(
+            1.0 / PIXELS_PER_BLOCK,
+            2.0 / PIXELS_PER_BLOCK,
+            -10.0 / PIXELS_PER_BLOCK,
+        ))
 }
 
 /// Evaluates world-space transforms for all 6 Minecraft Steve limbs and the TaCZ right-hand weapon mount.
@@ -370,18 +655,7 @@ pub fn evaluate_player_pose(
     );
     let left_leg_mp = eval_part_mp("leftLeg", [1.9, 12.0, 0.0], primary, lower_fallback, time_s);
 
-    let hand_item = Affine3x4::from_axis_angle(1.0, 0.0, 0.0, (-90.0f64).to_radians())
-        .mul(&Affine3x4::from_axis_angle(
-            0.0,
-            1.0,
-            0.0,
-            180.0f64.to_radians(),
-        ))
-        .mul(&Affine3x4::translation(
-            1.0 / PIXELS_PER_BLOCK,
-            2.0 / PIXELS_PER_BLOCK,
-            -10.0 / PIXELS_PER_BLOCK,
-        ));
+    let hand_item = right_hand_item_offset();
 
     let right_arm = root_mp.mul(&right_arm_mp);
     let right_hand_item_mount = right_arm.mul(&hand_item);
@@ -500,6 +774,8 @@ fn eval_part_mp(
 }
 
 pub struct PlayerRig {
+    pub slim: bool,
+    pub include_overlays: bool,
     pub head: Vec<BedrockQuad>,
     pub torso: Vec<BedrockQuad>,
     pub right_arm: Vec<BedrockQuad>,
@@ -511,17 +787,28 @@ pub struct PlayerRig {
 }
 
 impl PlayerRig {
-    /// Builds standard Minecraft 6-part Steve geometry plus 1st-person TaCZ arm geometry.
+    /// Builds standard Minecraft 6-part classic Steve geometry plus 1st-person TaCZ arm geometry.
     pub fn new(include_overlays: bool) -> Self {
+        Self::with_options(false, include_overlays)
+    }
+
+    /// Builds classic (4px arms) or slim (3px Alex arms) Minecraft player geometry with optional
+    /// 2nd-layer skin overlays.
+    pub fn with_options(slim: bool, include_overlays: bool) -> Self {
+        let arm_w = if slim { 3.0 } else { 4.0 };
+        let r_arm_x = if slim { -2.0 } else { -3.0 };
+        let fp_r_arm_x = if slim { -7.0 } else { -8.0 };
+
         let mut head = build_mp_box([-4.0, -8.0, -4.0], [8.0, 8.0, 8.0], 0.0, 0, 0);
         let mut torso = build_mp_box([-4.0, 0.0, -2.0], [8.0, 12.0, 4.0], 0.0, 16, 16);
-        let mut right_arm = build_mp_box([-3.0, -2.0, -2.0], [4.0, 12.0, 4.0], 0.0, 40, 16);
-        let mut left_arm = build_mp_box([-1.0, -2.0, -2.0], [4.0, 12.0, 4.0], 0.0, 32, 48);
+        let mut right_arm = build_mp_box([r_arm_x, -2.0, -2.0], [arm_w, 12.0, 4.0], 0.0, 40, 16);
+        let mut left_arm = build_mp_box([-1.0, -2.0, -2.0], [arm_w, 12.0, 4.0], 0.0, 32, 48);
         let mut right_leg = build_mp_box([-2.0, 0.0, -2.0], [4.0, 12.0, 4.0], 0.0, 0, 16);
         let mut left_leg = build_mp_box([-2.0, 0.0, -2.0], [4.0, 12.0, 4.0], 0.0, 16, 48);
 
-        let mut fp_right_arm = build_mp_box([-8.0, 0.0, -2.0], [4.0, 12.0, 4.0], 0.0, 40, 16);
-        let mut fp_left_arm = build_mp_box([4.0, 0.0, -2.0], [4.0, 12.0, 4.0], 0.0, 32, 48);
+        let mut fp_right_arm =
+            build_mp_box([fp_r_arm_x, 0.0, -2.0], [arm_w, 12.0, 4.0], 0.0, 40, 16);
+        let mut fp_left_arm = build_mp_box([4.0, 0.0, -2.0], [arm_w, 12.0, 4.0], 0.0, 32, 48);
 
         if include_overlays {
             head.extend(build_mp_box(
@@ -539,15 +826,15 @@ impl PlayerRig {
                 32,
             ));
             right_arm.extend(build_mp_box(
-                [-3.0, -2.0, -2.0],
-                [4.0, 12.0, 4.0],
+                [r_arm_x, -2.0, -2.0],
+                [arm_w, 12.0, 4.0],
                 0.25,
                 40,
                 32,
             ));
             left_arm.extend(build_mp_box(
                 [-1.0, -2.0, -2.0],
-                [4.0, 12.0, 4.0],
+                [arm_w, 12.0, 4.0],
                 0.25,
                 48,
                 48,
@@ -567,15 +854,15 @@ impl PlayerRig {
                 48,
             ));
             fp_right_arm.extend(build_mp_box(
-                [-8.0, 0.0, -2.0],
-                [4.0, 12.0, 4.0],
+                [fp_r_arm_x, 0.0, -2.0],
+                [arm_w, 12.0, 4.0],
                 0.25,
                 40,
                 32,
             ));
             fp_left_arm.extend(build_mp_box(
                 [4.0, 0.0, -2.0],
-                [4.0, 12.0, 4.0],
+                [arm_w, 12.0, 4.0],
                 0.25,
                 48,
                 48,
@@ -583,6 +870,8 @@ impl PlayerRig {
         }
 
         Self {
+            slim,
+            include_overlays,
             head,
             torso,
             right_arm,
@@ -621,6 +910,239 @@ impl PlayerRig {
         }
         acc.unwrap_or(Aabb::new(-0.5, 0.0, -0.5, 0.5, 2.0, 0.5))
     }
+}
+
+/// Vanilla 2-layer humanoid armor geometry in 64x32 UV space.
+pub struct ArmorRig {
+    pub layer1_head: Vec<BedrockQuad>,
+    pub layer1_torso: Vec<BedrockQuad>,
+    pub layer1_right_arm: Vec<BedrockQuad>,
+    pub layer1_left_arm: Vec<BedrockQuad>,
+    pub layer1_right_leg: Vec<BedrockQuad>,
+    pub layer1_left_leg: Vec<BedrockQuad>,
+    pub layer1_fp_right_arm: Vec<BedrockQuad>,
+    pub layer1_fp_left_arm: Vec<BedrockQuad>,
+    pub layer2_torso: Vec<BedrockQuad>,
+    pub layer2_right_leg: Vec<BedrockQuad>,
+    pub layer2_left_leg: Vec<BedrockQuad>,
+}
+
+impl ArmorRig {
+    /// Builds standard Minecraft layer_1 (helmet, chestplate, sleeves, boots) and layer_2
+    /// (leggings) armor meshes.
+    pub fn new() -> Self {
+        let mut layer1_head = build_mp_box_uv(
+            [-4.0, -8.0, -4.0],
+            [8.0, 8.0, 8.0],
+            1.0,
+            0,
+            0,
+            64.0,
+            32.0,
+            false,
+        );
+        layer1_head.extend(build_mp_box_uv(
+            [-4.0, -8.0, -4.0],
+            [8.0, 8.0, 8.0],
+            1.5,
+            32,
+            0,
+            64.0,
+            32.0,
+            false,
+        ));
+        let layer1_torso = build_mp_box_uv(
+            [-4.0, 0.0, -2.0],
+            [8.0, 12.0, 4.0],
+            1.0,
+            16,
+            16,
+            64.0,
+            32.0,
+            false,
+        );
+        let layer1_right_arm = build_mp_box_uv(
+            [-3.0, -2.0, -2.0],
+            [4.0, 12.0, 4.0],
+            1.0,
+            40,
+            16,
+            64.0,
+            32.0,
+            false,
+        );
+        let layer1_left_arm = build_mp_box_uv(
+            [-1.0, -2.0, -2.0],
+            [4.0, 12.0, 4.0],
+            1.0,
+            40,
+            16,
+            64.0,
+            32.0,
+            true,
+        );
+        let layer1_right_leg = build_mp_box_uv(
+            [-2.0, 0.0, -2.0],
+            [4.0, 12.0, 4.0],
+            1.0,
+            0,
+            16,
+            64.0,
+            32.0,
+            false,
+        );
+        let layer1_left_leg = build_mp_box_uv(
+            [-2.0, 0.0, -2.0],
+            [4.0, 12.0, 4.0],
+            1.0,
+            0,
+            16,
+            64.0,
+            32.0,
+            true,
+        );
+        let layer1_fp_right_arm = build_mp_box_uv(
+            [-8.0, 0.0, -2.0],
+            [4.0, 12.0, 4.0],
+            1.0,
+            40,
+            16,
+            64.0,
+            32.0,
+            false,
+        );
+        let layer1_fp_left_arm = build_mp_box_uv(
+            [4.0, 0.0, -2.0],
+            [4.0, 12.0, 4.0],
+            1.0,
+            40,
+            16,
+            64.0,
+            32.0,
+            true,
+        );
+        let layer2_torso = build_mp_box_uv(
+            [-4.0, 0.0, -2.0],
+            [8.0, 12.0, 4.0],
+            0.5,
+            16,
+            16,
+            64.0,
+            32.0,
+            false,
+        );
+        let layer2_right_leg = build_mp_box_uv(
+            [-2.0, 0.0, -2.0],
+            [4.0, 12.0, 4.0],
+            0.5,
+            0,
+            16,
+            64.0,
+            32.0,
+            false,
+        );
+        let layer2_left_leg = build_mp_box_uv(
+            [-2.0, 0.0, -2.0],
+            [4.0, 12.0, 4.0],
+            0.5,
+            0,
+            16,
+            64.0,
+            32.0,
+            true,
+        );
+
+        Self {
+            layer1_head,
+            layer1_torso,
+            layer1_right_arm,
+            layer1_left_arm,
+            layer1_right_leg,
+            layer1_left_leg,
+            layer1_fp_right_arm,
+            layer1_fp_left_arm,
+            layer2_torso,
+            layer2_right_leg,
+            layer2_left_leg,
+        }
+    }
+
+    /// Iterates over all 6 posed layer_1 armor parts with their world transforms.
+    pub fn posed_layer1<'a>(&'a self, pose: &PlayerPose) -> [(&'a [BedrockQuad], Affine3x4); 6] {
+        [
+            (&self.layer1_head, pose.head),
+            (&self.layer1_torso, pose.torso),
+            (&self.layer1_right_arm, pose.right_arm),
+            (&self.layer1_left_arm, pose.left_arm),
+            (&self.layer1_right_leg, pose.right_leg),
+            (&self.layer1_left_leg, pose.left_leg),
+        ]
+    }
+
+    /// Iterates over all 3 posed layer_2 (leggings) armor parts with their world transforms.
+    pub fn posed_layer2<'a>(&'a self, pose: &PlayerPose) -> [(&'a [BedrockQuad], Affine3x4); 3] {
+        [
+            (&self.layer2_torso, pose.torso),
+            (&self.layer2_right_leg, pose.right_leg),
+            (&self.layer2_left_leg, pose.left_leg),
+        ]
+    }
+}
+
+impl Default for ArmorRig {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Parses a `#rrggbb` or `rrggbb` hex tint into normalized `[r, g, b]` multipliers.
+pub fn parse_hex_tint(spec: &str) -> Result<[f32; 3], String> {
+    let hex = spec.trim().strip_prefix('#').unwrap_or(spec.trim());
+    if hex.len() != 6 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!("invalid hex tint {spec:?}: expected #rrggbb"));
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).map_err(|_| format!("invalid hex tint {spec:?}"))?;
+    let g = u8::from_str_radix(&hex[2..4], 16).map_err(|_| format!("invalid hex tint {spec:?}"))?;
+    let b = u8::from_str_radix(&hex[4..6], 16).map_err(|_| format!("invalid hex tint {spec:?}"))?;
+    Ok([
+        f32::from(r) / 255.0,
+        f32::from(g) / 255.0,
+        f32::from(b) / 255.0,
+    ])
+}
+
+/// Returns a copy of `tex` with RGB channels multiplied by `tint`.
+pub fn tint_texture(tex: &TexImage, tint: [f32; 3]) -> Arc<TexImage> {
+    let pix = tex
+        .pix
+        .iter()
+        .map(|p| Texel {
+            r: (f32::from(p.r) * tint[0]).clamp(0.0, 255.0).round() as u8,
+            g: (f32::from(p.g) * tint[1]).clamp(0.0, 255.0).round() as u8,
+            b: (f32::from(p.b) * tint[2]).clamp(0.0, 255.0).round() as u8,
+            a: p.a,
+        })
+        .collect();
+    Arc::new(TexImage {
+        w: tex.w,
+        h: tex.h,
+        pix,
+        has_transparent: tex.has_transparent,
+        has_translucent: tex.has_translucent,
+        mips: Mips::default(),
+    })
+}
+
+/// Loads a vanilla armor layer PNG and optionally multiplies its RGB channels by `tint`.
+pub fn load_armor_texture(path: &Path, tint: Option<[f32; 3]>) -> Result<Arc<TexImage>, String> {
+    let bytes =
+        std::fs::read(path).map_err(|e| format!("read armor texture {}: {e}", path.display()))?;
+    let tex = decode_png(&bytes)
+        .ok_or_else(|| format!("invalid PNG armor texture: {}", path.display()))?;
+    Ok(match tint {
+        Some(t) => tint_texture(&tex, t),
+        None => Arc::new(tex),
+    })
 }
 
 /// Loads a standard 64x64 (or legacy 64x32) Minecraft player skin PNG.
@@ -790,6 +1312,20 @@ fn build_mp_box(
     u: usize,
     v: usize,
 ) -> Vec<BedrockQuad> {
+    build_mp_box_uv(origin_px, size_px, inflate_px, u, v, 64.0, 64.0, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_mp_box_uv(
+    origin_px: [f64; 3],
+    size_px: [f64; 3],
+    inflate_px: f64,
+    u: usize,
+    v: usize,
+    tex_w: f32,
+    tex_h: f32,
+    mirror: bool,
+) -> Vec<BedrockQuad> {
     let x0 = ((origin_px[0] - inflate_px) / PIXELS_PER_BLOCK) as f32;
     let x1 = ((origin_px[0] + size_px[0] + inflate_px) / PIXELS_PER_BLOCK) as f32;
     let y0 = ((origin_px[1] - inflate_px) / PIXELS_PER_BLOCK) as f32;
@@ -802,11 +1338,25 @@ fn build_mp_box(
     let d = size_px[2].round() as usize;
 
     let uv_rect = |u0: usize, v0: usize, u1: usize, v1: usize| -> [[f32; 2]; 4] {
-        let fu0 = u0 as f32 / 64.0;
-        let fv0 = v0 as f32 / 64.0;
-        let fu1 = u1 as f32 / 64.0;
-        let fv1 = v1 as f32 / 64.0;
+        let mut fu0 = u0 as f32 / tex_w;
+        let fv0 = v0 as f32 / tex_h;
+        let mut fu1 = u1 as f32 / tex_w;
+        let fv1 = v1 as f32 / tex_h;
+        if mirror {
+            std::mem::swap(&mut fu0, &mut fu1);
+        }
         [[fu0, fv0], [fu0, fv1], [fu1, fv1], [fu1, fv0]]
+    };
+
+    let west_uv = if mirror {
+        uv_rect(u + d + w, v + d, u + d + w + d, v + d + h)
+    } else {
+        uv_rect(u, v + d, u + d, v + d + h)
+    };
+    let east_uv = if mirror {
+        uv_rect(u, v + d, u + d, v + d + h)
+    } else {
+        uv_rect(u + d + w, v + d, u + d + w + d, v + d + h)
     };
 
     vec![
@@ -824,13 +1374,13 @@ fn build_mp_box(
         },
         BedrockQuad {
             verts: [[x0, y0, z1], [x0, y1, z1], [x0, y1, z0], [x0, y0, z0]],
-            uvs: uv_rect(u, v + d, u + d, v + d + h),
+            uvs: west_uv,
             normal: [-1.0, 0.0, 0.0],
             double_sided: false,
         },
         BedrockQuad {
             verts: [[x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [x1, y0, z1]],
-            uvs: uv_rect(u + d + w, v + d, u + d + w + d, v + d + h),
+            uvs: east_uv,
             normal: [1.0, 0.0, 0.0],
             double_sided: false,
         },
