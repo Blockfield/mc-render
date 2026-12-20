@@ -777,8 +777,14 @@ fn cli_preview_subcommands_end_to_end() {
     assert_eq!(metrics_val["frames"], 15);
     assert_eq!(metrics_val["fps"], 30);
 
+    let has_ffmpeg = Command::new("ffmpeg")
+        .arg("-version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
     let weapon_mp4 = tmp.path().join("fire.mp4");
-    let mp4_status = Command::new(bin)
+    let mp4_out = Command::new(bin)
         .args([
             "preview-weapon",
             "--geo",
@@ -798,10 +804,16 @@ fn cli_preview_subcommands_end_to_end() {
             "--out",
             weapon_mp4.to_str().unwrap(),
         ])
-        .status()
+        .output()
         .unwrap();
-    assert!(mp4_status.success());
-    assert!(std::fs::metadata(&weapon_mp4).unwrap().len() > 500);
+    if has_ffmpeg {
+        assert!(mp4_out.status.success());
+        assert!(std::fs::metadata(&weapon_mp4).unwrap().len() > 500);
+    } else {
+        assert!(!mp4_out.status.success());
+        let err = String::from_utf8_lossy(&mp4_out.stderr);
+        assert!(err.contains("ffmpeg"), "expected ffmpeg error, got {err}");
+    }
 }
 
 #[test]
