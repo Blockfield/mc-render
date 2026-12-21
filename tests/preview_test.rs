@@ -3001,3 +3001,86 @@ fn fp_hands_default_outer_layer_and_cli_scenario_e2e() {
     assert!(!is_rgba);
     assert!(cw >= 384 && ch >= 96);
 }
+
+#[test]
+fn third_person_prone_exit_does_not_bleed_into_upright_stance() {
+    let primary = BedrockAnimationSet::parse(synthetic_tacz_gun_anim().as_bytes()).unwrap();
+    let tp = PlayerAnimationSet::parse(synthetic_player_anim().as_bytes()).unwrap();
+    let scenario_json = br#"{
+        "steps": [
+            {"label": "stand", "duration": 0.4},
+            {"label": "lie", "duration": 0.6, "lie": true},
+            {"label": "ride", "duration": 0.6, "ride": true}
+        ]
+    }"#;
+    let sc = WeaponScenario::parse(scenario_json, None).unwrap();
+    let tl = ScenarioTimeline::simulate(&sc, GunState::default(), &primary, Some(&tp));
+    let right_after_exit = tl.frame_at(1.05);
+    assert_eq!(right_after_exit.stance, VanillaStance::Riding);
+    let (_, hand_y, _) = right_after_exit
+        .player_pose
+        .right_arm
+        .apply_point(0.0, 0.55, 0.0);
+    let (_, shoulder_y, _) = right_after_exit
+        .player_pose
+        .right_arm
+        .apply_point(0.0, 0.0, 0.0);
+    assert!(
+        hand_y <= shoulder_y + 0.35,
+        "exiting prone into riding must not flip right arm skyward: hand_y={hand_y}, shoulder_y={shoulder_y}"
+    );
+}
+
+#[test]
+fn third_person_once_upper_fades_from_loop_upper_not_default_zero() {
+    let primary = BedrockAnimationSet::parse(synthetic_tacz_gun_anim().as_bytes()).unwrap();
+    let tp = PlayerAnimationSet::parse(synthetic_player_anim().as_bytes()).unwrap();
+    let scenario_json = br#"{
+        "initial_ammo": 0,
+        "skip_draw": true,
+        "steps": [
+            {"label": "idle", "duration": 0.4},
+            {"label": "reload", "duration": 1.0, "action": "reload_empty", "ammo": 0}
+        ]
+    }"#;
+    let sc = WeaponScenario::parse(scenario_json, None).unwrap();
+    let tl = ScenarioTimeline::simulate(&sc, GunState::default(), &primary, Some(&tp));
+    let at_reload_start = tl.frame_at(0.41);
+    let (_, hand_y, hand_z) = at_reload_start
+        .player_pose
+        .right_arm
+        .apply_point(0.0, -0.55, 0.0);
+    let (_, shoulder_y, shoulder_z) = at_reload_start
+        .player_pose
+        .right_arm
+        .apply_point(0.0, 0.0, 0.0);
+    assert!(
+        (hand_z - shoulder_z).abs() > 0.25 && (hand_y - shoulder_y).abs() < 0.35,
+        "starting reload_upper must blend from raised hold_upper rather than dangling arms at zero: hand=({hand_y},{hand_z}), shoulder=({shoulder_y},{shoulder_z})"
+    );
+}
+
+#[test]
+fn third_person_once_upper_chained_during_fade_out_never_drops_arms() {
+    let primary = BedrockAnimationSet::parse(synthetic_tacz_gun_anim().as_bytes()).unwrap();
+    let tp = PlayerAnimationSet::parse(synthetic_player_anim().as_bytes()).unwrap();
+    let scenario_json = br#"{
+        "initial_ammo": 1,
+        "skip_draw": true,
+        "steps": [
+            {"label": "shoot", "duration": 0.45, "action": "shoot"},
+            {"label": "reload", "duration": 0.8, "action": "reload_empty", "ammo": 0}
+        ]
+    }"#;
+    let sc = WeaponScenario::parse(scenario_json, None).unwrap();
+    let tl = ScenarioTimeline::simulate(&sc, GunState::default(), &primary, Some(&tp));
+    for t_ms in (0..800).step_by(20) {
+        let f = tl.frame_at(t_ms as f64 / 1000.0);
+        let (_, hand_y, hand_z) = f.player_pose.right_arm.apply_point(0.0, -0.55, 0.0);
+        let (_, shoulder_y, shoulder_z) = f.player_pose.right_arm.apply_point(0.0, 0.0, 0.0);
+        assert!(
+            (hand_z - shoulder_z).abs() > 0.20 && (hand_y - shoulder_y).abs() < 0.40,
+            "at t={t_ms}ms chained once_upper dropped right arm: hand=({hand_y},{hand_z}), shoulder=({shoulder_y},{shoulder_z})"
+        );
+    }
+}

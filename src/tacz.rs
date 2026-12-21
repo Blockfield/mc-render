@@ -1675,7 +1675,11 @@ impl PlayerAnimLayer {
         if current_name == name {
             return;
         }
-        let snapshot = self.sample_frame(anims);
+        let snapshot = if self.active.is_some() {
+            self.sample_frame(anims)
+        } else {
+            PlayerAnimFrame::default()
+        };
         self.fade_from = Some(snapshot);
         self.fade_elapsed_s = 0.0;
         self.fade_duration_s = PLAYER_ANIM_FADE_S;
@@ -1692,7 +1696,11 @@ impl PlayerAnimLayer {
         if !anims.clips.contains_key(name) {
             return;
         }
-        let snapshot = self.sample_frame(anims);
+        let snapshot = if self.active.is_some() {
+            self.sample_frame(anims)
+        } else {
+            PlayerAnimFrame::default()
+        };
         self.fade_from = Some(snapshot);
         self.fade_elapsed_s = 0.0;
         self.fade_duration_s = PLAYER_ANIM_FADE_S;
@@ -1782,34 +1790,60 @@ impl PlayerAnimLayer {
     }
 
     fn apply_onto(&self, dst: &mut PlayerAnimFrame, anims: &PlayerAnimationSet) {
-        let layer_frame = self.sample_frame(anims);
-        let fade_w = if self.fade_from.is_some() && self.active.is_none() {
-            1.0 - ease_in_out_sine(
+        let to_frame = self
+            .active
+            .as_ref()
+            .and_then(|act| {
+                anims
+                    .clips
+                    .get(&act.name)
+                    .map(|c| Self::sample_raw_clip(c, act.time_s))
+            })
+            .unwrap_or_default();
+
+        let u = if self.fade_from.is_some() {
+            ease_in_out_sine(
                 (self.fade_elapsed_s / self.fade_duration_s.max(1e-6)).clamp(0.0, 1.0),
             )
         } else {
             1.0
         };
+
         for bone in [
             "body", "head", "torso", "rightArm", "leftArm", "rightLeg", "leftLeg",
         ] {
-            let Some(src) = layer_frame.get(bone).copied() else {
-                continue;
-            };
-            if !src.active {
-                continue;
-            }
+            let to_bone = to_frame.get(bone).copied().unwrap_or_default();
             let Some(target) = dst.get_mut(bone) else {
                 continue;
             };
-            if fade_w >= 0.999 || !target.active {
-                *target = src;
-            } else {
-                target.pos_px = lerp3(target.pos_px, src.pos_px, fade_w);
-                target.rot_deg = lerp3(target.rot_deg, src.rot_deg, fade_w);
-                target.scale = lerp3(target.scale, src.scale, fade_w);
-                target.active = true;
+            let Some(ref from_frame) = self.fade_from else {
+                if to_bone.active {
+                    *target = to_bone;
+                }
+                continue;
+            };
+            let from_bone = from_frame.get(bone).copied().unwrap_or_default();
+            if !from_bone.active && !to_bone.active {
+                continue;
             }
+            let a = if from_bone.active {
+                from_bone
+            } else if target.active {
+                *target
+            } else {
+                PlayerBoneSample::default()
+            };
+            let b = if to_bone.active {
+                to_bone
+            } else if target.active {
+                *target
+            } else {
+                PlayerBoneSample::default()
+            };
+            target.pos_px = lerp3(a.pos_px, b.pos_px, u);
+            target.rot_deg = lerp_rot_deg(a.rot_deg, b.rot_deg, u);
+            target.scale = lerp3(a.scale, b.scale, u);
+            target.active = true;
         }
     }
 }
@@ -1819,6 +1853,7 @@ struct ThirdPersonStateMachine {
     loop_upper: PlayerAnimLayer,
     once_upper: PlayerAnimLayer,
     melee_counter: u8,
+    last_stance: Option<VanillaStance>,
 }
 
 impl ThirdPersonStateMachine {
@@ -1828,6 +1863,7 @@ impl ThirdPersonStateMachine {
             loop_upper: PlayerAnimLayer::default(),
             once_upper: PlayerAnimLayer::default(),
             melee_counter: 0,
+            last_stance: None,
         }
     }
 
@@ -1896,6 +1932,11 @@ impl ThirdPersonStateMachine {
         } else {
             VanillaStance::Standing
         };
+        let first_tick = self.last_stance.is_none();
+        let prone_changed = self
+            .last_stance
+            .is_some_and(|prev| (prev == VanillaStance::Prone) != (stance == VanillaStance::Prone));
+        self.last_stance = Some(stance);
 
         let sprinting = move_input == MoveInput::Sprint;
         let moving = move_input.is_moving();
@@ -1953,6 +1994,12 @@ impl ThirdPersonStateMachine {
             "aim_upper"
         };
         self.loop_upper.set_loop(Some(upper_clip), anims);
+
+        if first_tick || prone_changed {
+            self.lower.fade_from = None;
+            self.loop_upper.fade_from = None;
+            self.once_upper.fade_from = None;
+        }
 
         self.lower.advance(dt, anims);
         self.loop_upper.advance(dt, anims);
@@ -2220,6 +2267,19 @@ fn blend_opt_quat(from: Option<[f64; 4]>, to: Option<[f64; 4]>, t: f64) -> Optio
     }
 }
 
+fn lerp_angle_deg(a: f64, b: f64, t: f64) -> f64 {
+    let delta = (b - a + 180.0).rem_euclid(360.0) - 180.0;
+    a + delta * t
+}
+
+fn lerp_rot_deg(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
+    [
+        lerp_angle_deg(a[0], b[0], t),
+        lerp_angle_deg(a[1], b[1], t),
+        lerp_angle_deg(a[2], b[2], t),
+    ]
+}
+
 fn blend_player_frames(from: &PlayerAnimFrame, to: &PlayerAnimFrame, u: f64) -> PlayerAnimFrame {
     let mut out = PlayerAnimFrame::default();
     for bone in [
@@ -2230,19 +2290,19 @@ fn blend_player_frames(from: &PlayerAnimFrame, to: &PlayerAnimFrame, u: f64) -> 
         let blended = match (a.active, b.active) {
             (true, true) => PlayerBoneSample {
                 pos_px: lerp3(a.pos_px, b.pos_px, u),
-                rot_deg: lerp3(a.rot_deg, b.rot_deg, u),
+                rot_deg: lerp_rot_deg(a.rot_deg, b.rot_deg, u),
                 scale: lerp3(a.scale, b.scale, u),
                 active: true,
             },
             (true, false) => PlayerBoneSample {
                 pos_px: lerp3(a.pos_px, [0.0, 0.0, 0.0], u),
-                rot_deg: lerp3(a.rot_deg, [0.0, 0.0, 0.0], u),
+                rot_deg: lerp_rot_deg(a.rot_deg, [0.0, 0.0, 0.0], u),
                 scale: lerp3(a.scale, [1.0, 1.0, 1.0], u),
                 active: u < 0.999,
             },
             (false, true) => PlayerBoneSample {
                 pos_px: lerp3([0.0, 0.0, 0.0], b.pos_px, u),
-                rot_deg: lerp3([0.0, 0.0, 0.0], b.rot_deg, u),
+                rot_deg: lerp_rot_deg([0.0, 0.0, 0.0], b.rot_deg, u),
                 scale: lerp3([1.0, 1.0, 1.0], b.scale, u),
                 active: true,
             },
