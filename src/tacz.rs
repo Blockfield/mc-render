@@ -1802,9 +1802,7 @@ impl PlayerAnimLayer {
             .unwrap_or_default();
 
         let u = if self.fade_from.is_some() {
-            ease_in_out_sine(
-                (self.fade_elapsed_s / self.fade_duration_s.max(1e-6)).clamp(0.0, 1.0),
-            )
+            ease_in_out_sine((self.fade_elapsed_s / self.fade_duration_s.max(1e-6)).clamp(0.0, 1.0))
         } else {
             1.0
         };
