@@ -12,8 +12,8 @@ use crate::bedrock::{BedrockBone, BedrockModel, BedrockPose};
 use crate::depth::{DepthMode, GameDepth};
 use crate::math::{Aabb, Affine3x4};
 use crate::player::{
-    PlayerPose, PosedPart, VanillaStance, Wearable, body_root, load_player_skin, pose_from_parts,
-    posed_corners, vanilla_stance_root,
+    PlayerPose, PosedPart, VanillaStance, Wearable, body_root, hand_matrix, load_player_skin,
+    pose_from_parts, posed_corners, vanilla_stance_root,
 };
 use crate::preview::{
     BgMode, CharacterAppearance, FrameScratch, ItemRenderMesh, MeshRenderer, PlayerRenderAssets,
@@ -51,6 +51,9 @@ pub struct PersonScene {
     pub background: Background,
     #[serde(default)]
     pub floor: bool,
+    /// Whether edges are smoothed; the game itself takes only the centre of each pixel.
+    #[serde(default = "yes")]
+    pub smooth: bool,
     /// Rounds depth as the game does, so that faces lying too close show through each other.
     #[serde(default)]
     pub game_depth: Option<GameDepth>,
@@ -96,7 +99,7 @@ pub enum Held {
 }
 
 /// A posed player in the units of the game's model parts.
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PersonFrame {
     #[serde(default)]
@@ -109,6 +112,26 @@ pub struct PersonFrame {
     /// Move in pixels and turn in radians of the held item inside the hand.
     #[serde(default)]
     pub item: [f64; 6],
+    /// Bones of the gun a clip moves by themselves; bones the gun lacks are left out.
+    #[serde(default)]
+    pub gun_parts: Vec<GunPart>,
+    /// A bone of the gun in the left hand, e.g. the round of a reload.
+    #[serde(default)]
+    pub left_hand: Option<GunPart>,
+    /// Whether the gun has rounds to show.
+    #[serde(default = "yes")]
+    pub loaded: bool,
+}
+
+/// One bone of a gun with everything under it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GunPart {
+    pub bone: String,
+    /// Move in pixels and turn in radians, in the axes of the game's model (y down).
+    pub at: [f64; 6],
+    #[serde(default = "yes")]
+    pub shown: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize)]
@@ -142,36 +165,142 @@ fn one() -> u32 {
     1
 }
 
+fn yes() -> bool {
+    true
+}
+
 fn default_fps() -> u32 {
     30
 }
 
-impl PersonFrame {
-    fn pose(&self) -> PlayerPose {
-        let split = |[x, y, z, rx, ry, rz]: [f64; 6]| ([x, y, z], [rx, ry, rz]);
-        let part = |values: [f64; 6], bend: f64| {
-            let (pivot_px, turn) = split(values);
-            PosedPart {
-                pivot_px,
-                turn,
-                scale: [1.0; 3],
-                bend,
-            }
-        };
-        let (moved, turn) = split(self.body);
-        let stance = match self.stance {
+fn part(values: [f64; 6], bend: f64) -> PosedPart {
+    let [x, y, z, rx, ry, rz] = values;
+    PosedPart {
+        pivot_px: [x, y, z],
+        turn: [rx, ry, rz],
+        scale: [1.0; 3],
+        bend,
+    }
+}
+
+/// The root matrix and the bones a held model is drawn with.
+type Placed = (Affine3x4, BedrockPose);
+
+/// A frame with its matrices; `left_hand` is where the game holds things in the left hand.
+pub(crate) struct Posed {
+    player: PlayerPose,
+    left_hand: Affine3x4,
+    frame: PersonFrame,
+}
+
+impl Posed {
+    fn new(frame: &PersonFrame, slim: bool) -> Self {
+        let [x, y, z, rx, ry, rz] = frame.body;
+        let stance = match frame.stance {
             Stance::Stand => VanillaStance::Standing,
             Stance::Crouch => VanillaStance::Crouching,
             Stance::Lie => VanillaStance::Prone,
         };
-        pose_from_parts(
-            &vanilla_stance_root(stance).mul(&body_root(moved, turn)),
-            &self
-                .parts
-                .map(|[x, y, z, rx, ry, rz, bend]| part([x, y, z, rx, ry, rz], bend)),
-            &part(self.item, 0.0),
-        )
+        let root = vanilla_stance_root(stance).mul(&body_root([x, y, z], [rx, ry, rz]));
+        let parts = frame
+            .parts
+            .map(|[x, y, z, rx, ry, rz, bend]| part([x, y, z, rx, ry, rz], bend));
+        Self {
+            player: pose_from_parts(&root, &parts, &part(frame.item, 0.0), slim),
+            left_hand: hand_matrix(&root, &parts[3], if slim { -0.5 } else { 0.0 }),
+            frame: frame.clone(),
+        }
     }
+
+    /// Moves, hides and shows the bones of the gun this frame has a say about.
+    fn move_gun_parts(&self, model: &BedrockModel, bones: &mut BedrockPose) {
+        for moved in &self.frame.gun_parts {
+            let Some(&index) = model.bone_index.get(&moved.bone) else {
+                continue;
+            };
+            let [x, y, z, rx, ry, rz] = moved.at;
+            let shift = in_gun_axes(&part([x, y, z, 0.0, 0.0, 0.0], 0.0).matrix());
+            let turn = in_gun_axes(&part([0.0, 0.0, 0.0, rx, ry, rz], 0.0).matrix());
+            let [px, py, pz] = model.bones[index].pivot;
+            let parent = parent_matrix(model, bones, index);
+            let was = bones.world_mats[index];
+            let now = parent
+                .mul(&shift)
+                .mul(&inverse(&parent))
+                .mul(&was)
+                .mul(&Affine3x4::translation(px, py, pz))
+                .mul(&turn)
+                .mul(&Affine3x4::translation(-px, -py, -pz));
+            let by = now.mul(&inverse(&was));
+            let changes = bones.visible[index] != moved.shown;
+            if moved.bone == "additional_magazine" {
+                bones.additional_magazine_active = moved.shown;
+            }
+            for i in carried_by(model, index) {
+                bones.world_mats[i] = by.mul(&bones.world_mats[i]);
+                if changes {
+                    bones.visible[i] = moved.shown;
+                }
+            }
+        }
+    }
+
+    /// The bone in the left hand alone, from the gun at rest, and the matrix that takes it there.
+    fn in_left_hand(&self, model: &BedrockModel, rest: &BedrockPose, scale: f64) -> Option<Placed> {
+        let held = self.frame.left_hand.as_ref().filter(|held| held.shown)?;
+        let &index = model.bone_index.get(&held.bone)?;
+        let [px, py, pz] = model.bones[index].pivot;
+        let root = self
+            .left_hand
+            .mul(&part(held.at, 0.0).matrix())
+            .mul(&Affine3x4::scale(-scale, -scale, scale))
+            .mul(&Affine3x4::translation(-px, -py, -pz))
+            .mul(&inverse(&parent_matrix(model, rest, index)));
+        let mut alone = rest.clone();
+        alone.visible.fill(false);
+        for i in carried_by(model, index) {
+            alone.visible[i] = true;
+        }
+        Some((root, alone))
+    }
+
+    /// The gun in the right hand and what the left hand holds of it.
+    fn guns(&self, model: &BedrockModel, scale: f64) -> Vec<Placed> {
+        let mut bones = BedrockPose::default();
+        HeldModel::weapon_config(scale, self.frame.loaded)
+            .evaluate_weapon_pose_3p(model, 0.0, &mut bones);
+        let root = thirdperson_weapon_root(model, &bones, &self.player, scale);
+        let left = self.in_left_hand(model, &bones, scale);
+        self.move_gun_parts(model, &mut bones);
+        std::iter::once((root, bones)).chain(left).collect()
+    }
+}
+
+/// A matrix of the game's model parts in the axes of a gun.
+fn in_gun_axes(matrix: &Affine3x4) -> Affine3x4 {
+    let axes = Affine3x4::scale(-1.0, -1.0, 1.0);
+    axes.mul(matrix).mul(&axes)
+}
+
+fn inverse(matrix: &Affine3x4) -> Affine3x4 {
+    matrix.invert().expect("a gun at rest has no flat bones")
+}
+
+fn parent_matrix(model: &BedrockModel, bones: &BedrockPose, index: usize) -> Affine3x4 {
+    model.bones[index]
+        .parent
+        .map_or(Affine3x4::IDENTITY, |parent| bones.world_mats[parent])
+}
+
+/// A bone and every bone it carries; a parent always comes before its children.
+fn carried_by(model: &BedrockModel, index: usize) -> Vec<usize> {
+    let mut found = vec![index];
+    for (i, bone) in model.bones.iter().enumerate() {
+        if bone.parent.is_some_and(|parent| found.contains(&parent)) {
+            found.push(i);
+        }
+    }
+    found
 }
 
 impl PersonScene {
@@ -256,79 +385,92 @@ impl HeldModel {
         }
     }
 
-    fn weapon_config(scale: f64) -> WeaponRenderConfig<'static> {
+    fn weapon_config(scale: f64, loaded: bool) -> WeaponRenderConfig<'static> {
         WeaponRenderConfig {
             tp_scale: scale,
-            gun_state: Some(GunState::default()),
+            gun_state: Some(GunState {
+                ammo: loaded.into(),
+                ..GunState::default()
+            }),
             ..WeaponRenderConfig::default()
         }
     }
 
-    fn bones(assembly: &WeaponAssembly, scale: f64) -> BedrockPose {
+    /// Where the hands of a posed player hold the model.
+    fn placed(&self, posed: &Posed) -> Vec<Placed> {
+        match self {
+            Self::Gun(assembly, scale) => posed.guns(&assembly.model, *scale),
+            Self::Item(mesh) => {
+                let mount = &posed.player.right_hand_item_mount;
+                let root = mount.mul(&mesh.display_root("thirdperson_righthand"));
+                vec![(root, BedrockPose::default())]
+            }
+        }
+    }
+
+    /// The model alone, at rest and loaded.
+    pub(crate) fn at_rest(&self) -> Vec<Placed> {
         let mut bones = BedrockPose::default();
-        Self::weapon_config(scale).evaluate_weapon_pose_3p(&assembly.model, 0.0, &mut bones);
-        bones
-    }
-
-    /// Where the right hand of `pose` holds the model.
-    fn root(&self, pose: &PlayerPose) -> Affine3x4 {
-        match self {
-            Self::Gun(assembly, scale) => {
-                let bones = Self::bones(assembly, *scale);
-                thirdperson_weapon_root(&assembly.model, &bones, pose, *scale)
-            }
-            Self::Item(mesh) => pose
-                .right_hand_item_mount
-                .mul(&mesh.display_root("thirdperson_righthand")),
+        if let Self::Gun(assembly, scale) = self {
+            Self::weapon_config(*scale, true).evaluate_weapon_pose_3p(
+                &assembly.model,
+                0.0,
+                &mut bones,
+            );
         }
+        vec![(Affine3x4::IDENTITY, bones)]
     }
 
-    pub(crate) fn corners(&self, root: &Affine3x4) -> Vec<[f64; 3]> {
-        match self {
-            Self::Gun(assembly, scale) => {
-                let bones = Self::bones(assembly, *scale);
-                shown_bones(&assembly.model, &bones)
-                    .flat_map(|(i, bone)| {
+    pub(crate) fn corners(&self, placed: &[Placed]) -> Vec<[f64; 3]> {
+        let mut found = Vec::new();
+        for (root, bones) in placed {
+            match self {
+                Self::Gun(assembly, _) => {
+                    for (i, bone) in shown_bones(&assembly.model, bones) {
                         let world = root.mul(&bones.world_mats[i]);
-                        let quads = [(bone.quads.as_slice().into(), world)];
-                        posed_corners(&quads).collect::<Vec<_>>()
-                    })
-                    .collect()
+                        found.extend(posed_corners(&[(bone.quads.as_slice().into(), world)]));
+                    }
+                }
+                Self::Item(mesh) => {
+                    for batch in &mesh.batches {
+                        found.extend(posed_corners(&[(batch.quads.as_slice().into(), *root)]));
+                    }
+                }
             }
-            Self::Item(mesh) => mesh
-                .batches
-                .iter()
-                .flat_map(|batch| {
-                    let quads = [(batch.quads.as_slice().into(), *root)];
-                    posed_corners(&quads).collect::<Vec<_>>()
-                })
-                .collect(),
         }
+        found
     }
 
-    pub(crate) fn draw(&self, root: &Affine3x4, cam: &StudioCam, scratch: &mut FrameScratch) {
+    pub(crate) fn draw(
+        &self,
+        placed: &[Placed],
+        loaded: bool,
+        cam: &StudioCam,
+        scratch: &mut FrameScratch,
+    ) {
         let lights = StudioLights::for_camera(cam);
-        match self {
-            Self::Gun(assembly, scale) => {
-                let cfg = Self::weapon_config(*scale);
-                cfg.evaluate_weapon_pose_3p(&assembly.model, 0.0, &mut scratch.pose);
-                MeshRenderer::rasterize_weapon_with_config(
-                    assembly, &cfg, root, cam, &lights, scratch,
-                );
+        for (root, bones) in placed {
+            match self {
+                Self::Gun(assembly, scale) => {
+                    let cfg = Self::weapon_config(*scale, loaded);
+                    scratch.pose = bones.clone();
+                    MeshRenderer::rasterize_weapon_with_config(
+                        assembly, &cfg, root, cam, &lights, scratch,
+                    );
+                }
+                Self::Item(mesh) => rasterize_item_mesh(mesh, root, cam, &lights, scratch),
             }
-            Self::Item(mesh) => rasterize_item_mesh(mesh, root, cam, &lights, scratch),
         }
     }
 
     /// Names of the pieces `draw` draws, in its order.
-    pub(crate) fn pieces(&self) -> Vec<String> {
+    pub(crate) fn pieces(&self, placed: &[Placed]) -> Vec<String> {
         match self {
-            Self::Gun(assembly, scale) => {
-                let bones = Self::bones(assembly, *scale);
-                shown_bones(&assembly.model, &bones)
-                    .map(|(_, bone)| bone.name.clone())
-                    .collect()
-            }
+            Self::Gun(assembly, _) => placed
+                .iter()
+                .flat_map(|(_, bones)| shown_bones(&assembly.model, bones))
+                .map(|(_, bone)| bone.name.clone())
+                .collect(),
             Self::Item(mesh) => vec!["element".to_owned(); mesh.batches.len()],
         }
     }
@@ -347,14 +489,14 @@ pub(crate) struct Person {
     pub(crate) label: String,
     assets: PlayerRenderAssets,
     held: Option<Arc<HeldModel>>,
-    pub(crate) poses: Vec<PlayerPose>,
+    pub(crate) poses: Vec<Posed>,
     looped: bool,
     camera: StudioCam,
     floor: Option<Aabb>,
 }
 
 impl Person {
-    fn at(&self, frame: usize) -> Option<&PlayerPose> {
+    fn at(&self, frame: usize) -> Option<&Posed> {
         if self.looped {
             self.poses.iter().cycle().nth(frame)
         } else {
@@ -362,7 +504,8 @@ impl Person {
         }
     }
 
-    pub(crate) fn corners(&self, pose: &PlayerPose) -> Vec<[f64; 3]> {
+    pub(crate) fn corners(&self, posed: &Posed) -> Vec<[f64; 3]> {
+        let pose = &posed.player;
         let mut found: Vec<[f64; 3]> = self
             .assets
             .visible_skin(pose)
@@ -373,14 +516,14 @@ impl Person {
             found.extend(posed_corners(&wearable.posed_quads(pose)));
         }
         if let Some(held) = self.held.as_deref() {
-            found.extend(held.corners(&held.root(pose)));
+            found.extend(held.corners(&held.placed(posed)));
         }
         found
     }
 
     fn draw(&self, frame: usize, scratch: &mut FrameScratch) {
         scratch.clear();
-        let Some(pose) = self.at(frame) else {
+        let Some(posed) = self.at(frame) else {
             return;
         };
         let cam = &self.camera;
@@ -388,28 +531,34 @@ impl Person {
             let lights = StudioLights::for_camera(cam);
             MeshRenderer::rasterize_studio_floor(bounds, 0.0, scratch.bg, cam, &lights, scratch);
         }
-        self.draw_from(cam, pose, scratch);
+        self.draw_from(cam, posed, scratch);
     }
 
-    pub(crate) fn draw_from(&self, cam: &StudioCam, pose: &PlayerPose, scratch: &mut FrameScratch) {
+    pub(crate) fn draw_from(&self, cam: &StudioCam, posed: &Posed, scratch: &mut FrameScratch) {
+        let pose = &posed.player;
         let lights = StudioLights::for_camera(cam);
         let root = Affine3x4::IDENTITY;
         MeshRenderer::rasterize_character_3p(&self.assets, pose, &root, cam, &lights, scratch);
         if let Some(held) = self.held.as_deref() {
-            held.draw(&held.root(pose), cam, scratch);
+            held.draw(&held.placed(posed), posed.frame.loaded, cam, scratch);
         }
         MeshRenderer::flush_translucent(scratch);
     }
 
     /// Names of the pieces `draw_from` draws after a cleared frame, in its order.
-    pub(crate) fn pieces(&self, pose: &PlayerPose) -> Vec<String> {
+    pub(crate) fn pieces(&self, posed: &Posed) -> Vec<String> {
+        let pose = &posed.player;
         let skin = self.assets.visible_skin(pose).len();
         let worn = self.assets.wearables.iter();
         SKIN_PARTS[..skin]
             .iter()
             .map(|part| format!("skin {part}"))
             .chain(worn.flat_map(|worn| worn.posed_bones().map(str::to_owned)))
-            .chain(self.held.iter().flat_map(|held| held.pieces()))
+            .chain(
+                self.held
+                    .iter()
+                    .flat_map(|held| held.pieces(&held.placed(posed))),
+            )
             .collect()
     }
 }
@@ -424,6 +573,7 @@ pub struct People {
     height: u32,
     columns: u32,
     fps: u32,
+    samples: u32,
 }
 
 impl People {
@@ -464,7 +614,11 @@ impl People {
                     ..CharacterAppearance::default()
                 }),
                 held,
-                poses: tile.frames.iter().map(PersonFrame::pose).collect(),
+                poses: tile
+                    .frames
+                    .iter()
+                    .map(|f| Posed::new(f, tile.slim))
+                    .collect(),
                 looped: tile.looped,
                 camera: unplaced,
                 floor: None,
@@ -504,16 +658,17 @@ impl People {
             height: scene.height,
             columns: scene.columns,
             fps: scene.fps,
+            samples: if scene.smooth { 2 } else { 1 },
         })
     }
 
-    fn sheet(&self, frame: usize, ssaa: u32, see_through: bool) -> (u32, u32, Vec<u8>) {
+    fn sheet(&self, frame: usize, see_through: bool) -> (u32, u32, Vec<u8>) {
         let mut tiles: Vec<(&str, Vec<u8>)> = self
             .tiles
             .par_iter()
             .map_init(
                 || {
-                    FrameScratch::new(self.width, self.height, ssaa, self.background)
+                    FrameScratch::new(self.width, self.height, self.samples, self.background)
                         .with_depth(self.depth)
                 },
                 |scratch, person| {
@@ -547,7 +702,7 @@ impl People {
     /// Writes the first frame of every tile.
     pub fn write_image(&self, out: &Path) -> Result<(), String> {
         let see_through = self.background == BgMode::Transparent;
-        let (width, height, pixels) = self.sheet(0, 2, see_through);
+        let (width, height, pixels) = self.sheet(0, see_through);
         write_image_output(out, width, height, &pixels, see_through).map(|_| ())
     }
 
@@ -558,7 +713,7 @@ impl People {
         for start in (0..frames).step_by(FRAMES_AT_ONCE) {
             let sheets: Vec<_> = (start..(start + FRAMES_AT_ONCE).min(frames))
                 .into_par_iter()
-                .map(|frame| self.sheet(frame, 2, false))
+                .map(|frame| self.sheet(frame, false))
                 .collect();
             for (width, height, pixels) in sheets {
                 let sink = match &mut sink {

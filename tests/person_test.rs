@@ -1,7 +1,12 @@
+use std::f64::consts::FRAC_PI_2;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::Arc;
 
+use mc_render::assets::decode_png;
+use mc_render::bedrock::BedrockModel;
 use mc_render::person::{People, PersonScene};
+use mc_render::player::{PlayerPose, Wearable};
 use mc_render::preview::encode_rgb_png;
 use serde_json::{Value, json};
 
@@ -35,6 +40,8 @@ impl Folder {
                 "bones": [
                     {"name": "gun", "pivot": [0, 0, 0],
                      "cubes": [{"origin": [-1, -1, -20], "size": [2, 2, 20], "uv": [0, 0]}]},
+                    {"name": "additional_magazine", "parent": "gun", "pivot": [0, 0, -20],
+                     "cubes": [{"origin": [-1, -1, -24], "size": [2, 2, 4], "uv": [0, 0]}]},
                     {"name": "thirdperson_hand", "pivot": [0, 0, 0]}
                 ]
             }]
@@ -240,6 +247,50 @@ fn only_the_turntable_moves_the_camera() {
 }
 
 #[test]
+fn a_tilted_cube_of_the_sleeve_keeps_its_shape_at_a_folded_elbow() {
+    let cube = |tilt: f64| {
+        json!({"origin": [-7, 14, 2], "size": [2, 6, 1], "uv": [0, 0],
+               "pivot": [-6, 17, 2.5], "rotation": [tilt, 0, 0]})
+    };
+    let edges = |tilt: f64| {
+        let sleeve = json!({"minecraft:geometry": [{
+            "description": {
+                "identifier": "geometry.sleeve", "texture_width": 16, "texture_height": 16
+            },
+            "bones": [
+                {"name": "armorRightArm", "pivot": [-5, 22, 0], "cubes": [cube(tilt)]},
+                {"name": "armorRightLeg", "pivot": [-1.9, 12, 0]},
+                {"name": "rightShin", "parent": "armorRightLeg", "pivot": [-1.9, 6, 0]}
+            ]
+        }]});
+        let model = BedrockModel::parse(sleeve.to_string().as_bytes(), None).unwrap();
+        let texture = decode_png(&encode_rgb_png(16, 16, &[200; 16 * 16 * 3]).unwrap()).unwrap();
+        let worn = Wearable::new(model, Arc::new(texture));
+        let mut pose = PlayerPose::default();
+        pose.bends.right_arm = -1.2;
+        let mut lengths: Vec<i64> = worn
+            .posed_quads(&pose)
+            .iter()
+            .flat_map(|(quads, _)| quads.iter())
+            .flat_map(|quad| (0..4).map(|i| (quad.verts[i], quad.verts[(i + 1) % 4])))
+            .map(|(a, b)| {
+                let length: f32 = (0..3).map(|k| (a[k] - b[k]).powi(2)).sum();
+                (f64::from(length.sqrt()) * 1600.0).round() as i64
+            })
+            .collect();
+        lengths.sort_unstable();
+        lengths.dedup();
+        lengths
+    };
+    assert_eq!(edges(20.0), [100, 200, 600]);
+    assert_ne!(
+        edges(0.0),
+        [100, 200, 600],
+        "a cube along the arm is cut at the elbow"
+    );
+}
+
+#[test]
 fn unknown_names_are_answered_with_the_known_ones() {
     let folder = Folder::new("unknown_names");
     let (clips, out) = (folder.clips(), folder.file("never.png"));
@@ -323,6 +374,136 @@ fn a_still_camera_shows_the_player_from_its_side() {
         from([5.0, 0.9, 0.0], 90.0) < 0.87,
         "the arm points to the right"
     );
+}
+
+#[test]
+fn a_slim_hand_holds_the_gun_half_a_pixel_closer_to_the_body() {
+    let folder = Folder::new("slim_person");
+    let [geo, texture] = folder.gun();
+    let mut scene = scene(json!([{
+        "held": {"gun": {"geo": geo, "texture": texture, "scale": 1}},
+        "frames": [frame(-1.57, 0.0)]
+    }]));
+    scene["width"] = json!(960);
+    scene.as_object_mut().unwrap().remove("view");
+    scene["camera"] = json!({"eye": [0, 1.4, -40], "yaw": 0, "pitch": 0, "fov": 3});
+    let mut middle_of_gun = |slim: bool| {
+        scene["tiles"][0]["slim"] = json!(slim);
+        let row: Vec<usize> = drawn(&folder, &scene)
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(_, pixel)| pixel[1] > 90 && pixel[0] < pixel[1] / 2)
+            .map(|(i, _)| i % 960)
+            .collect();
+        row.iter().sum::<usize>() as f64 / row.len() as f64
+    };
+    let pixel_of_model = 0.9375 / 16.0 * TILE as f64 / (2.0 * 40.0 * 1.5f64.to_radians().tan());
+    let moved = (middle_of_gun(false) - middle_of_gun(true)).abs() / pixel_of_model;
+    assert!((moved - 0.5).abs() < 0.1, "{moved}");
+}
+
+#[test]
+fn a_clip_moves_the_bones_of_the_gun_and_the_round_in_the_left_hand() {
+    let folder = Folder::new("gun_parts");
+    let [geo, texture] = folder.gun();
+    let mut scene = scene(json!([{
+        "held": {"gun": {"geo": geo, "texture": texture, "scale": 1}},
+        "frames": [frame(-FRAC_PI_2, 0.0)]
+    }]));
+    scene["width"] = json!(960);
+    scene["height"] = json!(960);
+    scene.as_object_mut().unwrap().remove("view");
+    scene["camera"] = json!({"eye": [-40, 0.9, 0], "yaw": -90, "pitch": 0, "fov": 8});
+    let pixel_of_model = 0.9375 / 16.0 * 960.0 / (2.0 * 40.0 * 4f64.to_radians().tan());
+    let mut middle_of_round = |gun_part: Option<[f64; 6]>, left_hand: Option<[f64; 6]>| {
+        let bone = |at| json!({"bone": "additional_magazine", "at": at});
+        let mut parts = vec![json!({"bone": "gun", "at": [0, 0, 0, 0, 0, 0], "shown": false})];
+        parts.extend(gun_part.map(bone));
+        scene["tiles"][0]["frames"][0]["gun_parts"] = json!(parts);
+        scene["tiles"][0]["frames"][0]["left_hand"] = json!(left_hand.map(bone));
+        let shown: Vec<[f64; 2]> = drawn(&folder, &scene)
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(_, pixel)| pixel[1] > 60 && pixel[2] < pixel[1] / 2)
+            .map(|(i, _)| [i % 960, i / 960].map(|at| at as f64 / pixel_of_model))
+            .collect();
+        let sum = shown
+            .iter()
+            .fold([0.0; 2], |a, b| [a[0] + b[0], a[1] + b[1]]);
+        sum.map(|total| total / shown.len() as f64)
+    };
+    let mut moved = |from: [Option<[f64; 6]>; 2], to: [Option<[f64; 6]>; 2]| {
+        let (from, to) = (
+            middle_of_round(from[0], from[1]),
+            middle_of_round(to[0], to[1]),
+        );
+        [to[0] - from[0], to[1] - from[1]]
+    };
+    let close = |[x, y]: [f64; 2], wanted: [f64; 2]| {
+        assert!(
+            (x - wanted[0]).abs() < 0.15 && (y - wanted[1]).abs() < 0.15,
+            "{x} {y}, not {wanted:?}"
+        );
+    };
+    let still = Some([0.0; 6]);
+    let ahead = Some([0.0, 0.0, -6.0, 0.0, 0.0, 0.0]);
+    let nose_up = Some([0.0, 0.0, 0.0, -FRAC_PI_2, 0.0, 0.0]);
+    close(moved([still, None], [ahead, None]), [-6.0, 0.0]);
+    close(moved([still, None], [nose_up, None]), [2.0, -2.0]);
+
+    let beside_the_elbow = Some([6.0, 9.0, 0.0, 0.0, 0.0, 0.0]);
+    let beside_the_hand = Some([6.0, 13.0, 0.0, 0.0, 0.0, 0.0]);
+    close(
+        moved([None, beside_the_elbow], [None, beside_the_hand]),
+        [0.0, 4.0],
+    );
+}
+
+#[test]
+fn an_empty_gun_has_no_round_in_it() {
+    let folder = Folder::new("empty_gun");
+    let [geo, texture] = folder.gun();
+    let with_round = std::fs::read_to_string(geo).unwrap();
+    let geo = folder.write(
+        "loaded.geo.json",
+        with_round
+            .replace("additional_magazine", "bullet_in_mag")
+            .as_bytes(),
+    );
+    let mut scene = scene(json!([{
+        "held": {"gun": {"geo": geo, "texture": texture, "scale": 1}},
+        "frames": [frame(-FRAC_PI_2, 0.0)]
+    }]));
+    scene.as_object_mut().unwrap().remove("view");
+    scene["camera"] = json!({"eye": [-5, 0.9, 0], "yaw": -90, "pitch": 0, "fov": 60});
+    let mut length = |loaded: bool| {
+        scene["tiles"][0]["frames"][0]["loaded"] = json!(loaded);
+        let shown = covered(&drawn(&folder, &scene), 1, 0);
+        shown.iter().map(|(x, _)| TILE - x).max()
+    };
+    assert!(length(true) > length(false));
+}
+
+#[test]
+fn an_unsmoothed_picture_takes_the_centre_of_every_pixel() {
+    let folder = Folder::new("unsmoothed_person");
+    let mut scene = scene(json!([{"frames": [frame(0.4, 0.0)]}]));
+    scene["background"] = json!("transparent");
+    let mut half_covered = |smooth: bool| {
+        scene["smooth"] = json!(smooth);
+        drawn(&folder, &scene)
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|pixel| !matches!(pixel[3], 0 | 255))
+            .count()
+    };
+    assert!(half_covered(true) > 0);
+    assert_eq!(half_covered(false), 0);
 }
 
 #[test]

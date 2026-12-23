@@ -33,8 +33,9 @@ pub struct BedrockBone {
     pub pivot: [f64; 3],
     pub bind_rotation: [f64; 3],
     pub quads: Vec<BedrockQuad>,
+    /// Where the quads of each cube end in `quads`.
+    pub cube_ends: Vec<usize>,
     pub locators: Vec<BedrockLocator>,
-    pub cube_count: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -150,7 +151,7 @@ struct RawBone {
     rotation: [f64; 3],
     quads: Vec<BedrockQuad>,
     locators: Vec<BedrockLocator>,
-    cube_count: usize,
+    cube_ends: Vec<usize>,
 }
 
 impl BedrockModel {
@@ -267,7 +268,7 @@ impl BedrockModel {
             let bone_inflate = bobj.get("inflate").and_then(as_f64).unwrap_or(0.0);
 
             let mut quads = Vec::new();
-            let mut cube_count = 0usize;
+            let mut cube_ends = Vec::new();
             if let Some(cubes) = bobj.get("cubes").and_then(Value::as_array) {
                 for cval in cubes {
                     if let Some(cobj) = cval.as_object() {
@@ -281,9 +282,9 @@ impl BedrockModel {
                             &mut quads,
                         );
                         for quad in &mut quads[earlier..] {
-                            quad.cube = cube_count as u16;
+                            quad.cube = cube_ends.len() as u16;
                         }
-                        cube_count += 1;
+                        cube_ends.push(quads.len());
                     }
                 }
             }
@@ -308,7 +309,7 @@ impl BedrockModel {
                 rotation,
                 quads,
                 locators,
-                cube_count,
+                cube_ends,
             });
         }
 
@@ -329,7 +330,7 @@ impl BedrockModel {
                 .parent
                 .as_deref()
                 .and_then(|pname| bone_index.get(pname).copied());
-            total_cubes += rb.cube_count;
+            total_cubes += rb.cube_ends.len();
             total_quads += rb.quads.len();
             for (loc_idx, loc) in rb.locators.iter().enumerate() {
                 locator_index.insert(loc.name.clone(), (new_idx, loc_idx));
@@ -342,7 +343,7 @@ impl BedrockModel {
                 bind_rotation: rb.rotation,
                 quads: rb.quads,
                 locators: rb.locators,
-                cube_count: rb.cube_count,
+                cube_ends: rb.cube_ends,
             });
         }
 

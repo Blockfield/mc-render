@@ -7,9 +7,7 @@ use rustc_hash::FxHashMap;
 use serde::Serialize;
 
 use crate::depth::{DepthMode, GameDepth, Painter};
-use crate::math::Affine3x4;
-use crate::person::{Held, HeldModel, People, Person};
-use crate::player::PlayerPose;
+use crate::person::{Held, HeldModel, People, Person, Posed};
 use crate::preview::{
     BgMode, FrameScratch, MeshRenderer, StudioCam, compose_contact_sheet_rgb, write_image_output,
 };
@@ -152,7 +150,7 @@ trait Subject: Sync {
 struct PosedPerson<'a> {
     person: &'a Person,
     frame: usize,
-    pose: &'a PlayerPose,
+    pose: &'a Posed,
 }
 
 impl Subject for PosedPerson<'_> {
@@ -187,16 +185,16 @@ impl Subject for HeldModel {
     }
 
     fn corners(&self) -> Vec<[f64; 3]> {
-        HeldModel::corners(self, &Affine3x4::IDENTITY)
+        HeldModel::corners(self, &self.at_rest())
     }
 
     fn draw(&self, cam: &StudioCam, scratch: &mut FrameScratch) {
-        HeldModel::draw(self, &Affine3x4::IDENTITY, cam, scratch);
+        HeldModel::draw(self, &self.at_rest(), true, cam, scratch);
         MeshRenderer::flush_translucent(scratch);
     }
 
     fn pieces(&self) -> Vec<String> {
-        HeldModel::pieces(self)
+        HeldModel::pieces(self, &self.at_rest())
     }
 }
 
@@ -393,7 +391,7 @@ impl People {
 /// Looks for flicker on a model by itself: a gun, a vehicle or an item, also one of a block.
 pub fn check_model_flicker(model: &Held, vanilla: Option<&Path>) -> Result<FlickerReport, String> {
     let model = HeldModel::load(model, vanilla)?;
-    if HeldModel::corners(&model, &Affine3x4::IDENTITY).is_empty() {
+    if HeldModel::corners(&model, &model.at_rest()).is_empty() {
         return Err("the model shows nothing".into());
     }
     Ok(check(&[&model], GameDepth::default(), VIEW))
