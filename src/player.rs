@@ -452,20 +452,26 @@ struct SleeveQuad {
 
 const ELBOW_Y: f32 = (ELBOW / PIXELS_PER_BLOCK) as f32;
 
-/// Splits a face the elbow plane cuts evenly and assigns any other to the nearer half.
-fn cut_at_elbow(quad: BedrockQuad, out: &mut Vec<SleeveQuad>) {
-    let y = quad.verts.map(|v| v[1]);
-    let same = |a: f32, b: f32| (a - b).abs() < 1e-4;
-    let pairs = if same(y[0], y[3]) && same(y[1], y[2]) {
-        [(0, 1), (3, 2)]
-    } else if same(y[0], y[1]) && same(y[3], y[2]) {
-        [(0, 3), (1, 2)]
-    } else {
-        let forearm = y.iter().sum::<f32>() / 4.0 > ELBOW_Y;
-        out.push(SleeveQuad { quad, forearm });
-        return;
+/// Cuts a cube that stands along the arm at the elbow plane; any other goes to the nearer half.
+fn cut_at_elbow(cube: Vec<BedrockQuad>, out: &mut Vec<SleeveQuad>) {
+    let same = |a: f32, b: f32| (a - b).abs() < 1e-5;
+    let level = |quad: &BedrockQuad| {
+        let [a, b, c, d] = quad.verts.map(|v| v[1]);
+        same(a, d) && same(b, c)
     };
-    let (top, bottom) = (y[pairs[0].0], y[pairs[0].1]);
+    if cube.iter().all(level) {
+        cube.into_iter()
+            .for_each(|quad| cut_level_at_elbow(quad, out));
+        return;
+    }
+    let corners = || cube.iter().flat_map(|quad| quad.verts);
+    let middle = corners().map(|v| v[1]).sum::<f32>() / corners().count() as f32;
+    let forearm = middle > ELBOW_Y;
+    out.extend(cube.into_iter().map(|quad| SleeveQuad { quad, forearm }));
+}
+
+fn cut_level_at_elbow(quad: BedrockQuad, out: &mut Vec<SleeveQuad>) {
+    let (top, bottom) = (quad.verts[0][1], quad.verts[1][1]);
     if top.max(bottom) <= ELBOW_Y || top.min(bottom) >= ELBOW_Y {
         let forearm = top.max(bottom) > ELBOW_Y;
         out.push(SleeveQuad { quad, forearm });
@@ -473,7 +479,7 @@ fn cut_at_elbow(quad: BedrockQuad, out: &mut Vec<SleeveQuad>) {
     }
     let share = (ELBOW_Y - top) / (bottom - top);
     let (mut first, mut second) = (quad.clone(), quad);
-    for (from, to) in pairs {
+    for (from, to) in [(0, 1), (3, 2)] {
         let (a, b) = (first.verts[from], first.verts[to]);
         let joint = [
             a[0] + (b[0] - a[0]) * share,
@@ -539,8 +545,14 @@ impl Wearable {
                     && jointed
                 {
                     let local = locals[slot as usize].mul(&bind_pose.world_mats[i]);
-                    for quad in &bone.quads {
-                        cut_at_elbow(transformed_quad(quad, &local), &mut cut);
+                    let mut start = 0;
+                    for &end in &bone.cube_ends {
+                        let cube = bone.quads[start..end].iter();
+                        start = end;
+                        cut_at_elbow(
+                            cube.map(|q| transformed_quad(q, &local)).collect(),
+                            &mut cut,
+                        );
                     }
                 }
                 cut

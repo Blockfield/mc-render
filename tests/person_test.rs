@@ -1,8 +1,12 @@
 use std::f64::consts::FRAC_PI_2;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::Arc;
 
+use mc_render::assets::decode_png;
+use mc_render::bedrock::BedrockModel;
 use mc_render::person::{People, PersonScene};
+use mc_render::player::{PlayerPose, Wearable};
 use mc_render::preview::encode_rgb_png;
 use serde_json::{Value, json};
 
@@ -240,6 +244,50 @@ fn only_the_turntable_moves_the_camera() {
     let turning = frames(&["--turntable", "1"]);
     assert_eq!(turning.len(), 8);
     assert!(turning[2] != turning[0]);
+}
+
+#[test]
+fn a_tilted_cube_of_the_sleeve_keeps_its_shape_at_a_folded_elbow() {
+    let cube = |tilt: f64| {
+        json!({"origin": [-7, 14, 2], "size": [2, 6, 1], "uv": [0, 0],
+               "pivot": [-6, 17, 2.5], "rotation": [tilt, 0, 0]})
+    };
+    let edges = |tilt: f64| {
+        let sleeve = json!({"minecraft:geometry": [{
+            "description": {
+                "identifier": "geometry.sleeve", "texture_width": 16, "texture_height": 16
+            },
+            "bones": [
+                {"name": "armorRightArm", "pivot": [-5, 22, 0], "cubes": [cube(tilt)]},
+                {"name": "armorRightLeg", "pivot": [-1.9, 12, 0]},
+                {"name": "rightShin", "parent": "armorRightLeg", "pivot": [-1.9, 6, 0]}
+            ]
+        }]});
+        let model = BedrockModel::parse(sleeve.to_string().as_bytes(), None).unwrap();
+        let texture = decode_png(&encode_rgb_png(16, 16, &[200; 16 * 16 * 3]).unwrap()).unwrap();
+        let worn = Wearable::new(model, Arc::new(texture));
+        let mut pose = PlayerPose::default();
+        pose.bends.right_arm = -1.2;
+        let mut lengths: Vec<i64> = worn
+            .posed_quads(&pose)
+            .iter()
+            .flat_map(|(quads, _)| quads.iter())
+            .flat_map(|quad| (0..4).map(|i| (quad.verts[i], quad.verts[(i + 1) % 4])))
+            .map(|(a, b)| {
+                let length: f32 = (0..3).map(|k| (a[k] - b[k]).powi(2)).sum();
+                (f64::from(length.sqrt()) * 1600.0).round() as i64
+            })
+            .collect();
+        lengths.sort_unstable();
+        lengths.dedup();
+        lengths
+    };
+    assert_eq!(edges(20.0), [100, 200, 600]);
+    assert_ne!(
+        edges(0.0),
+        [100, 200, 600],
+        "a cube along the arm is cut at the elbow"
+    );
 }
 
 #[test]
