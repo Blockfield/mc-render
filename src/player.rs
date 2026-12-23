@@ -1074,6 +1074,7 @@ pub fn evaluate_player_pose_from_frame(
             scale: item.scale.unwrap_or([1.0; 3]),
             bend: 0.0,
         },
+        false,
     )
 }
 
@@ -1087,7 +1088,7 @@ pub struct PosedPart {
 }
 
 impl PosedPart {
-    fn matrix(&self) -> Affine3x4 {
+    pub(crate) fn matrix(&self) -> Affine3x4 {
         let [x, y, z] = self.pivot_px.map(|v| v / PIXELS_PER_BLOCK);
         let [rx, ry, rz] = self.turn;
         Affine3x4::translation(x, y, z)
@@ -1102,8 +1103,22 @@ impl PosedPart {
     }
 }
 
+/// The arm as the game hands things to it: `closer` pixels to the side of where it is drawn.
+pub(crate) fn hand_matrix(root: &Affine3x4, arm: &PosedPart, closer: f64) -> Affine3x4 {
+    let mut hand = *arm;
+    hand.pivot_px[0] += closer;
+    root.mul(&world_from_model()).mul(&hand.matrix())
+}
+
 /// Places six model parts, in the order of [`HumanoidSlot`], and the held item under `root`.
-pub fn pose_from_parts(root: &Affine3x4, parts: &[PosedPart; 6], item: &PosedPart) -> PlayerPose {
+///
+/// The hand of `slim` arms is half a pixel closer to the body, and so is the item.
+pub fn pose_from_parts(
+    root: &Affine3x4,
+    parts: &[PosedPart; 6],
+    item: &PosedPart,
+    slim: bool,
+) -> PlayerPose {
     let model = root.mul(&world_from_model());
     let [head, torso, right_arm, left_arm, right_leg, left_leg] =
         parts.map(|part| model.mul(&part.matrix()));
@@ -1114,7 +1129,9 @@ pub fn pose_from_parts(root: &Affine3x4, parts: &[PosedPart; 6], item: &PosedPar
         left_arm,
         right_leg,
         left_leg,
-        right_hand_item_mount: right_arm.mul(&right_hand_item_offset()).mul(&item.matrix()),
+        right_hand_item_mount: hand_matrix(root, &parts[2], if slim { 0.5 } else { 0.0 })
+            .mul(&right_hand_item_offset())
+            .mul(&item.matrix()),
         bends: LimbBends {
             right_arm: parts[2].bend,
             left_arm: parts[3].bend,
