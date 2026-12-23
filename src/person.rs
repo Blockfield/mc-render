@@ -111,6 +111,9 @@ pub struct PersonFrame {
     /// A bone of the gun in the left hand, e.g. the round of a reload.
     #[serde(default)]
     pub left_hand: Option<GunPart>,
+    /// Whether the gun has rounds to show.
+    #[serde(default = "yes")]
+    pub loaded: bool,
 }
 
 /// One bone of a gun with everything under it.
@@ -259,7 +262,8 @@ impl Posed {
     /// The gun in the right hand and what the left hand holds of it.
     fn guns(&self, model: &BedrockModel, scale: f64) -> Vec<(Affine3x4, BedrockPose)> {
         let mut bones = BedrockPose::default();
-        Person::weapon_config(scale).evaluate_weapon_pose_3p(model, 0.0, &mut bones);
+        Person::weapon_config(scale, self.frame.loaded)
+            .evaluate_weapon_pose_3p(model, 0.0, &mut bones);
         let root = thirdperson_weapon_root(model, &bones, &self.player, scale);
         let left = self.in_left_hand(model, &bones, scale);
         self.move_gun_parts(model, &mut bones);
@@ -395,10 +399,13 @@ impl Person {
         }
     }
 
-    fn weapon_config(scale: f64) -> WeaponRenderConfig<'static> {
+    fn weapon_config(scale: f64, loaded: bool) -> WeaponRenderConfig<'static> {
         WeaponRenderConfig {
             tp_scale: scale,
-            gun_state: Some(GunState::default()),
+            gun_state: Some(GunState {
+                ammo: loaded.into(),
+                ..GunState::default()
+            }),
             ..WeaponRenderConfig::default()
         }
     }
@@ -452,7 +459,7 @@ impl Person {
         MeshRenderer::rasterize_character_3p(&self.assets, pose, &root, cam, &lights, scratch);
         match self.held.as_deref() {
             Some(HeldModel::Gun(assembly, scale)) => {
-                let cfg = Self::weapon_config(*scale);
+                let cfg = Self::weapon_config(*scale, posed.frame.loaded);
                 for (root, bones) in posed.guns(&assembly.model, *scale) {
                     scratch.pose = bones;
                     MeshRenderer::rasterize_weapon_with_config(

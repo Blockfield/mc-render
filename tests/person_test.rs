@@ -412,6 +412,31 @@ fn a_clip_moves_the_bones_of_the_gun_and_the_round_in_the_left_hand() {
 }
 
 #[test]
+fn an_empty_gun_has_no_round_in_it() {
+    let folder = Folder::new("empty_gun");
+    let [geo, texture] = folder.gun();
+    let with_round = std::fs::read_to_string(geo).unwrap();
+    let geo = folder.write(
+        "loaded.geo.json",
+        with_round
+            .replace("additional_magazine", "bullet_in_mag")
+            .as_bytes(),
+    );
+    let mut scene = scene(json!([{
+        "held": {"gun": {"geo": geo, "texture": texture, "scale": 1}},
+        "frames": [frame(-FRAC_PI_2, 0.0)]
+    }]));
+    scene.as_object_mut().unwrap().remove("view");
+    scene["camera"] = json!({"eye": [-5, 0.9, 0], "yaw": -90, "pitch": 0, "fov": 60});
+    let mut length = |loaded: bool| {
+        scene["tiles"][0]["frames"][0]["loaded"] = json!(loaded);
+        let shown = covered(&drawn(&folder, &scene), 1, 0);
+        shown.iter().map(|(x, _)| TILE - x).max()
+    };
+    assert!(length(true) > length(false));
+}
+
+#[test]
 fn an_unsmoothed_picture_takes_the_centre_of_every_pixel() {
     let folder = Folder::new("unsmoothed_person");
     let mut scene = scene(json!([{"frames": [frame(0.4, 0.0)]}]));
