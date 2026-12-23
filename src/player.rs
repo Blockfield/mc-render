@@ -439,8 +439,16 @@ pub struct Wearable {
     pub has_left_arm: bool,
     /// Whether the geometry has shins, so that its limbs fold with the clip.
     pub jointed: bool,
-    shins: Vec<bool>,
+    joints: Vec<Option<Joint>>,
     sleeves: Vec<Vec<SleeveQuad>>,
+}
+
+/// The part of a jointed leg a bone draws.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Joint {
+    Thigh,
+    Knee,
+    Shin,
 }
 
 /// A sleeve face in pixels of the arm, whole on one side of the elbow.
@@ -514,16 +522,19 @@ impl Wearable {
         let mut bone_slots = vec![None; model.bones.len()];
         let mut has_right_arm = false;
         let mut has_left_arm = false;
-        let mut shins = vec![false; model.bones.len()];
+        let mut joints = vec![None; model.bones.len()];
 
         for (i, bone) in model.bones.iter().enumerate() {
             let slot = HumanoidSlot::from_bone_name(&bone.name)
                 .or_else(|| bone.parent.and_then(|p| bone_slots[p]));
             bone_slots[i] = slot;
             let name = bone.name.to_ascii_lowercase();
-            shins[i] = name == "leftshin"
-                || name == "rightshin"
-                || bone.parent.is_some_and(|parent| shins[parent]);
+            joints[i] = match name.as_str() {
+                "leftleg" | "rightleg" => Some(Joint::Thigh),
+                "leftknee" | "rightknee" => Some(Joint::Knee),
+                "leftshin" | "rightshin" => Some(Joint::Shin),
+                _ => bone.parent.and_then(|parent| joints[parent]),
+            };
             if !bone.quads.is_empty() {
                 match slot {
                     Some(HumanoidSlot::RightArm) => has_right_arm = true,
@@ -534,7 +545,7 @@ impl Wearable {
         }
 
         let locals = parts_from_geometry();
-        let jointed = shins.contains(&true);
+        let jointed = joints.contains(&Some(Joint::Shin));
         let sleeves = model
             .bones
             .iter()
@@ -566,7 +577,7 @@ impl Wearable {
             has_right_arm,
             has_left_arm,
             jointed,
-            shins,
+            joints,
             sleeves,
         }
     }
@@ -611,11 +622,24 @@ impl Wearable {
                 ));
                 continue;
             }
-            let half = if self.shins[i] { lower } else { upper };
-            let world = part
-                .mul(&half)
-                .mul(&locals[slot as usize])
-                .mul(&self.bind_pose.world_mats[i]);
+            let half = match self.joints[i] {
+                Some(Joint::Shin) => lower,
+                Some(Joint::Knee) => upper.mul(&knee_turn(bend)),
+                _ => upper,
+            };
+            let rest = locals[slot as usize].mul(&self.bind_pose.world_mats[i]);
+            if bend != 0.0
+                && let Some(joint @ (Joint::Thigh | Joint::Shin)) = self.joints[i]
+            {
+                let quads: Vec<_> = bone
+                    .quads
+                    .iter()
+                    .map(|quad| transformed_quad(quad, &rest))
+                    .collect();
+                posed.push((Cow::Owned(bent_leg(&quads, joint, bend)), part.mul(&half)));
+                continue;
+            }
+            let world = part.mul(&half).mul(&rest);
             posed.push((Cow::Borrowed(bone.quads.as_slice()), world));
         }
         posed
@@ -679,6 +703,102 @@ fn bent_sleeve(sleeve: &[SleeveQuad], bend: f64) -> Vec<BedrockQuad> {
             out
         })
         .collect()
+}
+
+const KNEE_Y: f32 = (KNEE / PIXELS_PER_BLOCK) as f32;
+
+/// Half the depth of a trouser leg in pixels.
+const LEG_HALF: f64 = 2.185;
+
+/// Farthest the outer edge of a trouser half runs past the knee, in halves of its depth; a sharper
+/// bend shows a flat between both edges instead of a spike.
+const KNEE_RUN: f64 = 0.6;
+
+/// Pixels the knee pad sinks into the cloth of a leg folded all the way.
+const KNEE_SINK: f64 = 0.6;
+
+/// Pixels the edge `z` of a trouser half runs past the knee.
+fn knee_run(z: f64, bend: f64) -> f64 {
+    let outward = -z * bend.signum();
+    let slope = (bend.abs() / 2.0).tan();
+    outward
+        * if outward > 0.0 {
+            slope.min(KNEE_RUN)
+        } else {
+            slope
+        }
+}
+
+/// Turns the knee pad half way and keeps it on the outer side of the bent trouser leg.
+fn knee_turn(bend: f64) -> Affine3x4 {
+    let half = bend / 2.0;
+    let run = knee_run(-LEG_HALF, bend).max(0.0);
+    let out = LEG_HALF * (half.cos() - 1.0) + (run - KNEE_SINK) * half.sin().max(0.0);
+    Affine3x4::translation(0.0, KNEE / PIXELS_PER_BLOCK, 0.0)
+        .mul(&Affine3x4::from_axis_angle(1.0, 0.0, 0.0, half))
+        .mul(&Affine3x4::translation(
+            0.0,
+            -KNEE / PIXELS_PER_BLOCK,
+            -out / PIXELS_PER_BLOCK,
+        ))
+}
+
+/// One half of a trouser leg in its own frame: its open end slants to meet the other half, and the
+/// thigh also draws the flat between their outer edges.
+fn bent_leg(quads: &[BedrockQuad], joint: Joint, bend: f64) -> Vec<BedrockQuad> {
+    let on_ring = |v: &[f32; 3]| (v[1] - KNEE_Y).abs() < 1e-4;
+    let side = if joint == Joint::Thigh { 1.0 } else { -1.0 };
+    let slanted = |v: [f32; 3], side: f64| {
+        let run = knee_run(f64::from(v[2]), bend) * side;
+        [v[0], v[1] + run as f32, v[2]]
+    };
+    let across = Affine3x4::translation(0.0, KNEE / PIXELS_PER_BLOCK, 0.0)
+        .mul(&Affine3x4::from_axis_angle(1.0, 0.0, 0.0, bend))
+        .mul(&Affine3x4::translation(0.0, -KNEE / PIXELS_PER_BLOCK, 0.0));
+    let half_way = Affine3x4::from_axis_angle(1.0, 0.0, 0.0, bend / 2.0);
+    let mut out = Vec::with_capacity(quads.len() + 4);
+    for quad in quads {
+        let ring: Vec<usize> = (0..4).filter(|&i| on_ring(&quad.verts[i])).collect();
+        if ring.len() == 4 {
+            continue;
+        }
+        let mut bent = quad.clone();
+        for &i in &ring {
+            bent.verts[i] = slanted(quad.verts[i], side);
+        }
+        if joint == Joint::Thigh && ring.len() == 2 {
+            let mut flat = quad.clone();
+            for &i in &ring {
+                let partner = [i ^ 1, 3 - i]
+                    .into_iter()
+                    .find(|j| !ring.contains(j))
+                    .unwrap_or(i);
+                let near = bent.verts[i];
+                let (x, y, z) = {
+                    let v = slanted(quad.verts[i], -1.0);
+                    across.apply_point(f64::from(v[0]), f64::from(v[1]), f64::from(v[2]))
+                };
+                let far = [x as f32, y as f32, z as f32];
+                let gap = (far[1] - near[1]).hypot(far[2] - near[2]);
+                let length = (quad.verts[partner][1] - quad.verts[i][1]).abs();
+                let share = (gap / length).min(1.0);
+                let (from, to) = (quad.uvs[i], quad.uvs[partner]);
+                flat.verts[i] = far;
+                flat.uvs[i] = [
+                    from[0] + (to[0] - from[0]) * share,
+                    from[1] + (to[1] - from[1]) * share,
+                ];
+                flat.verts[partner] = near;
+                flat.uvs[partner] = from;
+            }
+            let n = quad.normal;
+            let (x, y, z) = half_way.apply_dir(f64::from(n[0]), f64::from(n[1]), f64::from(n[2]));
+            flat.normal = [x as f32, y as f32, z as f32];
+            out.push(flat);
+        }
+        out.push(bent);
+    }
+    out
 }
 
 /// Converts Bedrock rest-pose humanoid world coordinates into TaCZ 1st-person ModelPart arm space.
