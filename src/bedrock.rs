@@ -15,6 +15,8 @@ pub struct BedrockQuad {
     pub uvs: [[f32; 2]; 4],
     pub normal: [f32; 3],
     pub double_sided: bool,
+    /// Place of the cube in the list of its bone.
+    pub cube: u16,
 }
 
 #[derive(Debug, Clone)]
@@ -269,6 +271,7 @@ impl BedrockModel {
             if let Some(cubes) = bobj.get("cubes").and_then(Value::as_array) {
                 for cval in cubes {
                     if let Some(cobj) = cval.as_object() {
+                        let earlier = quads.len();
                         bake_cube(
                             cobj,
                             bone_mirror,
@@ -277,6 +280,9 @@ impl BedrockModel {
                             texture_height,
                             &mut quads,
                         );
+                        for quad in &mut quads[earlier..] {
+                            quad.cube = cube_count as u16;
+                        }
                         cube_count += 1;
                     }
                 }
@@ -1333,6 +1339,7 @@ fn transform_quad(
         uvs,
         normal: [(nx / len) as f32, (ny / len) as f32, (nz / len) as f32],
         double_sided,
+        cube: 0,
     }
 }
 
