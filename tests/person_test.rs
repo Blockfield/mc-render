@@ -390,7 +390,9 @@ fn a_slim_hand_holds_the_gun_half_a_pixel_closer_to_the_body() {
     let mut middle_of_gun = |slim: bool| {
         scene["tiles"][0]["slim"] = json!(slim);
         let row: Vec<usize> = drawn(&folder, &scene)
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .enumerate()
             .filter(|(_, pixel)| pixel[1] > 90 && pixel[0] < pixel[1] / 2)
             .map(|(i, _)| i % 960)
@@ -422,7 +424,9 @@ fn a_clip_moves_the_bones_of_the_gun_and_the_round_in_the_left_hand() {
         scene["tiles"][0]["frames"][0]["gun_parts"] = json!(parts);
         scene["tiles"][0]["frames"][0]["left_hand"] = json!(left_hand.map(bone));
         let shown: Vec<[f64; 2]> = drawn(&folder, &scene)
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .enumerate()
             .filter(|(_, pixel)| pixel[1] > 60 && pixel[2] < pixel[1] / 2)
             .map(|(i, _)| [i % 960, i / 960].map(|at| at as f64 / pixel_of_model))
@@ -492,7 +496,9 @@ fn an_unsmoothed_picture_takes_the_centre_of_every_pixel() {
     let mut half_covered = |smooth: bool| {
         scene["smooth"] = json!(smooth);
         drawn(&folder, &scene)
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .filter(|pixel| !matches!(pixel[3], 0 | 255))
             .count()
     };
