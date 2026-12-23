@@ -20,6 +20,7 @@ use crate::bedrock::{
     BedrockAnimationSet, BedrockClip, BedrockModel, BedrockPose, BedrockPoseOverrides, BedrockQuad,
     FirstPersonCameraBasis,
 };
+use crate::depth::{DepthMode, DepthRule, ExactPlane, Painter, UnroundedPlane, WORN_LAYER};
 use crate::math::{Aabb, Affine3x4, Mat3, Vec3};
 use crate::player::{
     ArmorRig, HumanoidSlot, PassengerStance, PlayerClip, PlayerPose, PlayerRig, VanillaStance,
@@ -1158,6 +1159,52 @@ impl StudioCam {
         cam
     }
 
+    /// A camera `distance` blocks in front of `points` with pixels of `pixel` blocks a block away,
+    /// and the smallest picture that shows them all.
+    pub(crate) fn watching(
+        points: &[[f64; 3]],
+        yaw: f64,
+        pitch: f64,
+        distance: f64,
+        pixel: f64,
+    ) -> (Self, [u32; 2]) {
+        const EDGE: f64 = 4.0;
+        let mut cam = Self::enclosing(points, yaw, pitch, 1, 1, 0);
+        let along = |axis: Vec3| {
+            let mut ends = [f64::INFINITY, f64::NEG_INFINITY];
+            for [x, y, z] in points {
+                let at = x * axis.x + y * axis.y + z * axis.z;
+                ends = [ends[0].min(at), ends[1].max(at)];
+            }
+            ends
+        };
+        let [across, up, away] = [cam.right, cam.up, cam.forward].map(along);
+        let (middle_across, middle_up) = (
+            f64::midpoint(across[0], across[1]),
+            f64::midpoint(up[0], up[1]),
+        );
+        let near = away[0] - distance;
+        let place = |r: f64, u: f64, f: f64| middle_across * r + middle_up * u + near * f;
+        cam.eye = Vec3::new(
+            place(cam.right.x, cam.up.x, cam.forward.x),
+            place(cam.right.y, cam.up.y, cam.forward.y),
+            place(cam.right.z, cam.up.z, cam.forward.z),
+        );
+        let side = |[low, high]: [f64; 2]| ((high - low) / (distance * pixel) + EDGE).ceil();
+        let (wide, high) = (side(across), side(up));
+        (cam.half_w, cam.half_h) = (wide * pixel / 2.0, high * pixel / 2.0);
+        (cam, [wide as u32, high as u32])
+    }
+
+    pub(crate) fn moved_back(mut self, blocks: f64) -> Self {
+        self.eye = Vec3::new(
+            self.eye.x - self.forward.x * blocks,
+            self.eye.y - self.forward.y * blocks,
+            self.eye.z - self.forward.z * blocks,
+        );
+        self
+    }
+
     pub(crate) fn from_camera(c: Camera) -> Self {
         let yaw = c.yaw.to_radians();
         let pitch = c.pitch.to_radians();
@@ -1761,6 +1808,8 @@ struct TranslucentTri {
     vz: [f32; 3],
     depth_key: f32,
     light: [f32; 3],
+    layer: f32,
+    painter: Painter,
     tex: Arc<TexImage>,
     emissive_tex: Option<Arc<TexImage>>,
 }
@@ -1773,6 +1822,10 @@ pub struct FrameScratch {
     pub(crate) bg: BgMode,
     color: Vec<[u8; 4]>,
     depth: Vec<f32>,
+    depth_mode: DepthMode,
+    layer: f32,
+    pieces: u16,
+    painters: Vec<Painter>,
     bg_rows: Vec<[u8; 4]>,
     pub(crate) pose: BedrockPose,
     att_pose: BedrockPose,
@@ -1815,6 +1868,10 @@ impl FrameScratch {
             bg,
             color: vec![[0, 0, 0, 255]; w * h],
             depth: vec![0.0; w * h],
+            depth_mode: DepthMode::Exact,
+            layer: 1.0,
+            pieces: 0,
+            painters: Vec::new(),
             bg_rows,
             pose: BedrockPose::default(),
             att_pose: BedrockPose::default(),
@@ -1822,8 +1879,28 @@ impl FrameScratch {
         }
     }
 
+    /// Resolves depth by `mode`; every mode but the exact one also remembers who drew each pixel.
+    pub(crate) fn with_depth(mut self, mode: DepthMode) -> Self {
+        self.depth_mode = mode;
+        if mode != DepthMode::Exact {
+            self.painters = vec![Painter::NOBODY; self.w * self.h];
+        }
+        self
+    }
+
+    pub(crate) fn colors(&self) -> &[[u8; 4]] {
+        &self.color
+    }
+
+    /// Who drew each pixel.
+    pub(crate) fn painters(&self) -> &[Painter] {
+        &self.painters
+    }
+
     pub(crate) fn clear(&mut self) {
         self.depth.fill(0.0);
+        self.painters.fill(Painter::NOBODY);
+        self.pieces = 0;
         self.translucent.clear();
         if self.bg == BgMode::Transparent {
             self.color.fill([0, 0, 0, 0]);
@@ -2475,6 +2552,7 @@ impl MeshRenderer {
             let world = root.mul(&mat);
             Self::rasterize_bone_quads(quads, &world, &player_assets.skin, cam, lights, scratch);
         }
+        scratch.layer = WORN_LAYER;
         if let Some(ref tex2) = player_assets.armor_layer2 {
             for (quads, mat) in player_assets.armor_rig.posed_layer2(pose) {
                 let world = root.mul(&mat);
@@ -2493,6 +2571,7 @@ impl MeshRenderer {
                 Self::rasterize_bone_quads(&quads, &world, &wearable.texture, cam, lights, scratch);
             }
         }
+        scratch.layer = 1.0;
     }
 
     fn rasterize_fp_hand(
@@ -2590,6 +2669,7 @@ impl MeshRenderer {
                     uvs: [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]],
                     normal: [0.0, 1.0, 0.0],
                     double_sided: true,
+                    cube: 0,
                 });
             }
         }
@@ -2768,7 +2848,18 @@ impl MeshRenderer {
                 .sort_by(|a, b| b.depth_key.total_cmp(&a.depth_key));
             let tris = std::mem::take(&mut scratch.translucent);
             for tri in &tris {
-                rasterize_translucent_tri(tri, scratch);
+                match scratch.depth_mode {
+                    DepthMode::Exact => rasterize_translucent_tri(tri, &ExactPlane, scratch),
+                    DepthMode::Unrounded => {
+                        let plane =
+                            UnroundedPlane::new(tri.x, tri.y, tri.iz, tri.layer, tri.painter);
+                        rasterize_translucent_tri(tri, &plane, scratch);
+                    }
+                    DepthMode::Game(game) => {
+                        let plane = game.plane(tri.x, tri.y, tri.iz, tri.layer, tri.painter);
+                        rasterize_translucent_tri(tri, &plane, scratch);
+                    }
+                }
             }
             scratch.translucent = tris;
         }
@@ -2853,6 +2944,10 @@ impl MeshRenderer {
 
         let has_translucent = tex.has_translucent;
         let em_tex_ref = emissive_tex.map(Arc::as_ref);
+        let near = scratch.depth_mode.near();
+        let layer = scratch.layer;
+        let piece = scratch.pieces;
+        scratch.pieces = piece.wrapping_add(1);
         for q in quads {
             let (wnx, wny, wnz) = normal_mat.apply_normal(
                 f64::from(q.normal[0]),
@@ -2901,6 +2996,10 @@ impl MeshRenderer {
                 [l[0] * tint[0], l[1] * tint[1], l[2] * tint[2]]
             };
             let mut back_light: Option<[f32; 3]> = None;
+            let painter = Painter {
+                piece,
+                cube: q.cube,
+            };
 
             for [i0, i1, i2] in tri_indices {
                 let mut clipped = [cv[0]; 4];
@@ -2910,7 +3009,7 @@ impl MeshRenderer {
                     clipped[2] = cv[i2];
                     3
                 } else {
-                    clip_tri_near(cv[i0], cv[i1], cv[i2], 0.02, &mut clipped)
+                    clip_tri_near(cv[i0], cv[i1], cv[i2], near, &mut clipped)
                 };
                 if nverts < 3 {
                     continue;
@@ -2999,13 +3098,53 @@ impl MeshRenderer {
                             vz,
                             depth_key: (v0.cz + v1.cz + v2.cz) * (1.0 / 3.0),
                             light,
+                            layer,
+                            painter,
                             tex: Arc::clone(tex),
                             emissive_tex: emissive_tex.cloned(),
                         });
                     } else {
-                        rasterize_opaque_tri(
-                            x, y, iz, uz, vz, pos_area, light, tex, em_tex_ref, scratch,
-                        );
+                        match scratch.depth_mode {
+                            DepthMode::Exact => rasterize_opaque_tri(
+                                x,
+                                y,
+                                iz,
+                                uz,
+                                vz,
+                                pos_area,
+                                light,
+                                tex,
+                                em_tex_ref,
+                                &ExactPlane,
+                                scratch,
+                            ),
+                            DepthMode::Unrounded => rasterize_opaque_tri(
+                                x,
+                                y,
+                                iz,
+                                uz,
+                                vz,
+                                pos_area,
+                                light,
+                                tex,
+                                em_tex_ref,
+                                &UnroundedPlane::new(x, y, iz, layer, painter),
+                                scratch,
+                            ),
+                            DepthMode::Game(game) => rasterize_opaque_tri(
+                                x,
+                                y,
+                                iz,
+                                uz,
+                                vz,
+                                pos_area,
+                                light,
+                                tex,
+                                em_tex_ref,
+                                &game.plane(x, y, iz, layer, painter),
+                                scratch,
+                            ),
+                        }
                     }
                 }
             }
@@ -3090,6 +3229,7 @@ fn rasterize_opaque_tri(
     light: [f32; 3],
     tex: &TexImage,
     emissive_tex: Option<&TexImage>,
+    plane: &impl DepthRule,
     scratch: &mut FrameScratch,
 ) {
     let w = scratch.w as i32;
@@ -3154,7 +3294,8 @@ fn rasterize_opaque_tri(
             for px in min_x..=max_x {
                 if w0 >= -1e-5 && w1 >= -1e-5 && w2 >= -1e-5 {
                     let idx = row_base + px as usize;
-                    if cur_iz > scratch.depth[idx] {
+                    let stored = plane.stored(cur_iz, px, py);
+                    if plane.wins(stored, scratch.depth[idx]) {
                         let z = 1.0 / cur_iz;
                         let u = (cur_uz * z).clamp(0.0, 1.0);
                         let v = (cur_vz * z).clamp(0.0, 1.0);
@@ -3166,7 +3307,10 @@ fn rasterize_opaque_tri(
                         let etxl = epix[ey * ew_usize + ex];
                         let base_vis = !has_cutout || txl.a >= 128;
                         if base_vis || etxl.a >= 128 {
-                            scratch.depth[idx] = cur_iz;
+                            scratch.depth[idx] = stored;
+                            if let Some(painter) = plane.painter() {
+                                scratch.painters[idx] = painter;
+                            }
                             if !base_vis || etxl.a == 255 {
                                 scratch.color[idx] = [etxl.r, etxl.g, etxl.b, 255];
                             } else {
@@ -3218,7 +3362,8 @@ fn rasterize_opaque_tri(
         for px in min_x..=max_x {
             if w0 >= -1e-5 && w1 >= -1e-5 && w2 >= -1e-5 {
                 let idx = row_base + px as usize;
-                if cur_iz > scratch.depth[idx] {
+                let stored = plane.stored(cur_iz, px, py);
+                if plane.wins(stored, scratch.depth[idx]) {
                     let z = 1.0 / cur_iz;
                     let u = (cur_uz * z).clamp(0.0, 1.0);
                     let v = (cur_vz * z).clamp(0.0, 1.0);
@@ -3226,7 +3371,10 @@ fn rasterize_opaque_tri(
                     let ty = ((v * tex_h) as usize).min(tex_h_max);
                     let txl = tex_pix[ty * tex_w_usize + tx];
                     if !has_cutout || txl.a >= 128 {
-                        scratch.depth[idx] = cur_iz;
+                        scratch.depth[idx] = stored;
+                        if let Some(painter) = plane.painter() {
+                            scratch.painters[idx] = painter;
+                        }
                         scratch.color[idx] = [
                             ((txl.r as f32) * light[0]).clamp(0.0, 255.0) as u8,
                             ((txl.g as f32) * light[1]).clamp(0.0, 255.0) as u8,
@@ -3252,7 +3400,11 @@ fn rasterize_opaque_tri(
     }
 }
 
-fn rasterize_translucent_tri(tri: &TranslucentTri, scratch: &mut FrameScratch) {
+fn rasterize_translucent_tri(
+    tri: &TranslucentTri,
+    plane: &impl DepthRule,
+    scratch: &mut FrameScratch,
+) {
     let x = tri.x;
     let y = tri.y;
     let area = -((x[1] - x[0]) * (y[2] - y[0]) - (y[1] - y[0]) * (x[2] - x[0]));
@@ -3314,7 +3466,8 @@ fn rasterize_translucent_tri(tri: &TranslucentTri, scratch: &mut FrameScratch) {
         for px in min_x..=max_x {
             if w0 >= -1e-5 && w1 >= -1e-5 && w2 >= -1e-5 {
                 let idx = row_base + px as usize;
-                if cur_iz > scratch.depth[idx] {
+                let stored = plane.stored(cur_iz, px, py);
+                if plane.wins(stored, scratch.depth[idx]) {
                     let z = 1.0 / cur_iz;
                     let u = (cur_uz * z).clamp(0.0, 1.0);
                     let v = (cur_vz * z).clamp(0.0, 1.0);
@@ -3348,7 +3501,10 @@ fn rasterize_translucent_tri(tri: &TranslucentTri, scratch: &mut FrameScratch) {
                             }
                         }
                         if eff_a == 255 {
-                            scratch.depth[idx] = cur_iz;
+                            scratch.depth[idx] = stored;
+                            if let Some(painter) = plane.painter() {
+                                scratch.painters[idx] = painter;
+                            }
                             scratch.color[idx] = [sr as u8, sg as u8, sb as u8, 255];
                         } else {
                             let sa = eff_a as f32 / 255.0;
@@ -4796,7 +4952,7 @@ impl ItemRenderMesh {
         let mut bounds: Option<Aabb> = None;
         let mut total_quads = 0usize;
 
-        for elem in &item.model.elements {
+        for (index, elem) in item.model.elements.iter().enumerate() {
             let fwd = if elem.has_rot {
                 elem.inv_mat.invert().unwrap_or(Affine3x4::IDENTITY)
             } else {
@@ -4947,6 +5103,7 @@ impl ItemRenderMesh {
                     uvs,
                     normal: [nx as f32, ny as f32, nz as f32],
                     double_sided,
+                    cube: index as u16,
                 });
                 total_quads += 1;
             }
@@ -4991,6 +5148,7 @@ impl ItemRenderMesh {
                 uvs: [tri.uv0, tri.uv1, tri.uv2, tri.uv2],
                 normal: [tri.n[0] as f32, tri.n[1] as f32, tri.n[2] as f32],
                 double_sided: true,
+                cube: 0,
             });
             total_quads += 1;
         }
