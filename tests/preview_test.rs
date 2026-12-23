@@ -1679,15 +1679,13 @@ fn wearable_humanoid_alignment_nested_children_3p_and_1p_arm_attachment() {
     let rig = PlayerRig::new(false);
     let rest_pose = PlayerPose::default();
     let r_idx = wearable.model.bone_index["armorRightArm"];
+    let worn = rest_pose.slot_deltas()[HumanoidSlot::RightArm as usize]
+        .mul(&wearable.bind_pose.world_mats[r_idx]);
     let mut w_min = [f64::INFINITY; 3];
     let mut w_max = [f64::NEG_INFINITY; 3];
     for q in &wearable.model.bones[r_idx].quads {
         for v in &q.verts {
-            let (x, y, z) = wearable.bind_pose.world_mats[r_idx].apply_point(
-                f64::from(v[0]),
-                f64::from(v[1]),
-                f64::from(v[2]),
-            );
+            let (x, y, z) = worn.apply_point(f64::from(v[0]), f64::from(v[1]), f64::from(v[2]));
             w_min[0] = w_min[0].min(x);
             w_min[1] = w_min[1].min(y);
             w_min[2] = w_min[2].min(z);
