@@ -94,6 +94,25 @@ A zip package is loaded lazily: a shot reads only the chunks within its render d
 - Successful responses may include `warnings` (unreadable chunks/sections or unknown chunk `DataVersion`) and `entityWarnings` (skipped entities, missing painting textures, `displayLimitExceeded`, `overlayLayersDropped` beyond the nearest 8 see-through text layers per ray sample, `ignoredCustomModelData`, `unsupportedItemComponents`).
 - If loading fails with no renderable terrain, the response returns `{"id":"...","ok":false,"error":"..."}`.
 
+## Flicker of faces that lie too close
+
+The previews keep exact depth, so two faces a hair apart always draw cleanly, while the game rounds depth and lets them show through each other. `"game_depth": {}` in a `preview-person` scene draws with the depth buffer of the 1.21.1 client instead (`"view_distance"` in chunks, 12 by default, moves its far plane).
+
+`check-flicker` finds such places. It moves a camera away from the model in 16 steps of 0.013 blocks, from four sides, as a player sees it on a 1080p screen (4, 20, 40 and 80 blocks away) and through an 8x sight (40 and 80 blocks):
+
+```bash
+mc-render check-flicker --scene people.json --out marks.png --max-flicker 5 --max-scope-flicker 60
+mc-render check-flicker --geo truck.geo.json --texture truck.png
+mc-render check-flicker --item blockfield:drone --assets-dir mod/client/src/main/resources
+```
+
+- `eye` and `scope` are the largest numbers of pixels that change between two surfaces at one step, without and through the sight. The report repeats exactly for the same binary and files. Above a limit the command exits with 3 (1 is a failure, 2 a wrong command line).
+- `looks` has the worst side of every tile, frame and distance, and in `pairs` the fighting cubes as `bone#place in the bone`, the most visible first. `--out` draws the same looks in grey with the flicker in red.
+- Only a pixel that starts or stops to differ from a frame drawn without rounding counts, so outlines that move with the camera do not. An outline inside the model that rounding moves by one pixel is counted apart, in `edges`.
+- Faces hide each other for sure when the gap in blocks is over two steps of depth, `z² / 420000` at `z` blocks: 0.015 blocks at 80, 0.004 at 40. The face drawn later wins a tie.
+
+What the game does, from its code: near plane 0.05, far plane four render distances, `LEQUAL`, the main buffer turned into `DEPTH32F_STENCIL8` by TaCZ (as fine as 24 bits beyond 0.1 blocks), `VIEW_OFFSET_Z_LAYERING` on armour and wearables, and wearables drawn in the order of Blockfield's `UniformModel`. What is assumed: the video card interpolates depth without an error of its own; the shin is drawn before the knee pad (Java shuffles the two at every start of the client); quads too small to show are drawn, though the client skips them. Shader packs and blocks as the world draws them are not covered; a block is checked as its item.
+
 ## License
 
 [MIT](LICENSE)

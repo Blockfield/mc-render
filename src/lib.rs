@@ -3,6 +3,8 @@ pub mod bedrock;
 pub mod biome;
 mod block_entity;
 mod decor;
+pub mod depth;
+pub mod flicker;
 pub mod math;
 pub mod nbt;
 pub mod person;

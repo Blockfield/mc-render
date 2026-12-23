@@ -10,7 +10,8 @@ use mc_render::assets::{AssetPack, decode_png};
 use mc_render::bedrock::{
     BedrockAnimationSet, BedrockModel, BedrockPoseOverrides, is_default_additive_clip,
 };
-use mc_render::person::{People, PersonScene};
+use mc_render::flicker::check_model_flicker;
+use mc_render::person::{Held, People, PersonScene};
 use mc_render::player::{
     PlayerAnimationSet, VanillaStance, Wearable, load_armor_texture, load_player_skin,
     parse_hex_tint,
@@ -77,6 +78,7 @@ fn main() -> ExitCode {
         Some("preview-entity") => run_preview_weapon(&args[1..], "preview-entity"),
         Some("preview-character") => run_preview_character(&args[1..]),
         Some("preview-person") => run_preview_person(&args[1..]),
+        Some("check-flicker") => run_check_flicker(&args[1..]),
         Some("preview-item") => run_preview_item(&args[1..]),
         _ => run_worker(&args),
     }
@@ -2230,6 +2232,89 @@ fn run_preview_person(args: &[String]) -> ExitCode {
     }
 }
 
+fn run_check_flicker(args: &[String]) -> ExitCode {
+    let mut scene_path: Option<PathBuf> = None;
+    let mut geo: Option<PathBuf> = None;
+    let mut texture: Option<PathBuf> = None;
+    let mut item: Option<String> = None;
+    let mut assets_path: Option<PathBuf> = None;
+    let mut assets_dirs: Vec<PathBuf> = Vec::new();
+    let mut out_path: Option<PathBuf> = None;
+    let mut limits = [f64::INFINITY; 2];
+    for pair in args.chunks(2) {
+        match pair {
+            [key, value] if key == "--scene" => scene_path = Some(PathBuf::from(value)),
+            [key, value] if key == "--geo" => geo = Some(PathBuf::from(value)),
+            [key, value] if key == "--texture" => texture = Some(PathBuf::from(value)),
+            [key, value] if key == "--item" => item = Some(value.clone()),
+            [key, value] if key == "--assets" => assets_path = Some(PathBuf::from(value)),
+            [key, value] if key == "--assets-dir" => assets_dirs.push(PathBuf::from(value)),
+            [key, value] if key == "--out" => out_path = Some(PathBuf::from(value)),
+            [key, value] if key == "--max-flicker" => limits[0] = parse_or_exit(key, value),
+            [key, value] if key == "--max-scope-flicker" => limits[1] = parse_or_exit(key, value),
+            [key, ..] => {
+                eprintln!("mc-render check-flicker: invalid or incomplete flag {key:?}");
+                return ExitCode::from(2);
+            }
+            [] => {}
+        }
+    }
+    let vanilla = resolve_assets_path(assets_path);
+    let checked = match (scene_path, geo, texture, item) {
+        (Some(path), None, None, None) => std::fs::read(&path)
+            .map_err(|err| format!("read {}: {err}", path.display()))
+            .and_then(|bytes| PersonScene::parse(&bytes))
+            .and_then(|mut scene| {
+                scene.game_depth.get_or_insert_default();
+                People::load(&scene, vanilla.as_deref())?.check_flicker()
+            }),
+        (None, Some(geo), Some(texture), None) => {
+            let scale = 1.0;
+            check_model_flicker(
+                &Held::Gun {
+                    geo,
+                    texture,
+                    scale,
+                },
+                vanilla.as_deref(),
+            )
+        }
+        (None, None, None, Some(id)) => {
+            let assets = assets_dirs;
+            check_model_flicker(&Held::Item { id, assets }, vanilla.as_deref())
+        }
+        _ => {
+            eprintln!(
+                "mc-render check-flicker: one of --scene <people.json>, --geo <geo.json> with \
+                 --texture <png>, or --item <ns:id> is required"
+            );
+            return ExitCode::from(2);
+        }
+    };
+    let written = checked.and_then(|report| {
+        if let Some(out) = out_path {
+            report.write_marks(&out)?;
+        }
+        println!("{}", report.json());
+        Ok(report)
+    });
+    match written {
+        Ok(report) if report.eye > limits[0] || report.scope > limits[1] => {
+            eprintln!(
+                "mc-render check-flicker: {:.1} flickering pixels to the eye (limit {}), {:.1} \
+                 through a scope (limit {})",
+                report.eye, limits[0], report.scope, limits[1]
+            );
+            ExitCode::from(3)
+        }
+        Ok(_) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("mc-render check-flicker: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn known_names<'a>(names: impl Iterator<Item = &'a String>) -> String {
     names.map(String::as_str).collect::<Vec<_>>().join(", ")
 }
@@ -2273,6 +2358,9 @@ fn print_usage() {
                [--turntable [sec]] [--fps <24..60>] [--duration <sec>] [--floor|--no-floor] [--transparent]\n\
                [--width <W> --height <H> --ssaa <1|2>]\n\
            mc-render preview-person --scene <people.json> --out <out.png|webp|mp4|webm|raw> [--assets <zip>]\n\
+           mc-render check-flicker --scene <people.json> | --geo <model.geo.json> --texture <tex.png>\n\
+               | --item <ns:id> [--assets-dir <dir>]... [--assets <zip>] [--out <marks.png|webp>]\n\
+               [--max-flicker <pixels>] [--max-scope-flicker <pixels>]\n\
            mc-render preview-item --item <ns:id|model.json> --out <out.png|webp|mp4|webm|raw>\n\
                [--assets <zip>] [--assets-dir <dir>]... [--tint <#rrggbb>]\n\
                [--skin <skin.png>] [--slim] [--hide-skin-outer] [--keep-skin-outer]\n\

@@ -441,6 +441,7 @@ pub struct Wearable {
     pub jointed: bool,
     joints: Vec<Option<Joint>>,
     sleeves: Vec<Vec<SleeveQuad>>,
+    drawn: Vec<usize>,
 }
 
 /// The part of a jointed leg a bone draws.
@@ -558,6 +559,7 @@ impl Wearable {
             })
             .collect();
         Self {
+            drawn: (0..model.bones.len()).collect(),
             model,
             texture,
             bind_pose,
@@ -584,12 +586,55 @@ impl Wearable {
         Ok(Self::new(model, texture))
     }
 
+    /// Names of the bones `posed_quads` returns, in its order.
+    pub(crate) fn posed_bones(&self) -> impl Iterator<Item = &str> {
+        self.drawn
+            .iter()
+            .filter(|&&i| {
+                self.bone_slots[i].is_some()
+                    && !self.model.bones[i].quads.is_empty()
+                    && self.bind_pose.visible[i]
+            })
+            .map(|&i| self.model.bones[i].name.as_str())
+    }
+
+    /// Draws in the order of `UniformModel` of the Blockfield client, which decides between faces
+    /// of equal depth: limb by limb, a leg from the thigh through the shin to the knee pad, and
+    /// the cloth that ends at the knee before the rest of its bone.
+    pub fn draw_in_game_order(&mut self) {
+        let locals = parts_from_geometry();
+        for (i, bone) in self.model.bones.iter_mut().enumerate() {
+            let (Some(slot), Some(Joint::Thigh | Joint::Shin)) =
+                (self.bone_slots[i], self.joints[i])
+            else {
+                continue;
+            };
+            let rest = locals[slot as usize].mul(&self.bind_pose.world_mats[i]);
+            let cloth: Vec<u16> = bone
+                .quads
+                .iter()
+                .filter(|quad| transformed_quad(quad, &rest).verts.iter().all(at_knee))
+                .map(|quad| quad.cube)
+                .collect();
+            bone.quads.sort_by_key(|quad| !cloth.contains(&quad.cube));
+        }
+        self.drawn.sort_by_key(|&i| {
+            let joint = match self.joints[i] {
+                None | Some(Joint::Thigh) => 0,
+                Some(Joint::Shin) => 1,
+                Some(Joint::Knee) => 2,
+            };
+            (self.bone_slots[i].map(|slot| slot as usize), joint)
+        });
+    }
+
     /// Every drawn bone in `pose` with its world transform; a jointed wearable folds its limbs.
     pub fn posed_quads(&self, pose: &PlayerPose) -> Vec<(Cow<'_, [BedrockQuad]>, Affine3x4)> {
         let slots = pose.slots();
         let locals = parts_from_geometry();
         let mut posed = Vec::with_capacity(self.model.bones.len());
-        for (i, bone) in self.model.bones.iter().enumerate() {
+        for &i in &self.drawn {
+            let bone = &self.model.bones[i];
             let Some(slot) = self.bone_slots[i] else {
                 continue;
             };
@@ -698,6 +743,10 @@ const KNEE_Y: f32 = (KNEE / PIXELS_PER_BLOCK) as f32;
 /// Half the depth of a trouser leg in pixels.
 const LEG_HALF: f64 = 2.185;
 
+fn at_knee(vertex: &[f32; 3]) -> bool {
+    (vertex[1] - KNEE_Y).abs() < 1e-4
+}
+
 /// Farthest the outer edge of a trouser half runs past the knee, in halves of its depth; a sharper
 /// bend shows a flat between both edges instead of a spike.
 const KNEE_RUN: f64 = 0.6;
@@ -734,7 +783,6 @@ fn knee_turn(bend: f64) -> Affine3x4 {
 /// One half of a trouser leg in its own frame: its open end slants to meet the other half, and the
 /// thigh also draws the flat between their outer edges.
 fn bent_leg(quads: &[BedrockQuad], joint: Joint, bend: f64) -> Vec<BedrockQuad> {
-    let on_ring = |v: &[f32; 3]| (v[1] - KNEE_Y).abs() < 1e-4;
     let side = if joint == Joint::Thigh { 1.0 } else { -1.0 };
     let slanted = |v: [f32; 3], side: f64| {
         let run = knee_run(f64::from(v[2]), bend) * side;
@@ -746,7 +794,7 @@ fn bent_leg(quads: &[BedrockQuad], joint: Joint, bend: f64) -> Vec<BedrockQuad> 
     let half_way = Affine3x4::from_axis_angle(1.0, 0.0, 0.0, bend / 2.0);
     let mut out = Vec::with_capacity(quads.len() + 4);
     for quad in quads {
-        let ring: Vec<usize> = (0..4).filter(|&i| on_ring(&quad.verts[i])).collect();
+        let ring: Vec<usize> = (0..4).filter(|&i| at_knee(&quad.verts[i])).collect();
         if ring.len() == 4 {
             continue;
         }
@@ -1917,36 +1965,42 @@ fn build_mp_box_uv(
             uvs: uv_rect(u + d, v + d, u + d + w, v + d + h),
             normal: [0.0, 0.0, -1.0],
             double_sided: false,
+            cube: 0,
         },
         BedrockQuad {
             verts: [[x1, y0, z1], [x1, y1, z1], [x0, y1, z1], [x0, y0, z1]],
             uvs: uv_rect(u + d + w + d, v + d, u + d + w + d + w, v + d + h),
             normal: [0.0, 0.0, 1.0],
             double_sided: false,
+            cube: 0,
         },
         BedrockQuad {
             verts: [[x0, y0, z1], [x0, y1, z1], [x0, y1, z0], [x0, y0, z0]],
             uvs: west_uv,
             normal: [-1.0, 0.0, 0.0],
             double_sided: false,
+            cube: 0,
         },
         BedrockQuad {
             verts: [[x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [x1, y0, z1]],
             uvs: east_uv,
             normal: [1.0, 0.0, 0.0],
             double_sided: false,
+            cube: 0,
         },
         BedrockQuad {
             verts: [[x0, y0, z1], [x0, y0, z0], [x1, y0, z0], [x1, y0, z1]],
             uvs: uv_rect(u + d, v, u + d + w, v + d),
             normal: [0.0, -1.0, 0.0],
             double_sided: false,
+            cube: 0,
         },
         BedrockQuad {
             verts: [[x0, y1, z0], [x0, y1, z1], [x1, y1, z1], [x1, y1, z0]],
             uvs: uv_rect(u + d + w, v + d, u + d + w + w, v),
             normal: [0.0, 1.0, 0.0],
             double_sided: false,
+            cube: 0,
         },
     ]
 }
