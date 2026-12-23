@@ -289,7 +289,10 @@ impl WeaponView {
             "ground" => Ok(Self::Ground),
             "fixed" => Ok(Self::Fixed),
             other => {
-                let (yaw, pitch) = parse_yaw_pitch(other)?;
+                let (yaw, pitch) = parse_view_angles(
+                    other,
+                    "left, right, front, back, top, iso-fl, iso-br, ads, firstperson, thirdperson, fp+3p, ground, fixed",
+                )?;
                 Ok(Self::Custom(yaw, pitch))
             }
         }
@@ -356,6 +359,16 @@ pub struct CharacterAppearance {
     pub armor_layer1: Option<Arc<TexImage>>,
     pub armor_layer2: Option<Arc<TexImage>>,
     pub wearables: Vec<Arc<Wearable>>,
+}
+
+/// Parses the `<yaw>,<pitch>` form of a view; anything else is a misspelt name of one in `known`.
+fn parse_view_angles(spec: &str, known: &str) -> Result<(f64, f64), String> {
+    if !spec.contains(',') {
+        return Err(format!(
+            "unknown view {spec:?}: expected {known} or <yaw>,<pitch>"
+        ));
+    }
+    parse_yaw_pitch(spec)
 }
 
 pub fn parse_yaw_pitch(spec: &str) -> Result<(f64, f64), String> {
@@ -701,7 +714,7 @@ impl WeaponAssembly {
             return self.animation_framing_bounds(cfg, &player_assets);
         }
         let samples = if duration_s > 1e-6 { 13usize } else { 1usize };
-        let mut acc = Aabb::new(-0.65, 0.0, -0.85, 0.65, 2.05, 0.55);
+        let mut acc = rig.bounds(&cfg.evaluate_player_pose_3p(0.0));
         let mut pose = BedrockPose::default();
         let mut att_pose = BedrockPose::default();
         for i in 0..samples {
@@ -787,6 +800,8 @@ pub struct WeaponRenderConfig<'a> {
     pub gun_state: Option<GunState>,
     pub stance: Option<VanillaStance>,
     pub scenario: Option<Arc<ScenarioTimeline>>,
+    /// Seconds of video to render instead of one pass of the clip.
+    pub duration: Option<f64>,
 }
 
 impl Default for WeaponRenderConfig<'_> {
@@ -812,6 +827,7 @@ impl Default for WeaponRenderConfig<'_> {
             gun_state: None,
             stance: None,
             scenario: None,
+            duration: None,
         }
     }
 }
@@ -834,6 +850,20 @@ impl WeaponRenderConfig<'_> {
         }
         let player_len = self.player_clip.map_or(0.0, |c| c.length);
         self.weapon_duration().max(player_len)
+    }
+
+    /// Whether `view` shows the player who holds the weapon: always in third person, and from any
+    /// other outside angle once a player clip or stance is given.
+    pub fn shows_person(&self, view: WeaponView) -> bool {
+        match view {
+            WeaponView::ThirdPerson | WeaponView::Fp3p => true,
+            WeaponView::Ads | WeaponView::FirstPerson | WeaponView::Ground | WeaponView::Fixed => {
+                false
+            }
+            _ => {
+                self.passengers.is_empty() && (self.player_clip.is_some() || self.stance.is_some())
+            }
+        }
     }
 
     /// Returns whether any weapon or player animation clip is configured.
@@ -992,6 +1022,13 @@ impl PlayerRenderAssets {
         }
     }
 
+    /// The skin parts the game draws in `pose`: it hides the straight limbs under a bent uniform.
+    pub fn visible_skin(&self, pose: &PlayerPose) -> Vec<(&[BedrockQuad], Affine3x4)> {
+        let bent = !pose.bends.straight() && self.wearables.iter().any(|w| w.jointed);
+        let shown = if bent { 2 } else { 6 };
+        self.rig.posed_parts(pose).into_iter().take(shown).collect()
+    }
+
     /// Computes world-space bounds covering the character skin, armor, and all 3D wearables.
     pub fn character_bounds(&self, pose: &PlayerPose) -> Aabb {
         let mut acc = self.rig.bounds(pose);
@@ -1014,7 +1051,7 @@ impl PlayerRenderAssets {
     }
 }
 
-fn thirdperson_weapon_root(
+pub(crate) fn thirdperson_weapon_root(
     model: &BedrockModel,
     pose: &BedrockPose,
     player_pose: &crate::player::PlayerPose,
@@ -1044,7 +1081,7 @@ pub struct BenchMetrics {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct StudioCam {
+pub(crate) struct StudioCam {
     eye: Vec3,
     forward: Vec3,
     right: Vec3,
@@ -1055,7 +1092,7 @@ struct StudioCam {
 }
 
 impl StudioCam {
-    fn from_bounds(
+    pub(crate) fn from_bounds(
         bounds: Aabb,
         yaw_deg: f64,
         pitch_deg: f64,
@@ -1068,7 +1105,60 @@ impl StudioCam {
         Self::from_camera(cam)
     }
 
-    fn from_camera(c: Camera) -> Self {
+    /// The nearest camera with this direction that has every point in the picture, below the
+    /// top `headroom` pixels.
+    pub(crate) fn enclosing(
+        points: &[[f64; 3]],
+        yaw: f64,
+        pitch: f64,
+        width: u32,
+        height: u32,
+        headroom: u32,
+    ) -> Self {
+        const MARGIN: f64 = 0.06;
+        const FIELD_OF_VIEW: f64 = 30.0;
+        let mut cam = Self::from_camera(Camera {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            yaw,
+            pitch: pitch.clamp(-89.0, 89.0),
+            fov: FIELD_OF_VIEW,
+            width,
+            height,
+            night_vision: false,
+            view_distance: None,
+        });
+        let (wide, low) = (cam.half_w * (1.0 - MARGIN), cam.half_h * (1.0 - MARGIN));
+        let covered = 2.0 * f64::from(headroom) / f64::from(height);
+        let high = cam.half_h * (1.0 - covered.max(MARGIN));
+        let mut edges = [f64::NEG_INFINITY; 4];
+        for &[x, y, z] in points {
+            let at = |axis: Vec3| x * axis.x + y * axis.y + z * axis.z;
+            let (across, up, away) = (at(cam.right), at(cam.up), at(cam.forward));
+            for (edge, reach) in edges.iter_mut().zip([
+                across - wide * away,
+                -across - wide * away,
+                up - high * away,
+                -up - low * away,
+            ]) {
+                *edge = edge.max(reach);
+            }
+        }
+        let [right, left, top, bottom] = edges;
+        let back = ((right + left) / (2.0 * wide)).max((top + bottom) / (high + low));
+        let across = (right - left) / 2.0;
+        let up = (top - bottom + (low - high) * back) / 2.0;
+        let place = |r: f64, u: f64, f: f64| across * r + up * u - back * f;
+        cam.eye = Vec3::new(
+            place(cam.right.x, cam.up.x, cam.forward.x),
+            place(cam.right.y, cam.up.y, cam.forward.y),
+            place(cam.right.z, cam.up.z, cam.forward.z),
+        );
+        cam
+    }
+
+    pub(crate) fn from_camera(c: Camera) -> Self {
         let yaw = c.yaw.to_radians();
         let pitch = c.pitch.to_radians();
         let cos_p = pitch.cos();
@@ -1680,11 +1770,11 @@ pub struct FrameScratch {
     w: usize,
     h: usize,
     ssaa: usize,
-    bg: BgMode,
+    pub(crate) bg: BgMode,
     color: Vec<[u8; 4]>,
     depth: Vec<f32>,
     bg_rows: Vec<[u8; 4]>,
-    pose: BedrockPose,
+    pub(crate) pose: BedrockPose,
     att_pose: BedrockPose,
     translucent: Vec<TranslucentTri>,
 }
@@ -1732,7 +1822,7 @@ impl FrameScratch {
         }
     }
 
-    fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.depth.fill(0.0);
         self.translucent.clear();
         if self.bg == BgMode::Transparent {
@@ -1745,7 +1835,7 @@ impl FrameScratch {
         }
     }
 
-    fn downsample_rgb(&self, out: &mut Vec<u8>) {
+    pub(crate) fn downsample_rgb(&self, out: &mut Vec<u8>) {
         let ow = self.w / self.ssaa;
         let oh = self.h / self.ssaa;
         out.clear();
@@ -1794,7 +1884,7 @@ impl FrameScratch {
         }
     }
 
-    fn downsample_rgba(&self, out: &mut Vec<u8>) {
+    pub(crate) fn downsample_rgba(&self, out: &mut Vec<u8>) {
         let ow = self.w / self.ssaa;
         let oh = self.h / self.ssaa;
         out.clear();
@@ -1839,7 +1929,7 @@ impl FrameScratch {
     }
 }
 
-struct StudioLights {
+pub(crate) struct StudioLights {
     key_dir: [f32; 3],
     fill_dir: [f32; 3],
     rim_dir: [f32; 3],
@@ -1848,7 +1938,7 @@ struct StudioLights {
 }
 
 impl StudioLights {
-    fn for_camera(cam: &StudioCam) -> Self {
+    pub(crate) fn for_camera(cam: &StudioCam) -> Self {
         let combine = |kr: f64, ku: f64, kf: f64| -> [f32; 3] {
             let v = Vec3::new(
                 cam.right.x * kr + cam.up.x * ku + cam.forward.x * kf,
@@ -2141,11 +2231,12 @@ impl MeshRenderer {
         out_h: u32,
         scratch: &mut FrameScratch,
     ) {
-        if view == WeaponView::ThirdPerson && !assembly.is_vehicle_like(cfg) {
+        if cfg.shows_person(view) && !assembly.is_vehicle_like(cfg) {
             Self::rasterize_third_person(
                 assembly,
                 cfg,
                 player_assets,
+                view,
                 time_s,
                 tp_bounds,
                 yaw_override,
@@ -2329,6 +2420,7 @@ impl MeshRenderer {
         assembly: &WeaponAssembly,
         cfg: &WeaponRenderConfig<'_>,
         player_assets: &PlayerRenderAssets,
+        view: WeaponView,
         time_s: f64,
         tp_bounds: Aabb,
         yaw_override: Option<f64>,
@@ -2337,7 +2429,7 @@ impl MeshRenderer {
         scratch: &mut FrameScratch,
     ) {
         scratch.clear();
-        let (default_yaw, pitch, default_fov, _) = WeaponView::ThirdPerson.angles_fov_label();
+        let (default_yaw, pitch, default_fov, _) = view.angles_fov_label();
         let cam = StudioCam::from_bounds(
             tp_bounds,
             yaw_override.unwrap_or(default_yaw),
@@ -2345,7 +2437,7 @@ impl MeshRenderer {
             cfg.fov.unwrap_or(default_fov),
             out_w,
             out_h,
-            0.14,
+            0.08,
         );
         let lights = StudioLights::for_camera(&cam);
 
@@ -2371,7 +2463,7 @@ impl MeshRenderer {
         Self::flush_translucent(scratch);
     }
 
-    fn rasterize_character_3p(
+    pub(crate) fn rasterize_character_3p(
         player_assets: &PlayerRenderAssets,
         pose: &PlayerPose,
         root: &Affine3x4,
@@ -2379,7 +2471,7 @@ impl MeshRenderer {
         lights: &StudioLights,
         scratch: &mut FrameScratch,
     ) {
-        for (quads, mat) in player_assets.rig.posed_parts(pose) {
+        for (quads, mat) in player_assets.visible_skin(pose) {
             let world = root.mul(&mat);
             Self::rasterize_bone_quads(quads, &world, &player_assets.skin, cam, lights, scratch);
         }
@@ -2395,28 +2487,10 @@ impl MeshRenderer {
                 Self::rasterize_bone_quads(quads, &world, tex1, cam, lights, scratch);
             }
         }
-        if !player_assets.wearables.is_empty() {
-            let deltas = pose.slot_deltas();
-            for wearable in &player_assets.wearables {
-                for (i, bone) in wearable.model.bones.iter().enumerate() {
-                    let Some(slot) = wearable.bone_slots[i] else {
-                        continue;
-                    };
-                    if bone.quads.is_empty() || !wearable.bind_pose.visible[i] {
-                        continue;
-                    }
-                    let world = root
-                        .mul(&deltas[slot as usize])
-                        .mul(&wearable.bind_pose.world_mats[i]);
-                    Self::rasterize_bone_quads(
-                        &bone.quads,
-                        &world,
-                        &wearable.texture,
-                        cam,
-                        lights,
-                        scratch,
-                    );
-                }
+        for wearable in &player_assets.wearables {
+            for (quads, mat) in wearable.posed_quads(pose) {
+                let world = root.mul(&mat);
+                Self::rasterize_bone_quads(&quads, &world, &wearable.texture, cam, lights, scratch);
             }
         }
     }
@@ -2486,7 +2560,7 @@ impl MeshRenderer {
         }
     }
 
-    fn rasterize_studio_floor(
+    pub(crate) fn rasterize_studio_floor(
         bounds: Aabb,
         floor_y: f64,
         bg: BgMode,
@@ -2549,7 +2623,7 @@ impl MeshRenderer {
         Self::rasterize_weapon_with_config(assembly, &default_cfg, root, cam, lights, scratch);
     }
 
-    fn rasterize_weapon_with_config(
+    pub(crate) fn rasterize_weapon_with_config(
         assembly: &WeaponAssembly,
         cfg: &WeaponRenderConfig<'_>,
         root: &Affine3x4,
@@ -2687,7 +2761,7 @@ impl MeshRenderer {
         }
     }
 
-    fn flush_translucent(scratch: &mut FrameScratch) {
+    pub(crate) fn flush_translucent(scratch: &mut FrameScratch) {
         if !scratch.translucent.is_empty() {
             scratch
                 .translucent
@@ -3440,7 +3514,7 @@ pub fn render_weapon_filmstrip_with_config(
     let duration = cfg.effective_duration();
     let player_assets = cfg.build_player_assets();
     let bounds = assembly.animation_framing_bounds(cfg, &player_assets);
-    let tp_bounds = if matches!(view, WeaponView::ThirdPerson | WeaponView::Fp3p) {
+    let tp_bounds = if cfg.shows_person(view) {
         assembly.thirdperson_bounds(cfg, &player_assets.rig, duration)
     } else {
         bounds
@@ -3539,7 +3613,7 @@ pub fn render_weapon_scenario_sheet(
 ) -> (u32, u32, Vec<u8>, bool) {
     let player_assets = cfg.build_player_assets();
     let bounds = assembly.animation_framing_bounds(cfg, &player_assets);
-    let tp_bounds = if matches!(view, WeaponView::ThirdPerson | WeaponView::Fp3p) {
+    let tp_bounds = if cfg.shows_person(view) {
         assembly.thirdperson_bounds(cfg, &player_assets.rig, timeline.duration)
     } else {
         bounds
@@ -3704,15 +3778,16 @@ pub fn render_weapon_video_with_config(
 ) -> Result<BenchMetrics, String> {
     let t0 = Instant::now();
     let clip_duration = cfg.effective_duration();
-    let duration = match turntable_secs {
+    let timed = turntable_secs.or(cfg.duration);
+    let duration = match timed {
         Some(secs) => secs.max(1.0 / f64::from(fps)),
         None if cfg.has_any_clip() => clip_duration.max(1.0 / f64::from(fps)),
-        None => return Err("animation clip or --turntable duration is required".into()),
+        None => return Err("a video needs an animation clip, --duration or --turntable".into()),
     };
     let total_frames = ((duration * f64::from(fps)).round() as usize).max(1);
     let player_assets = cfg.build_player_assets();
     let bounds = assembly.animation_framing_bounds(cfg, &player_assets);
-    let tp_bounds = if matches!(view, WeaponView::ThirdPerson | WeaponView::Fp3p) {
+    let tp_bounds = if cfg.shows_person(view) {
         assembly.thirdperson_bounds(cfg, &player_assets.rig, duration)
     } else {
         bounds
@@ -3729,7 +3804,7 @@ pub fn render_weapon_video_with_config(
                 || ViewScratch::new(width, height, ssaa, bg, view),
                 |scratch, frame_idx| {
                     let frac = (frame_idx as f64) / (total_frames as f64);
-                    let time_s = if turntable_secs.is_some() {
+                    let time_s = if timed.is_some() {
                         frame_idx as f64 / f64::from(fps)
                     } else if total_frames > 1 {
                         duration * (frame_idx as f64) / ((total_frames - 1) as f64)
@@ -4086,6 +4161,15 @@ pub fn write_image_output(
     Ok(encoded.len())
 }
 
+fn label_scale(tile_w: u32) -> u32 {
+    if tile_w >= 400 { 2 } else { 1 }
+}
+
+/// Pixels from the top of a contact sheet tile to the lower edge of its label.
+pub(crate) fn label_height(tile_w: u32) -> u32 {
+    8 + 15 * label_scale(tile_w)
+}
+
 pub fn compose_contact_sheet_rgb(
     tiles: &[(&str, Vec<u8>)],
     tile_w: u32,
@@ -4102,7 +4186,7 @@ pub fn compose_contact_sheet_rgb(
     for px in canvas.as_chunks_mut::<3>().0 {
         *px = border;
     }
-    let scale = if tile_w >= 400 { 2 } else { 1 };
+    let scale = label_scale(tile_w);
     for (idx, (label, tile)) in tiles.iter().enumerate() {
         let col = (idx as u32) % cols;
         let row = (idx as u32) / cols;
@@ -4137,7 +4221,7 @@ pub fn compose_contact_sheet_rgba(
     for px in canvas.as_chunks_mut::<4>().0 {
         *px = border;
     }
-    let scale = if tile_w >= 400 { 2 } else { 1 };
+    let scale = label_scale(tile_w);
     for (idx, (label, tile)) in tiles.iter().enumerate() {
         let col = (idx as u32) % cols;
         let row = (idx as u32) / cols;
@@ -4263,31 +4347,31 @@ fn draw_label_rgba(buf: &mut [u8], w: u32, h: u32, x0: u32, y0: u32, text: &str,
 }
 
 fn glyph_5x7(ch: char) -> [u8; 7] {
-    match ch.to_ascii_uppercase() {
-        'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
-        'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
-        'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
+    match ch.to_uppercase().next().unwrap_or(ch) {
+        'A' | 'А' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'B' | 'В' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
+        'C' | 'С' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
         'D' => [0x1E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1E],
-        'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
+        'E' | 'Е' | 'Ё' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
         'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
         'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
-        'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'H' | 'Н' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
         'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
         'J' => [0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0C],
-        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+        'K' | 'К' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
         'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
-        'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
+        'M' | 'М' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
         'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
-        'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
-        'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
+        'O' | 'О' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'P' | 'Р' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
         'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
         'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
         'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
-        'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        'T' | 'Т' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
         'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
         'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
         'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
-        'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
+        'X' | 'Х' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
         'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
         'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
         '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
@@ -4300,12 +4384,34 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
         '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
         '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
+        'Б' => [0x1F, 0x10, 0x10, 0x1E, 0x11, 0x11, 0x1E],
+        'Г' => [0x1F, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10],
+        'Д' => [0x06, 0x0A, 0x0A, 0x0A, 0x0A, 0x1F, 0x11],
+        'Ж' => [0x15, 0x15, 0x0E, 0x04, 0x0E, 0x15, 0x15],
+        'З' => [0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E],
+        'И' => [0x11, 0x11, 0x13, 0x15, 0x19, 0x11, 0x11],
+        'Й' => [0x0A, 0x04, 0x11, 0x13, 0x15, 0x19, 0x11],
+        'Л' => [0x07, 0x09, 0x09, 0x09, 0x09, 0x09, 0x11],
+        'П' => [0x1F, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11],
+        'У' => [0x11, 0x11, 0x11, 0x0F, 0x01, 0x01, 0x0E],
+        'Ф' => [0x04, 0x0E, 0x15, 0x15, 0x15, 0x0E, 0x04],
+        'Ц' => [0x12, 0x12, 0x12, 0x12, 0x12, 0x1F, 0x01],
+        'Ч' => [0x11, 0x11, 0x11, 0x0F, 0x01, 0x01, 0x01],
+        'Ш' => [0x15, 0x15, 0x15, 0x15, 0x15, 0x15, 0x1F],
+        'Щ' => [0x15, 0x15, 0x15, 0x15, 0x15, 0x1F, 0x01],
+        'Ъ' => [0x18, 0x08, 0x08, 0x0E, 0x09, 0x09, 0x0E],
+        'Ы' => [0x11, 0x11, 0x11, 0x1D, 0x15, 0x15, 0x1D],
+        'Ь' => [0x10, 0x10, 0x10, 0x1E, 0x11, 0x11, 0x1E],
+        'Э' => [0x1E, 0x01, 0x01, 0x0F, 0x01, 0x01, 0x1E],
+        'Ю' => [0x12, 0x15, 0x15, 0x1D, 0x15, 0x15, 0x12],
+        'Я' => [0x0F, 0x11, 0x11, 0x0F, 0x05, 0x09, 0x11],
         '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
         '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
         '/' => [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
         ':' => [0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00],
         '=' => [0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00],
         '+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
+        ',' => [0x00, 0x00, 0x00, 0x00, 0x0C, 0x04, 0x08],
         '_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F],
         _ => [0x00; 7],
     }
@@ -4345,7 +4451,10 @@ impl CharacterView {
             "back" | "rear" => Ok(Self::Back),
             "turntable" => Ok(Self::Turntable),
             other => {
-                let (yaw, pitch) = parse_yaw_pitch(other)?;
+                let (yaw, pitch) = parse_view_angles(
+                    other,
+                    "sheet, front, back, side, left, right, front-3/4, rear-3/4, turntable",
+                )?;
                 Ok(Self::Custom(yaw, pitch))
             }
         }
@@ -4647,8 +4756,15 @@ impl ItemView {
             "ground" => Ok(Self::Ground),
             "fixed" => Ok(Self::Fixed),
             "head" => Ok(Self::Head),
+            side @ ("left" | "right" | "front" | "back") => {
+                let (yaw, pitch, _, _) = WeaponView::parse(side)?.angles_fov_label();
+                Ok(Self::Custom(yaw, pitch))
+            }
             other => {
-                let (yaw, pitch) = parse_yaw_pitch(other)?;
+                let (yaw, pitch) = parse_view_angles(
+                    other,
+                    "sheet, gui, firstperson, thirdperson, left, right, front, back, fp+3p, ground, fixed, head",
+                )?;
                 Ok(Self::Custom(yaw, pitch))
             }
         }
@@ -4910,7 +5026,7 @@ pub struct ItemRenderConfig<'a> {
     pub floor: bool,
 }
 
-fn rasterize_item_mesh(
+pub(crate) fn rasterize_item_mesh(
     mesh: &ItemRenderMesh,
     root: &Affine3x4,
     cam: &StudioCam,
@@ -4969,6 +5085,61 @@ fn draw_gui_slot_backdrop(scratch: &mut FrameScratch) {
             };
         }
     }
+}
+
+/// The item in the hand of the player, framed by everything the clip reaches.
+#[allow(clippy::too_many_arguments)]
+fn rasterize_item_holder(
+    mesh: &ItemRenderMesh,
+    cfg: &ItemRenderConfig<'_>,
+    player_assets: &PlayerRenderAssets,
+    (yaw, pitch): (f64, f64),
+    time_s: f64,
+    out_w: u32,
+    out_h: u32,
+    scratch: &mut FrameScratch,
+) {
+    let held = |t: f64| {
+        let pose = evaluate_item_holding_pose(cfg.player_clip, cfg.player_lower_clip, t);
+        let root = pose
+            .right_hand_item_mount
+            .mul(&mesh.display_root("thirdperson_righthand"));
+        (pose, root)
+    };
+    let length = cfg.player_clip.map_or(0.0, |c| c.length);
+    let bounds = (0..13)
+        .map(|i| held(length * f64::from(i) / 12.0))
+        .map(|(pose, root)| {
+            player_assets
+                .character_bounds(&pose)
+                .union(mesh.bounds_with_root(&root))
+        })
+        .reduce(Aabb::union)
+        .unwrap_or(Aabb::UNIT);
+    let cam = StudioCam::from_bounds(
+        bounds,
+        yaw,
+        pitch,
+        cfg.fov.unwrap_or(38.0),
+        out_w,
+        out_h,
+        0.08,
+    );
+    let lights = StudioLights::for_camera(&cam);
+    if cfg.floor {
+        MeshRenderer::rasterize_studio_floor(bounds, 0.0, scratch.bg, &cam, &lights, scratch);
+    }
+    let (pose, root) = held(time_s);
+    MeshRenderer::rasterize_character_3p(
+        player_assets,
+        &pose,
+        &Affine3x4::IDENTITY,
+        &cam,
+        &lights,
+        scratch,
+    );
+    rasterize_item_mesh(mesh, &root, &cam, &lights, scratch);
+    MeshRenderer::flush_translucent(scratch);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5041,39 +5212,30 @@ fn rasterize_item_single_view(
             MeshRenderer::flush_translucent(scratch);
         }
         ItemView::ThirdPerson => {
-            let pose = evaluate_item_holding_pose(cfg.player_clip, cfg.player_lower_clip, time_s);
-            let item_root = pose
-                .right_hand_item_mount
-                .mul(&mesh.display_root("thirdperson_righthand"));
-            let bounds = player_assets
-                .character_bounds(&pose)
-                .union(mesh.bounds_with_root(&item_root));
-            let yaw = yaw_override.unwrap_or(38.0);
-            let cam = StudioCam::from_bounds(
-                bounds,
-                yaw,
-                14.0,
-                cfg.fov.unwrap_or(38.0),
+            let angles = (yaw_override.unwrap_or(38.0), 14.0);
+            rasterize_item_holder(
+                mesh,
+                cfg,
+                player_assets,
+                angles,
+                time_s,
                 out_w,
                 out_h,
-                0.14,
-            );
-            let lights = StudioLights::for_camera(&cam);
-            if cfg.floor {
-                MeshRenderer::rasterize_studio_floor(
-                    bounds, 0.0, scratch.bg, &cam, &lights, scratch,
-                );
-            }
-            MeshRenderer::rasterize_character_3p(
-                player_assets,
-                &pose,
-                &Affine3x4::IDENTITY,
-                &cam,
-                &lights,
                 scratch,
             );
-            rasterize_item_mesh(mesh, &item_root, &cam, &lights, scratch);
-            MeshRenderer::flush_translucent(scratch);
+        }
+        ItemView::Custom(yaw, pitch) if cfg.player_clip.is_some() => {
+            let angles = (yaw_override.unwrap_or(yaw), pitch);
+            rasterize_item_holder(
+                mesh,
+                cfg,
+                player_assets,
+                angles,
+                time_s,
+                out_w,
+                out_h,
+                scratch,
+            );
         }
         ItemView::Head => {
             let pose = evaluate_player_pose(cfg.player_clip, cfg.player_lower_clip, time_s);
@@ -5322,13 +5484,14 @@ pub fn render_item_single(
     (width, height, buf, is_rgba)
 }
 
-/// Renders a 360-degree turntable video of a Java item (`preview-item --turntable`).
+/// Renders a video of a Java item: the clip of its holder, a 360-degree turntable, or both.
 #[allow(clippy::too_many_arguments)]
 pub fn render_item_video(
     mesh: &ItemRenderMesh,
     cfg: &ItemRenderConfig<'_>,
     view: ItemView,
-    duration_s: f64,
+    turntable: bool,
+    duration: Option<f64>,
     width: u32,
     height: u32,
     fps: u32,
@@ -5337,7 +5500,13 @@ pub fn render_item_video(
     out_path: &Path,
 ) -> Result<BenchMetrics, String> {
     let t0 = Instant::now();
-    let duration = duration_s.max(1.0 / f64::from(fps));
+    let duration = match (duration, cfg.player_clip) {
+        (Some(secs), _) => secs,
+        (None, Some(clip)) => clip.length,
+        (None, None) if turntable => 3.0,
+        (None, None) => return Err("an item video needs --player-anim or --turntable".into()),
+    }
+    .max(1.0 / f64::from(fps));
     let total_frames = ((duration * f64::from(fps)).round() as usize).max(1);
     let player_assets = PlayerRenderAssets::from_appearance(&cfg.appearance);
     let base_yaw = match view {
@@ -5363,7 +5532,7 @@ pub fn render_item_video(
                 |scratch, frame_idx| {
                     let frac = (frame_idx as f64) / (total_frames as f64);
                     let time_s = frame_idx as f64 / f64::from(fps);
-                    let yaw = base_yaw + 360.0 * frac;
+                    let yaw = turntable.then_some(base_yaw + 360.0 * frac);
                     if effective_view == ItemView::Fp3p {
                         let left_w = width / 2;
                         let right_w = width.saturating_sub(left_w);
@@ -5386,7 +5555,7 @@ pub fn render_item_video(
                             &player_assets,
                             ItemView::ThirdPerson,
                             time_s,
-                            Some(yaw),
+                            yaw,
                             right_w,
                             height,
                             &mut rs,
@@ -5405,7 +5574,7 @@ pub fn render_item_video(
                             &player_assets,
                             effective_view,
                             time_s,
-                            Some(yaw),
+                            yaw,
                             width,
                             height,
                             scratch,

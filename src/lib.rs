@@ -5,6 +5,7 @@ mod block_entity;
 mod decor;
 pub mod math;
 pub mod nbt;
+pub mod person;
 pub mod player;
 pub mod preview;
 pub mod renderer;

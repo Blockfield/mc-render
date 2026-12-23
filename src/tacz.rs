@@ -12,8 +12,8 @@ use crate::bedrock::{
     bedrock_euler_quat, quat_mul, quat_slerp,
 };
 use crate::player::{
-    PlayerAnimFrame, PlayerAnimationSet, PlayerBoneSample, PlayerClip, PlayerPose, VanillaStance,
-    evaluate_player_pose_from_frame, sample_player_clip_time,
+    PlayerAnimFrame, PlayerAnimationSet, PlayerBoneSample, PlayerPose, VanillaStance,
+    evaluate_player_pose_from_frame,
 };
 
 const BASE_WALK_SPEED_BPS: f64 = 4.317;
@@ -1738,36 +1738,6 @@ impl PlayerAnimLayer {
         }
     }
 
-    fn sample_raw_clip(clip: &PlayerClip, time_s: f64) -> PlayerAnimFrame {
-        let mut out = PlayerAnimFrame::default();
-        let t = sample_player_clip_time(clip, time_s);
-        for bone in [
-            "body", "head", "torso", "rightArm", "leftArm", "rightLeg", "leftLeg",
-        ] {
-            if let Some(anim) = clip.bones.get(bone) {
-                let sample = PlayerBoneSample {
-                    pos_px: anim
-                        .position
-                        .as_ref()
-                        .map_or([0.0, 0.0, 0.0], |ch| ch.sample(t, [0.0, 0.0, 0.0])),
-                    rot_deg: anim
-                        .rotation
-                        .as_ref()
-                        .map_or([0.0, 0.0, 0.0], |ch| ch.sample(t, [0.0, 0.0, 0.0])),
-                    scale: anim
-                        .scale
-                        .as_ref()
-                        .map_or([1.0, 1.0, 1.0], |ch| ch.sample(t, [1.0, 1.0, 1.0])),
-                    active: true,
-                };
-                if let Some(dst) = out.get_mut(bone) {
-                    *dst = sample;
-                }
-            }
-        }
-        out
-    }
-
     fn sample_frame(&self, anims: &PlayerAnimationSet) -> PlayerAnimFrame {
         let to_frame = self
             .active
@@ -1776,7 +1746,7 @@ impl PlayerAnimLayer {
                 anims
                     .clips
                     .get(&act.name)
-                    .map(|c| Self::sample_raw_clip(c, act.time_s))
+                    .map(|c| PlayerAnimFrame::of(c, act.time_s))
             })
             .unwrap_or_default();
 
@@ -1797,7 +1767,7 @@ impl PlayerAnimLayer {
                 anims
                     .clips
                     .get(&act.name)
-                    .map(|c| Self::sample_raw_clip(c, act.time_s))
+                    .map(|c| PlayerAnimFrame::of(c, act.time_s))
             })
             .unwrap_or_default();
 
@@ -1807,42 +1777,12 @@ impl PlayerAnimLayer {
             1.0
         };
 
-        for bone in [
-            "body", "head", "torso", "rightArm", "leftArm", "rightLeg", "leftLeg",
-        ] {
-            let to_bone = to_frame.get(bone).copied().unwrap_or_default();
-            let Some(target) = dst.get_mut(bone) else {
-                continue;
-            };
-            let Some(ref from_frame) = self.fade_from else {
-                if to_bone.active {
-                    *target = to_bone;
-                }
-                continue;
-            };
-            let from_bone = from_frame.get(bone).copied().unwrap_or_default();
-            if !from_bone.active && !to_bone.active {
-                continue;
+        *dst = match self.fade_from {
+            Some(ref from_frame) => {
+                blend_player_frames(&from_frame.over(dst), &to_frame.over(dst), u)
             }
-            let a = if from_bone.active {
-                from_bone
-            } else if target.active {
-                *target
-            } else {
-                PlayerBoneSample::default()
-            };
-            let b = if to_bone.active {
-                to_bone
-            } else if target.active {
-                *target
-            } else {
-                PlayerBoneSample::default()
-            };
-            target.pos_px = lerp3(a.pos_px, b.pos_px, u);
-            target.rot_deg = lerp_rot_deg(a.rot_deg, b.rot_deg, u);
-            target.scale = lerp3(a.scale, b.scale, u);
-            target.active = true;
-        }
+            None => to_frame.over(dst),
+        };
     }
 }
 
@@ -2278,37 +2218,28 @@ fn lerp_rot_deg(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
     ]
 }
 
+/// Fades between two samples; a channel only one of them has fades from or to `rest`.
+fn blend_channel<T: Copy>(
+    from: Option<T>,
+    to: Option<T>,
+    rest: T,
+    mix: impl Fn(T, T) -> T,
+) -> Option<T> {
+    match (from, to) {
+        (None, None) => None,
+        _ => Some(mix(from.unwrap_or(rest), to.unwrap_or(rest))),
+    }
+}
+
 fn blend_player_frames(from: &PlayerAnimFrame, to: &PlayerAnimFrame, u: f64) -> PlayerAnimFrame {
     let mut out = PlayerAnimFrame::default();
-    for bone in [
-        "body", "head", "torso", "rightArm", "leftArm", "rightLeg", "leftLeg",
-    ] {
-        let a = from.get(bone).copied().unwrap_or_default();
-        let b = to.get(bone).copied().unwrap_or_default();
-        let blended = match (a.active, b.active) {
-            (true, true) => PlayerBoneSample {
-                pos_px: lerp3(a.pos_px, b.pos_px, u),
-                rot_deg: lerp_rot_deg(a.rot_deg, b.rot_deg, u),
-                scale: lerp3(a.scale, b.scale, u),
-                active: true,
-            },
-            (true, false) => PlayerBoneSample {
-                pos_px: lerp3(a.pos_px, [0.0, 0.0, 0.0], u),
-                rot_deg: lerp_rot_deg(a.rot_deg, [0.0, 0.0, 0.0], u),
-                scale: lerp3(a.scale, [1.0, 1.0, 1.0], u),
-                active: u < 0.999,
-            },
-            (false, true) => PlayerBoneSample {
-                pos_px: lerp3([0.0, 0.0, 0.0], b.pos_px, u),
-                rot_deg: lerp_rot_deg([0.0, 0.0, 0.0], b.rot_deg, u),
-                scale: lerp3([1.0, 1.0, 1.0], b.scale, u),
-                active: true,
-            },
-            (false, false) => PlayerBoneSample::default(),
+    for ((out, a), b) in out.parts.iter_mut().zip(&from.parts).zip(&to.parts) {
+        *out = PlayerBoneSample {
+            pos_px: blend_channel(a.pos_px, b.pos_px, [0.0; 3], |a, b| lerp3(a, b, u)),
+            rot_deg: blend_channel(a.rot_deg, b.rot_deg, [0.0; 3], |a, b| lerp_rot_deg(a, b, u)),
+            scale: blend_channel(a.scale, b.scale, [1.0; 3], |a, b| lerp3(a, b, u)),
+            bend_deg: blend_channel(a.bend_deg, b.bend_deg, 0.0, |a, b| a + (b - a) * u),
         };
-        if let Some(dst) = out.get_mut(bone) {
-            *dst = blended;
-        }
     }
     out
 }

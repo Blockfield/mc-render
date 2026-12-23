@@ -1,5 +1,6 @@
 //! Minecraft Steve player rig, 64x64 skin textures, TaCZ 1st-person hands, and PlayerAnimator evaluator.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
 use std::path::Path;
@@ -9,10 +10,37 @@ use rustc_hash::FxHashMap;
 use serde_json::Value;
 
 use crate::assets::{Mips, TexImage, Texel, decode_png};
-use crate::bedrock::{BedrockModel, BedrockPose, BedrockQuad, bedrock_euler};
+use crate::bedrock::{BedrockModel, BedrockPose, BedrockQuad};
 use crate::math::{Aabb, Affine3x4};
 
 const PIXELS_PER_BLOCK: f64 = 16.0;
+
+/// The game draws players this much smaller than their model.
+pub const PLAYER_MODEL_SCALE: f64 = 0.9375;
+
+/// Height of the model origin above the feet, as `LivingEntityRenderer` lifts it.
+const MODEL_LIFT: f64 = 1.501;
+
+/// PlayerAnimator rounds every key down to a whole tick.
+const TICKS_PER_SECOND: f64 = 20.0;
+
+/// Pixels from the shoulder to the elbow.
+const ELBOW: f64 = 5.0;
+
+/// Pixels from the hip to the knee.
+const KNEE: f64 = 6.0;
+
+/// Canonical names of the PlayerAnimator parts, the held item included.
+pub const PLAYER_PARTS: [&str; 8] = [
+    "body",
+    "head",
+    "torso",
+    "rightArm",
+    "leftArm",
+    "rightLeg",
+    "leftLeg",
+    "rightItem",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlayerEasing {
@@ -222,6 +250,23 @@ pub struct PlayerBoneAnim {
     pub position: Option<PlayerChannel>,
     pub rotation: Option<PlayerChannel>,
     pub scale: Option<PlayerChannel>,
+    /// Fold of the elbow or knee, from the first axis of the `<part>_bend` rotation.
+    pub bend: Option<PlayerChannel>,
+}
+
+impl PlayerBoneAnim {
+    /// Samples every channel the clip has; the missing ones stay with the layer below.
+    pub fn sample(&self, t: f64) -> PlayerBoneSample {
+        let at = |channel: &Option<PlayerChannel>| {
+            channel.as_ref().map(|c| c.sample(t, [0.0, 0.0, 0.0]))
+        };
+        PlayerBoneSample {
+            pos_px: at(&self.position),
+            rot_deg: at(&self.rotation),
+            scale: at(&self.scale),
+            bend_deg: at(&self.bend).map(|b| b[0]),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -259,7 +304,7 @@ impl PlayerAnimationSet {
                 _ => false,
             };
             let mut max_key_t = 0.0f64;
-            let mut bones = FxHashMap::default();
+            let mut bones: FxHashMap<String, PlayerBoneAnim> = FxHashMap::default();
             if let Some(bones_obj) = cobj.get("bones").and_then(Value::as_object) {
                 for (bname, bval) in bones_obj {
                     let Some(bobj) = bval.as_object() else {
@@ -274,17 +319,21 @@ impl PlayerAnimationSet {
                             max_key_t = max_key_t.max(last.time);
                         }
                     }
-                    bones.insert(
-                        canonical,
-                        PlayerBoneAnim {
-                            position,
-                            rotation,
-                            scale,
-                        },
-                    );
+                    if let Some(limb) = canonical.strip_suffix("Bend") {
+                        bones.entry(limb.to_owned()).or_default().bend = rotation;
+                        continue;
+                    }
+                    let bone = bones.entry(canonical).or_default();
+                    bone.position = position;
+                    bone.rotation = rotation;
+                    bone.scale = scale;
                 }
             }
-            let length = explicit_len.unwrap_or(max_key_t).max(0.0);
+            let length = explicit_len
+                .map_or(max_key_t, |l| {
+                    (l * TICKS_PER_SECOND).ceil() / TICKS_PER_SECOND
+                })
+                .max(0.0);
             clips.insert(
                 name.clone(),
                 PlayerClip {
@@ -302,10 +351,13 @@ impl PlayerAnimationSet {
     /// Selects a clip by name, falling back to `hold_upper` or the first available clip.
     pub fn resolve_clip(&self, preferred: Option<&str>) -> Result<Option<&PlayerClip>, String> {
         if let Some(name) = preferred {
-            self.clips
-                .get(name)
-                .map(Some)
-                .ok_or_else(|| format!("player clip {name:?} not found"))
+            self.clips.get(name).map(Some).ok_or_else(|| {
+                let known: Vec<&str> = self.clips.keys().map(String::as_str).collect();
+                format!(
+                    "player clip {name:?} not found; the file has: {}",
+                    known.join(", ")
+                )
+            })
         } else if let Some(hold) = self.clips.get("hold_upper") {
             Ok(Some(hold))
         } else {
@@ -385,6 +437,66 @@ pub struct Wearable {
     pub bone_slots: Vec<Option<HumanoidSlot>>,
     pub has_right_arm: bool,
     pub has_left_arm: bool,
+    /// Whether the geometry has shins, so that its limbs fold with the clip.
+    pub jointed: bool,
+    shins: Vec<bool>,
+    sleeves: Vec<Vec<SleeveQuad>>,
+}
+
+/// A sleeve face in pixels of the arm, whole on one side of the elbow.
+#[derive(Debug, Clone)]
+struct SleeveQuad {
+    quad: BedrockQuad,
+    forearm: bool,
+}
+
+const ELBOW_Y: f32 = (ELBOW / PIXELS_PER_BLOCK) as f32;
+
+/// Splits a face the elbow plane cuts evenly and assigns any other to the nearer half.
+fn cut_at_elbow(quad: BedrockQuad, out: &mut Vec<SleeveQuad>) {
+    let y = quad.verts.map(|v| v[1]);
+    let same = |a: f32, b: f32| (a - b).abs() < 1e-4;
+    let pairs = if same(y[0], y[3]) && same(y[1], y[2]) {
+        [(0, 1), (3, 2)]
+    } else if same(y[0], y[1]) && same(y[3], y[2]) {
+        [(0, 3), (1, 2)]
+    } else {
+        let forearm = y.iter().sum::<f32>() / 4.0 > ELBOW_Y;
+        out.push(SleeveQuad { quad, forearm });
+        return;
+    };
+    let (top, bottom) = (y[pairs[0].0], y[pairs[0].1]);
+    if top.max(bottom) <= ELBOW_Y || top.min(bottom) >= ELBOW_Y {
+        let forearm = top.max(bottom) > ELBOW_Y;
+        out.push(SleeveQuad { quad, forearm });
+        return;
+    }
+    let share = (ELBOW_Y - top) / (bottom - top);
+    let (mut first, mut second) = (quad.clone(), quad);
+    for (from, to) in pairs {
+        let (a, b) = (first.verts[from], first.verts[to]);
+        let joint = [
+            a[0] + (b[0] - a[0]) * share,
+            ELBOW_Y,
+            a[2] + (b[2] - a[2]) * share,
+        ];
+        let (ua, ub) = (first.uvs[from], first.uvs[to]);
+        let uv = [
+            ua[0] + (ub[0] - ua[0]) * share,
+            ua[1] + (ub[1] - ua[1]) * share,
+        ];
+        (first.verts[to], first.uvs[to]) = (joint, uv);
+        (second.verts[from], second.uvs[from]) = (joint, uv);
+    }
+    let starts_on_forearm = top > bottom;
+    out.push(SleeveQuad {
+        quad: first,
+        forearm: starts_on_forearm,
+    });
+    out.push(SleeveQuad {
+        quad: second,
+        forearm: !starts_on_forearm,
+    });
 }
 
 impl Wearable {
@@ -396,11 +508,16 @@ impl Wearable {
         let mut bone_slots = vec![None; model.bones.len()];
         let mut has_right_arm = false;
         let mut has_left_arm = false;
+        let mut shins = vec![false; model.bones.len()];
 
         for (i, bone) in model.bones.iter().enumerate() {
             let slot = HumanoidSlot::from_bone_name(&bone.name)
                 .or_else(|| bone.parent.and_then(|p| bone_slots[p]));
             bone_slots[i] = slot;
+            let name = bone.name.to_ascii_lowercase();
+            shins[i] = name == "leftshin"
+                || name == "rightshin"
+                || bone.parent.is_some_and(|parent| shins[parent]);
             if !bone.quads.is_empty() {
                 match slot {
                     Some(HumanoidSlot::RightArm) => has_right_arm = true,
@@ -410,6 +527,25 @@ impl Wearable {
             }
         }
 
+        let locals = parts_from_geometry();
+        let jointed = shins.contains(&true);
+        let sleeves = model
+            .bones
+            .iter()
+            .enumerate()
+            .map(|(i, bone)| {
+                let mut cut = Vec::new();
+                if let Some(slot @ (HumanoidSlot::RightArm | HumanoidSlot::LeftArm)) = bone_slots[i]
+                    && jointed
+                {
+                    let local = locals[slot as usize].mul(&bind_pose.world_mats[i]);
+                    for quad in &bone.quads {
+                        cut_at_elbow(transformed_quad(quad, &local), &mut cut);
+                    }
+                }
+                cut
+            })
+            .collect();
         Self {
             model,
             texture,
@@ -417,6 +553,9 @@ impl Wearable {
             bone_slots,
             has_right_arm,
             has_left_arm,
+            jointed,
+            shins,
+            sleeves,
         }
     }
 
@@ -434,10 +573,11 @@ impl Wearable {
         Ok(Self::new(model, texture))
     }
 
-    /// Computes the world-space AABB of all matched wearable bones in `pose`.
-    pub fn bounds(&self, pose: &PlayerPose) -> Option<Aabb> {
-        let deltas = pose.slot_deltas();
-        let mut acc: Option<Aabb> = None;
+    /// Every drawn bone in `pose` with its world transform; a jointed wearable folds its limbs.
+    pub fn posed_quads(&self, pose: &PlayerPose) -> Vec<(Cow<'_, [BedrockQuad]>, Affine3x4)> {
+        let slots = pose.slots();
+        let locals = parts_from_geometry();
+        let mut posed = Vec::with_capacity(self.model.bones.len());
         for (i, bone) in self.model.bones.iter().enumerate() {
             let Some(slot) = self.bone_slots[i] else {
                 continue;
@@ -445,18 +585,88 @@ impl Wearable {
             if bone.quads.is_empty() || !self.bind_pose.visible[i] {
                 continue;
             }
-            let mat = deltas[slot as usize].mul(&self.bind_pose.world_mats[i]);
-            for q in &bone.quads {
-                for v in &q.verts {
-                    let (x, y, z) =
-                        mat.apply_point(f64::from(v[0]), f64::from(v[1]), f64::from(v[2]));
-                    let b = Aabb::new(x, y, z, x, y, z);
-                    acc = Some(acc.map_or(b, |cur| cur.union(b)));
+            let part = slots[slot as usize];
+            let bend = if self.jointed {
+                pose.bends.of(slot)
+            } else {
+                0.0
+            };
+            let (upper, lower) = limb_halves(slot, bend);
+            if bend != 0.0 && !self.sleeves[i].is_empty() {
+                posed.push((
+                    Cow::Owned(bent_sleeve(&self.sleeves[i], bend)),
+                    part.mul(&upper),
+                ));
+                continue;
+            }
+            let half = if self.shins[i] { lower } else { upper };
+            let world = part
+                .mul(&half)
+                .mul(&locals[slot as usize])
+                .mul(&self.bind_pose.world_mats[i]);
+            posed.push((Cow::Borrowed(bone.quads.as_slice()), world));
+        }
+        posed
+    }
+
+    /// Computes the world-space AABB of all matched wearable bones in `pose`.
+    pub fn bounds(&self, pose: &PlayerPose) -> Option<Aabb> {
+        posed_corners(&self.posed_quads(pose))
+            .map(|[x, y, z]| Aabb::new(x, y, z, x, y, z))
+            .reduce(Aabb::union)
+    }
+}
+
+/// World positions of every corner of `posed` quads.
+pub fn posed_corners<'a>(
+    posed: &'a [(Cow<'_, [BedrockQuad]>, Affine3x4)],
+) -> impl Iterator<Item = [f64; 3]> + 'a {
+    posed.iter().flat_map(|(quads, world)| {
+        quads.iter().flat_map(|quad| quad.verts).map(|v| {
+            let (x, y, z) = world.apply_point(f64::from(v[0]), f64::from(v[1]), f64::from(v[2]));
+            [x, y, z]
+        })
+    })
+}
+
+fn transformed_quad(quad: &BedrockQuad, by: &Affine3x4) -> BedrockQuad {
+    let (nx, ny, nz) = by.apply_dir(
+        f64::from(quad.normal[0]),
+        f64::from(quad.normal[1]),
+        f64::from(quad.normal[2]),
+    );
+    BedrockQuad {
+        verts: quad.verts.map(|v| {
+            let (x, y, z) = by.apply_point(f64::from(v[0]), f64::from(v[1]), f64::from(v[2]));
+            [x as f32, y as f32, z as f32]
+        }),
+        normal: [nx as f32, ny as f32, nz as f32],
+        ..quad.clone()
+    }
+}
+
+/// Turns the forearm around the elbow and slants the ring between both halves of the sleeve.
+fn bent_sleeve(sleeve: &[SleeveQuad], bend: f64) -> Vec<BedrockQuad> {
+    let elbow = Affine3x4::translation(0.0, ELBOW / PIXELS_PER_BLOCK, 0.0)
+        .mul(&Affine3x4::from_axis_angle(1.0, 0.0, 0.0, bend))
+        .mul(&Affine3x4::translation(0.0, -ELBOW / PIXELS_PER_BLOCK, 0.0));
+    let slope = (bend / 2.0).tan() as f32;
+    sleeve
+        .iter()
+        .map(|face| {
+            let mut out = if face.forearm {
+                transformed_quad(&face.quad, &elbow)
+            } else {
+                face.quad.clone()
+            };
+            for (vert, rest) in out.verts.iter_mut().zip(&face.quad.verts) {
+                if (rest[1] - ELBOW_Y).abs() < 1e-5 {
+                    *vert = [rest[0], rest[1] - rest[2] * slope, rest[2]];
                 }
             }
-        }
-        acc
-    }
+            out
+        })
+        .collect()
 }
 
 /// Converts Bedrock rest-pose humanoid world coordinates into TaCZ 1st-person ModelPart arm space.
@@ -473,6 +683,51 @@ pub struct PlayerPose {
     pub right_leg: Affine3x4,
     pub left_leg: Affine3x4,
     pub right_hand_item_mount: Affine3x4,
+    pub bends: LimbBends,
+}
+
+/// Folds of the elbows and knees in radians; a clip turns a limb along the line between its ends.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct LimbBends {
+    pub right_arm: f64,
+    pub left_arm: f64,
+    pub right_leg: f64,
+    pub left_leg: f64,
+}
+
+impl LimbBends {
+    /// Whether every limb is drawn in one piece.
+    pub fn straight(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn of(&self, slot: HumanoidSlot) -> f64 {
+        match slot {
+            HumanoidSlot::RightArm => self.right_arm,
+            HumanoidSlot::LeftArm => self.left_arm,
+            HumanoidSlot::RightLeg => self.right_leg,
+            HumanoidSlot::LeftLeg => self.left_leg,
+            HumanoidSlot::Head | HumanoidSlot::Body => 0.0,
+        }
+    }
+}
+
+/// The folded halves of one limb, applied after its own transform in pixels of the model part.
+fn limb_halves(slot: HumanoidSlot, bend: f64) -> (Affine3x4, Affine3x4) {
+    let (joint, slide) = match slot {
+        HumanoidSlot::RightArm | HumanoidSlot::LeftArm => {
+            (ELBOW, 2.0 * ELBOW * (1.0 - (bend / 2.0).cos()))
+        }
+        _ => (KNEE, 0.0),
+    };
+    let about_x = |angle: f64| Affine3x4::from_axis_angle(1.0, 0.0, 0.0, angle);
+    let upper =
+        Affine3x4::translation(0.0, slide / PIXELS_PER_BLOCK, 0.0).mul(&about_x(-bend / 2.0));
+    let lower = upper
+        .mul(&Affine3x4::translation(0.0, joint / PIXELS_PER_BLOCK, 0.0))
+        .mul(&about_x(bend))
+        .mul(&Affine3x4::translation(0.0, -joint / PIXELS_PER_BLOCK, 0.0));
+    (upper, lower)
 }
 
 impl Default for PlayerPose {
@@ -482,22 +737,55 @@ impl Default for PlayerPose {
 }
 
 impl PlayerPose {
-    /// Returns world-space delta transforms mapping rest humanoid coordinates onto each posed slot.
-    pub fn slot_deltas(&self) -> [Affine3x4; 6] {
-        let rest = Self::default();
-        let delta = |posed: Affine3x4, base: Affine3x4| -> Affine3x4 {
-            base.invert()
-                .map_or(Affine3x4::IDENTITY, |inv| posed.mul(&inv))
-        };
+    /// Returns the world transform of every slot's model part.
+    pub fn slots(&self) -> [Affine3x4; 6] {
         [
-            delta(self.head, rest.head),
-            delta(self.torso, rest.torso),
-            delta(self.right_arm, rest.right_arm),
-            delta(self.left_arm, rest.left_arm),
-            delta(self.right_leg, rest.right_leg),
-            delta(self.left_leg, rest.left_leg),
+            self.head,
+            self.torso,
+            self.right_arm,
+            self.left_arm,
+            self.right_leg,
+            self.left_leg,
         ]
     }
+
+    /// Returns world-space delta transforms mapping rest humanoid coordinates onto each posed slot.
+    pub fn slot_deltas(&self) -> [Affine3x4; 6] {
+        let mut deltas = self.slots();
+        for (delta, local) in deltas.iter_mut().zip(parts_from_geometry()) {
+            *delta = delta.mul(&local);
+        }
+        deltas
+    }
+}
+
+/// Pivots of the standing model parts in pixels, in the order of [`HumanoidSlot`].
+const REST_PIVOTS: [[f64; 3]; 6] = [
+    [0.0, 0.0, 0.0],
+    [0.0, 0.0, 0.0],
+    [-5.0, 2.0, 0.0],
+    [5.0, 2.0, 0.0],
+    [-1.9, 12.0, 0.0],
+    [1.9, 12.0, 0.0],
+];
+
+/// Maps rest humanoid coordinates (y up, one block is 16 pixels) into each slot's model part.
+fn parts_from_geometry() -> [Affine3x4; 6] {
+    let model = Affine3x4::translation(0.0, 1.5, 0.0).mul(&Affine3x4::scale(-1.0, -1.0, 1.0));
+    REST_PIVOTS.map(|[x, y, z]| {
+        Affine3x4::translation(
+            -x / PIXELS_PER_BLOCK,
+            -y / PIXELS_PER_BLOCK,
+            -z / PIXELS_PER_BLOCK,
+        )
+        .mul(&model)
+    })
+}
+
+/// Maps model parts (y down) into the world of a player whose feet stand at the origin.
+fn world_from_model() -> Affine3x4 {
+    Affine3x4::scale(-PLAYER_MODEL_SCALE, -PLAYER_MODEL_SCALE, PLAYER_MODEL_SCALE)
+        .mul(&Affine3x4::translation(0.0, -MODEL_LIFT, 0.0))
 }
 
 /// Evaluates a seated or standing vehicle passenger pose, optionally driven by a PlayerAnimator clip.
@@ -519,13 +807,13 @@ pub fn evaluate_passenger_pose(
                 right_leg: offset.mul(&base.right_leg),
                 left_leg: offset.mul(&base.left_leg),
                 right_hand_item_mount: offset.mul(&base.right_hand_item_mount),
+                bends: base.bends,
             };
         }
         return base;
     }
 
-    let world_from_mp =
-        Affine3x4::scale(-1.0, -1.0, 1.0).mul(&Affine3x4::translation(0.0, -1.5, 0.0));
+    let world_from_mp = world_from_model();
     let (body_offset, r_arm_rot, l_arm_rot, r_leg_rot, l_leg_rot) = match stance {
         PassengerStance::Sit => (
             Affine3x4::translation(0.0, -10.0 / PIXELS_PER_BLOCK, 0.0),
@@ -562,6 +850,7 @@ pub fn evaluate_passenger_pose(
         right_leg: root_mp.mul(&right_leg_mp),
         left_leg: root_mp.mul(&left_leg_mp),
         right_hand_item_mount,
+        bends: LimbBends::default(),
     }
 }
 
@@ -574,8 +863,7 @@ pub fn evaluate_item_holding_pose(
     if primary.is_some() {
         return evaluate_player_pose(primary, lower_fallback, time_s);
     }
-    let world_from_mp =
-        Affine3x4::scale(-1.0, -1.0, 1.0).mul(&Affine3x4::translation(0.0, -1.5, 0.0));
+    let world_from_mp = world_from_model();
     let head_mp = static_part_mp([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]);
     let torso_mp = static_part_mp([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]);
     let right_arm_mp = static_part_mp([-5.0, 2.0, 0.0], [-22.0, 0.0, 0.0]);
@@ -594,6 +882,7 @@ pub fn evaluate_item_holding_pose(
         right_leg: world_from_mp.mul(&right_leg_mp),
         left_leg: world_from_mp.mul(&left_leg_mp),
         right_hand_item_mount,
+        bends: LimbBends::default(),
     }
 }
 
@@ -666,65 +955,54 @@ impl VanillaStance {
     }
 }
 
-/// Blended bone transform sample for a single PlayerAnimator body part.
-#[derive(Debug, Clone, Copy)]
+/// What the animation layers say about one PlayerAnimator part; an absent channel is left to the
+/// layer below and, under all of them, to the vanilla pose.
+#[derive(Debug, Clone, Copy, Default)]
 pub struct PlayerBoneSample {
-    pub pos_px: [f64; 3],
-    pub rot_deg: [f64; 3],
-    pub scale: [f64; 3],
-    pub active: bool,
+    pub pos_px: Option<[f64; 3]>,
+    pub rot_deg: Option<[f64; 3]>,
+    pub scale: Option<[f64; 3]>,
+    pub bend_deg: Option<f64>,
 }
 
-impl Default for PlayerBoneSample {
-    fn default() -> Self {
+impl PlayerBoneSample {
+    /// This sample with the channels it lacks taken from the layer below.
+    pub fn over(&self, below: &Self) -> Self {
         Self {
-            pos_px: [0.0, 0.0, 0.0],
-            rot_deg: [0.0, 0.0, 0.0],
-            scale: [1.0, 1.0, 1.0],
-            active: false,
+            pos_px: self.pos_px.or(below.pos_px),
+            rot_deg: self.rot_deg.or(below.rot_deg),
+            scale: self.scale.or(below.scale),
+            bend_deg: self.bend_deg.or(below.bend_deg),
         }
     }
 }
 
-/// Blended 7-bone sample set produced by layered PlayerAnimator evaluation.
+/// Samples of all PlayerAnimator parts, in the order of [`PLAYER_PARTS`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PlayerAnimFrame {
-    pub body: PlayerBoneSample,
-    pub head: PlayerBoneSample,
-    pub torso: PlayerBoneSample,
-    pub right_arm: PlayerBoneSample,
-    pub left_arm: PlayerBoneSample,
-    pub right_leg: PlayerBoneSample,
-    pub left_leg: PlayerBoneSample,
+    pub parts: [PlayerBoneSample; PLAYER_PARTS.len()],
 }
 
 impl PlayerAnimFrame {
-    /// Returns the sample for a canonical PlayerAnimator bone name.
-    pub fn get(&self, bone: &str) -> Option<&PlayerBoneSample> {
-        match bone {
-            "body" => Some(&self.body),
-            "head" => Some(&self.head),
-            "torso" => Some(&self.torso),
-            "rightArm" => Some(&self.right_arm),
-            "leftArm" => Some(&self.left_arm),
-            "rightLeg" => Some(&self.right_leg),
-            "leftLeg" => Some(&self.left_leg),
-            _ => None,
+    /// Samples `clip` at `time_s`.
+    pub fn of(clip: &PlayerClip, time_s: f64) -> Self {
+        let t = sample_player_clip_time(clip, time_s);
+        Self {
+            parts: PLAYER_PARTS.map(|part| {
+                clip.bones
+                    .get(part)
+                    .map_or_else(PlayerBoneSample::default, |anim| anim.sample(t))
+            }),
         }
     }
 
-    /// Returns a mutable reference to the sample for a canonical PlayerAnimator bone name.
-    pub fn get_mut(&mut self, bone: &str) -> Option<&mut PlayerBoneSample> {
-        match bone {
-            "body" => Some(&mut self.body),
-            "head" => Some(&mut self.head),
-            "torso" => Some(&mut self.torso),
-            "rightArm" => Some(&mut self.right_arm),
-            "leftArm" => Some(&mut self.left_arm),
-            "rightLeg" => Some(&mut self.right_leg),
-            "leftLeg" => Some(&mut self.left_leg),
-            _ => None,
+    /// Lays this frame over the frame of a lower layer.
+    pub fn over(&self, below: &Self) -> Self {
+        let mut out = *self;
+        for (part, under) in out.parts.iter_mut().zip(&below.parts) {
+            *part = part.over(under);
         }
+        out
     }
 }
 
@@ -749,32 +1027,11 @@ pub fn evaluate_player_pose_with_stance(
     lower_fallback: Option<&PlayerClip>,
     time_s: f64,
 ) -> PlayerPose {
-    let mut frame = PlayerAnimFrame::default();
-    for bone in [
-        "body", "head", "torso", "rightArm", "leftArm", "rightLeg", "leftLeg",
-    ] {
-        if let Some((anim, clip)) = bone_anim_for(bone, primary, lower_fallback) {
-            let t = sample_player_clip_time(clip, time_s);
-            let s = PlayerBoneSample {
-                pos_px: anim
-                    .position
-                    .as_ref()
-                    .map_or([0.0, 0.0, 0.0], |ch| ch.sample(t, [0.0, 0.0, 0.0])),
-                rot_deg: anim
-                    .rotation
-                    .as_ref()
-                    .map_or([0.0, 0.0, 0.0], |ch| ch.sample(t, [0.0, 0.0, 0.0])),
-                scale: anim
-                    .scale
-                    .as_ref()
-                    .map_or([1.0, 1.0, 1.0], |ch| ch.sample(t, [1.0, 1.0, 1.0])),
-                active: true,
-            };
-            if let Some(dst) = frame.get_mut(bone) {
-                *dst = s;
-            }
-        }
-    }
+    let sampled = |clip: Option<&PlayerClip>| {
+        clip.map(|c| PlayerAnimFrame::of(c, time_s))
+            .unwrap_or_default()
+    };
+    let frame = sampled(primary).over(&sampled(lower_fallback));
     evaluate_player_pose_from_frame(stance, &frame)
 }
 
@@ -783,66 +1040,92 @@ pub fn evaluate_player_pose_from_frame(
     stance: VanillaStance,
     frame: &PlayerAnimFrame,
 ) -> PlayerPose {
-    let vanilla_root = vanilla_stance_root(stance);
-    let body_mat = eval_body_root_sample(&frame.body);
-    let world_from_mp =
-        Affine3x4::scale(-1.0, -1.0, 1.0).mul(&Affine3x4::translation(0.0, -1.5, 0.0));
-    let root_mp = vanilla_root.mul(&body_mat).mul(&world_from_mp);
-
-    let (
-        head_def_piv,
-        head_def_rot,
-        torso_def_piv,
-        torso_def_rot,
-        rarm_def_piv,
-        rarm_def_rot,
-        larm_def_piv,
-        larm_def_rot,
-        rleg_def_piv,
-        rleg_def_rot,
-        lleg_def_piv,
-        lleg_def_rot,
-    ) = vanilla_stance_part_defaults(stance);
-
-    let head_mp = eval_part_sample([0.0, 0.0, 0.0], head_def_piv, head_def_rot, &frame.head);
-    let torso_mp = eval_part_sample([0.0, 0.0, 0.0], torso_def_piv, torso_def_rot, &frame.torso);
-    let right_arm_mp = eval_part_sample(
-        [-5.0, 2.0, 0.0],
-        rarm_def_piv,
-        rarm_def_rot,
-        &frame.right_arm,
-    );
-    let left_arm_mp =
-        eval_part_sample([5.0, 2.0, 0.0], larm_def_piv, larm_def_rot, &frame.left_arm);
-    let right_leg_mp = eval_part_sample(
-        [-1.9, 12.0, 0.0],
-        rleg_def_piv,
-        rleg_def_rot,
-        &frame.right_leg,
-    );
-    let left_leg_mp = eval_part_sample(
-        [1.9, 12.0, 0.0],
-        lleg_def_piv,
-        lleg_def_rot,
-        &frame.left_leg,
-    );
-
-    let hand_item = right_hand_item_offset();
-    let right_arm = root_mp.mul(&right_arm_mp);
-    let right_hand_item_mount = right_arm.mul(&hand_item);
-
-    PlayerPose {
-        head: root_mp.mul(&head_mp),
-        torso: root_mp.mul(&torso_mp),
+    let [
+        body,
+        head,
+        torso,
         right_arm,
-        left_arm: root_mp.mul(&left_arm_mp),
-        right_leg: root_mp.mul(&right_leg_mp),
-        left_leg: root_mp.mul(&left_leg_mp),
-        right_hand_item_mount,
+        left_arm,
+        right_leg,
+        left_leg,
+        item,
+    ] = &frame.parts;
+    let vanilla = vanilla_stance_parts(stance);
+    let samples = [head, torso, right_arm, left_arm, right_leg, left_leg];
+    let parts = std::array::from_fn(|i| {
+        let (pivot, turn) = vanilla[i];
+        let sample = samples[i];
+        PosedPart {
+            pivot_px: sample.pos_px.map_or(pivot, |[x, y, z]| {
+                let [px, py, pz] = REST_PIVOTS[i];
+                [px + x, py - y, pz + z]
+            }),
+            turn: sample.rot_deg.unwrap_or(turn).map(f64::to_radians),
+            scale: sample.scale.unwrap_or([1.0; 3]),
+            bend: sample.bend_deg.unwrap_or(0.0).to_radians(),
+        }
+    });
+    pose_from_parts(
+        &vanilla_stance_root(stance).mul(&eval_body_root_sample(body)),
+        &parts,
+        &PosedPart {
+            pivot_px: item.pos_px.map_or([0.0; 3], |[x, y, z]| [x, -y, z]),
+            turn: item.rot_deg.unwrap_or([0.0; 3]).map(f64::to_radians),
+            scale: item.scale.unwrap_or([1.0; 3]),
+            bend: 0.0,
+        },
+    )
+}
+
+/// One model part as the game poses it: pivot in pixels (y down), `Rz·Ry·Rx` turn in radians.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PosedPart {
+    pub pivot_px: [f64; 3],
+    pub turn: [f64; 3],
+    pub scale: [f64; 3],
+    pub bend: f64,
+}
+
+impl PosedPart {
+    fn matrix(&self) -> Affine3x4 {
+        let [x, y, z] = self.pivot_px.map(|v| v / PIXELS_PER_BLOCK);
+        let [rx, ry, rz] = self.turn;
+        Affine3x4::translation(x, y, z)
+            .mul(&Affine3x4::from_axis_angle(0.0, 0.0, 1.0, rz))
+            .mul(&Affine3x4::from_axis_angle(0.0, 1.0, 0.0, ry))
+            .mul(&Affine3x4::from_axis_angle(1.0, 0.0, 0.0, rx))
+            .mul(&Affine3x4::scale(
+                self.scale[0],
+                self.scale[1],
+                self.scale[2],
+            ))
     }
 }
 
-fn vanilla_stance_root(stance: VanillaStance) -> Affine3x4 {
+/// Places six model parts, in the order of [`HumanoidSlot`], and the held item under `root`.
+pub fn pose_from_parts(root: &Affine3x4, parts: &[PosedPart; 6], item: &PosedPart) -> PlayerPose {
+    let model = root.mul(&world_from_model());
+    let [head, torso, right_arm, left_arm, right_leg, left_leg] =
+        parts.map(|part| model.mul(&part.matrix()));
+    PlayerPose {
+        head,
+        torso,
+        right_arm,
+        left_arm,
+        right_leg,
+        left_leg,
+        right_hand_item_mount: right_arm.mul(&right_hand_item_offset()).mul(&item.matrix()),
+        bends: LimbBends {
+            right_arm: parts[2].bend,
+            left_arm: parts[3].bend,
+            right_leg: parts[4].bend,
+            left_leg: parts[5].bend,
+        },
+    }
+}
+
+/// Moves a whole player into a vanilla stance.
+pub fn vanilla_stance_root(stance: VanillaStance) -> Affine3x4 {
     match stance {
         VanillaStance::Standing => Affine3x4::IDENTITY,
         VanillaStance::Crouching => Affine3x4::translation(0.0, -0.125, 0.0),
@@ -852,120 +1135,51 @@ fn vanilla_stance_root(stance: VanillaStance) -> Affine3x4 {
     }
 }
 
-#[allow(clippy::type_complexity)]
-fn vanilla_stance_part_defaults(
-    stance: VanillaStance,
-) -> (
-    [f64; 3],
-    [f64; 3],
-    [f64; 3],
-    [f64; 3],
-    [f64; 3],
-    [f64; 3],
-    [f64; 3],
-    [f64; 3],
-    [f64; 3],
-    [f64; 3],
-    [f64; 3],
-    [f64; 3],
-) {
+/// Pivots in pixels and turns in degrees of the vanilla parts, in the order of [`HumanoidSlot`].
+fn vanilla_stance_parts(stance: VanillaStance) -> [([f64; 3], [f64; 3]); 6] {
+    const STILL: [f64; 3] = [0.0, 0.0, 0.0];
     match stance {
-        VanillaStance::Crouching => (
-            [0.0, 4.2, 0.0],
-            [0.0, 0.0, 0.0],
-            [0.0, 3.2, 0.0],
-            [28.6479, 0.0, 0.0],
-            [-5.0, 5.2, 0.0],
-            [22.9183, 0.0, 0.0],
-            [5.0, 5.2, 0.0],
-            [22.9183, 0.0, 0.0],
-            [-1.9, 12.2, 4.0],
-            [0.0, 0.0, 0.0],
-            [1.9, 12.2, 4.0],
-            [0.0, 0.0, 0.0],
-        ),
-        VanillaStance::Riding => (
-            [0.0, 0.0, 0.0],
-            [0.0, 0.0, 0.0],
-            [0.0, 0.0, 0.0],
-            [0.0, 0.0, 0.0],
-            [-5.0, 2.0, 0.0],
-            [-36.0, 0.0, 0.0],
-            [5.0, 2.0, 0.0],
-            [-36.0, 0.0, 0.0],
-            [-1.9, 12.0, 0.0],
-            [-81.0, 18.0, 4.5],
-            [1.9, 12.0, 0.0],
-            [-81.0, -18.0, -4.5],
-        ),
-        VanillaStance::Standing | VanillaStance::Prone => (
-            [0.0, 0.0, 0.0],
-            [0.0, 0.0, 0.0],
-            [0.0, 0.0, 0.0],
-            [0.0, 0.0, 0.0],
-            [-5.0, 2.0, 0.0],
-            [0.0, 0.0, 0.0],
-            [5.0, 2.0, 0.0],
-            [0.0, 0.0, 0.0],
-            [-1.9, 12.0, 0.0],
-            [0.0, 0.0, 0.0],
-            [1.9, 12.0, 0.0],
-            [0.0, 0.0, 0.0],
-        ),
+        VanillaStance::Crouching => [
+            ([0.0, 4.2, 0.0], STILL),
+            ([0.0, 3.2, 0.0], [28.6479, 0.0, 0.0]),
+            ([-5.0, 5.2, 0.0], [22.9183, 0.0, 0.0]),
+            ([5.0, 5.2, 0.0], [22.9183, 0.0, 0.0]),
+            ([-1.9, 12.2, 4.0], STILL),
+            ([1.9, 12.2, 4.0], STILL),
+        ],
+        VanillaStance::Riding => [
+            (REST_PIVOTS[0], STILL),
+            (REST_PIVOTS[1], STILL),
+            (REST_PIVOTS[2], [-36.0, 0.0, 0.0]),
+            (REST_PIVOTS[3], [-36.0, 0.0, 0.0]),
+            (REST_PIVOTS[4], [-81.0, 18.0, 4.5]),
+            (REST_PIVOTS[5], [-81.0, -18.0, -4.5]),
+        ],
+        VanillaStance::Standing | VanillaStance::Prone => REST_PIVOTS.map(|pivot| (pivot, STILL)),
     }
 }
 
 fn eval_body_root_sample(sample: &PlayerBoneSample) -> Affine3x4 {
-    if !sample.active {
-        return Affine3x4::IDENTITY;
-    }
-    let pos = sample.pos_px;
-    let rot = sample.rot_deg;
-    let scale = sample.scale;
-
-    Affine3x4::scale(scale[0], scale[1], scale[2])
-        .mul(&Affine3x4::translation(
-            -pos[0] / PIXELS_PER_BLOCK,
-            pos[1] / PIXELS_PER_BLOCK + 0.7,
-            pos[2] / PIXELS_PER_BLOCK,
-        ))
-        .mul(&bedrock_euler(rot[0], rot[1], rot[2]))
-        .mul(&Affine3x4::translation(0.0, -0.7, 0.0))
+    let [x, y, z] = sample.pos_px.unwrap_or([0.0; 3]);
+    let [rx, ry, rz] = sample.rot_deg.unwrap_or([0.0; 3]).map(f64::to_radians);
+    let scale = sample.scale.unwrap_or([1.0; 3]);
+    Affine3x4::scale(scale[0], scale[1], scale[2]).mul(&body_root(
+        [
+            -x / PIXELS_PER_BLOCK,
+            y / PIXELS_PER_BLOCK,
+            z / PIXELS_PER_BLOCK,
+        ],
+        [-rx, -ry, rz],
+    ))
 }
 
-fn eval_part_sample(
-    animated_base_pivot_px: [f64; 3],
-    unanimated_pivot_px: [f64; 3],
-    unanimated_rot_deg: [f64; 3],
-    sample: &PlayerBoneSample,
-) -> Affine3x4 {
-    let (px, py, pz, rot_deg, scale) = if sample.active {
-        (
-            (animated_base_pivot_px[0] + sample.pos_px[0]) / PIXELS_PER_BLOCK,
-            (animated_base_pivot_px[1] - sample.pos_px[1]) / PIXELS_PER_BLOCK,
-            (animated_base_pivot_px[2] + sample.pos_px[2]) / PIXELS_PER_BLOCK,
-            sample.rot_deg,
-            sample.scale,
-        )
-    } else {
-        (
-            unanimated_pivot_px[0] / PIXELS_PER_BLOCK,
-            unanimated_pivot_px[1] / PIXELS_PER_BLOCK,
-            unanimated_pivot_px[2] / PIXELS_PER_BLOCK,
-            unanimated_rot_deg,
-            [1.0, 1.0, 1.0],
-        )
-    };
-
-    let rx = Affine3x4::from_axis_angle(1.0, 0.0, 0.0, rot_deg[0].to_radians());
-    let ry = Affine3x4::from_axis_angle(0.0, 1.0, 0.0, rot_deg[1].to_radians());
-    let rz = Affine3x4::from_axis_angle(0.0, 0.0, 1.0, rot_deg[2].to_radians());
-
-    Affine3x4::translation(px, py, pz)
-        .mul(&rz)
-        .mul(&ry)
-        .mul(&rx)
-        .mul(&Affine3x4::scale(scale[0], scale[1], scale[2]))
+/// Turns a whole player about the hips and moves them; blocks and radians.
+pub fn body_root(moved: [f64; 3], turn: [f64; 3]) -> Affine3x4 {
+    Affine3x4::translation(moved[0], moved[1] + 0.7, moved[2])
+        .mul(&Affine3x4::from_axis_angle(0.0, 0.0, 1.0, turn[2]))
+        .mul(&Affine3x4::from_axis_angle(0.0, 1.0, 0.0, turn[1]))
+        .mul(&Affine3x4::from_axis_angle(1.0, 0.0, 0.0, turn[0]))
+        .mul(&Affine3x4::translation(0.0, -0.7, 0.0))
 }
 
 /// Samples a PlayerAnimator clip timestamp, wrapping when looped and clamping otherwise.
@@ -977,24 +1191,6 @@ pub fn sample_player_clip_time(clip: &PlayerClip, time_s: f64) -> f64 {
     } else {
         time_s.clamp(0.0, clip.length)
     }
-}
-
-fn bone_anim_for<'a>(
-    bone_name: &str,
-    primary: Option<&'a PlayerClip>,
-    lower_fallback: Option<&'a PlayerClip>,
-) -> Option<(&'a PlayerBoneAnim, &'a PlayerClip)> {
-    if let Some(clip) = primary
-        && let Some(anim) = clip.bones.get(bone_name)
-    {
-        return Some((anim, clip));
-    }
-    if let Some(clip) = lower_fallback
-        && let Some(anim) = clip.bones.get(bone_name)
-    {
-        return Some((anim, clip));
-    }
-    None
 }
 
 pub struct PlayerRig {
@@ -1688,7 +1884,8 @@ fn parse_player_channel(val: &Value) -> Option<PlayerChannel> {
         if !time.is_finite() {
             continue;
         }
-        if let Some(kf) = parse_player_keyframe(time, kf_val) {
+        let on_tick = (time * TICKS_PER_SECOND).floor() / TICKS_PER_SECOND;
+        if let Some(kf) = parse_player_keyframe(on_tick, kf_val) {
             keyframes.push(kf);
         }
     }

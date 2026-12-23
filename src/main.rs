@@ -10,6 +10,7 @@ use mc_render::assets::{AssetPack, decode_png};
 use mc_render::bedrock::{
     BedrockAnimationSet, BedrockModel, BedrockPoseOverrides, is_default_additive_clip,
 };
+use mc_render::person::{People, PersonScene};
 use mc_render::player::{
     PlayerAnimationSet, VanillaStance, Wearable, load_armor_texture, load_player_skin,
     parse_hex_tint,
@@ -75,6 +76,7 @@ fn main() -> ExitCode {
         Some("preview-weapon") => run_preview_weapon(&args[1..], "preview-weapon"),
         Some("preview-entity") => run_preview_weapon(&args[1..], "preview-entity"),
         Some("preview-character") => run_preview_character(&args[1..]),
+        Some("preview-person") => run_preview_person(&args[1..]),
         Some("preview-item") => run_preview_item(&args[1..]),
         _ => run_worker(&args),
     }
@@ -1243,7 +1245,10 @@ fn run_preview_weapon(args: &[String], subcmd: &str) -> ExitCode {
         match set.clips.get(bname) {
             Some(c) => Some(c),
             None => {
-                eprintln!("mc-render {subcmd}: base clip {bname:?} not found");
+                eprintln!(
+                    "mc-render {subcmd}: base clip {bname:?} not found; the file has: {}",
+                    known_names(set.clips.keys())
+                );
                 return ExitCode::FAILURE;
             }
         }
@@ -1259,7 +1264,10 @@ fn run_preview_weapon(args: &[String], subcmd: &str) -> ExitCode {
         match set.clips.get(cname) {
             Some(c) => Some(c),
             None => {
-                eprintln!("mc-render {subcmd}: clip {cname:?} not found");
+                eprintln!(
+                    "mc-render {subcmd}: clip {cname:?} not found; the file has: {}",
+                    known_names(set.clips.keys())
+                );
                 return ExitCode::FAILURE;
             }
         }
@@ -1397,6 +1405,7 @@ fn run_preview_weapon(args: &[String], subcmd: &str) -> ExitCode {
         gun_state,
         stance: stance_override,
         scenario: scenario.clone(),
+        duration: duration_override,
     };
 
     let assembly = WeaponAssembly {
@@ -1498,9 +1507,8 @@ fn run_preview_weapon(args: &[String], subcmd: &str) -> ExitCode {
         let w = width.unwrap_or(default_w);
         let h = height.unwrap_or(default_h);
         let aa = ssaa.unwrap_or(1);
-        let tt_secs = turntable.or(duration_override);
         match render_weapon_video_with_config(
-            &assembly, &cfg, tt_secs, wview, w, h, target_fps, aa, bg, &out,
+            &assembly, &cfg, turntable, wview, w, h, target_fps, aa, bg, &out,
         ) {
             Ok(metrics) => {
                 if bench {
@@ -1538,7 +1546,7 @@ fn run_preview_weapon(args: &[String], subcmd: &str) -> ExitCode {
         let t = time_s.unwrap_or(0.0);
         let player_assets = cfg.build_player_assets();
         let bounds = assembly.framing_bounds_at_config(&cfg, &player_assets, t);
-        let tp_bounds = if matches!(wview, WeaponView::ThirdPerson | WeaponView::Fp3p) {
+        let tp_bounds = if cfg.shows_person(wview) {
             assembly.thirdperson_bounds(&cfg, &player_assets.rig, cfg.effective_duration())
         } else {
             bounds
@@ -2085,7 +2093,6 @@ fn run_preview_item(args: &[String]) -> ExitCode {
 
     if is_video {
         let target_fps = fps.unwrap_or(30);
-        let dur = duration.unwrap_or(3.0);
         let default_w = if resolved_view == ItemView::Fp3p {
             1280
         } else {
@@ -2103,7 +2110,8 @@ fn run_preview_item(args: &[String]) -> ExitCode {
             &mesh,
             &cfg,
             resolved_view,
-            dur,
+            turntable_flag,
+            duration,
             w,
             h,
             target_fps,
@@ -2181,6 +2189,51 @@ fn run_preview_item(args: &[String]) -> ExitCode {
     }
 }
 
+fn run_preview_person(args: &[String]) -> ExitCode {
+    let mut scene_path: Option<PathBuf> = None;
+    let mut assets_path: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+    for pair in args.chunks(2) {
+        match pair {
+            [key, value] if key == "--scene" => scene_path = Some(PathBuf::from(value)),
+            [key, value] if key == "--assets" => assets_path = Some(PathBuf::from(value)),
+            [key, value] if key == "--out" => out_path = Some(PathBuf::from(value)),
+            [key, ..] => {
+                eprintln!("mc-render preview-person: invalid or incomplete flag {key:?}");
+                return ExitCode::from(2);
+            }
+            [] => {}
+        }
+    }
+    let (Some(scene_path), Some(out)) = (scene_path, out_path) else {
+        eprintln!("mc-render preview-person: --scene <people.json> and --out <path> are required");
+        return ExitCode::from(2);
+    };
+    let video = is_video_output_path(&out);
+    let result = std::fs::read(&scene_path)
+        .map_err(|err| format!("read {}: {err}", scene_path.display()))
+        .and_then(|bytes| PersonScene::parse(&bytes))
+        .and_then(|scene| {
+            let people = People::load(&scene, resolve_assets_path(assets_path).as_deref())?;
+            if video {
+                people.write_video(&out)
+            } else {
+                people.write_image(&out)
+            }
+        });
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("mc-render preview-person: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn known_names<'a>(names: impl Iterator<Item = &'a String>) -> String {
+    names.map(String::as_str).collect::<Vec<_>>().join(", ")
+}
+
 fn print_bench(metrics: &BenchMetrics) {
     if let Ok(json) = serde_json::to_string(metrics) {
         println!("{json}");
@@ -2219,12 +2272,13 @@ fn print_usage() {
                [--view sheet|front|back|side|left|right|front-3/4|rear-3/4|turntable|yaw,pitch]\n\
                [--turntable [sec]] [--fps <24..60>] [--duration <sec>] [--floor|--no-floor] [--transparent]\n\
                [--width <W> --height <H> --ssaa <1|2>]\n\
+           mc-render preview-person --scene <people.json> --out <out.png|webp|mp4|webm|raw> [--assets <zip>]\n\
            mc-render preview-item --item <ns:id|model.json> --out <out.png|webp|mp4|webm|raw>\n\
                [--assets <zip>] [--assets-dir <dir>]... [--tint <#rrggbb>]\n\
                [--skin <skin.png>] [--slim] [--hide-skin-outer] [--keep-skin-outer]\n\
                [--armor-layer1 <tex.png>] [--armor-layer2 <tex.png>] [--armor-tint <#rrggbb>]\n\
                [--wearable <geo.json>=<tex.png>]... [--player-anim <file>] [--player-clip <name>]\n\
-               [--view sheet|gui|firstperson|thirdperson|fp+3p|ground|fixed|head|yaw,pitch]\n\
+               [--view sheet|gui|firstperson|thirdperson|left|right|front|back|fp+3p|ground|fixed|head|yaw,pitch]\n\
                [--turntable [sec]] [--fps <24..60>] [--duration <sec>] [--transparent] [--width <W> --height <H> --ssaa <1|2>]\n\
            mc-render preview-weapon|preview-entity --geo <model.geo.json> --texture <tex.png> --out <out.png|webp|mp4|webm|raw|->\n\
                [--geo-name <id>] [--attach <bone>=<geo>:<tex>[:scale=1.0]]... [--anim <file.animation.json>]\n\
