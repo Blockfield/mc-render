@@ -3,7 +3,7 @@ use rayon::prelude::*;
 
 use super::Pixel;
 
-type Rgb = [f32; 3];
+pub type Rgb = [f32; 3];
 
 const KERNEL: [f32; 3] = [0.375, 0.25, 0.0625];
 /// Passes of the filter; each doubles its reach.
@@ -31,16 +31,7 @@ fn scaled(v: [f32; 4], by: f32) -> Rgb {
 }
 
 /// 8-bit RGB rows of a frame `width` pixels wide; `stops` brightens or darkens it.
-pub fn develop(pixels: &[Pixel], width: usize, stops: f32) -> Vec<u8> {
-    let samples = pixels.first().map_or(1.0, |p| p.exact[3]);
-    let mut light: Vec<Rgb> = if samples >= CLEAN_SAMPLES {
-        pixels
-            .iter()
-            .map(|p| scaled(p.exact, 1.0 / samples))
-            .collect()
-    } else {
-        filtered(pixels, width, samples)
-    };
+pub fn develop(mut light: Vec<Rgb>, width: usize, stops: f32) -> Vec<u8> {
     add_glow(&mut light, width);
     let exposure = EXPOSURE * stops.exp2();
     light
@@ -50,21 +41,29 @@ pub fn develop(pixels: &[Pixel], width: usize, stops: f32) -> Vec<u8> {
 }
 
 /// An edge-stopping à-trous blur of the scattered light alone, so that textures stay sharp.
-fn filtered(pixels: &[Pixel], width: usize, samples: f32) -> Vec<Rgb> {
+pub fn filtered(pixels: &[Pixel], width: usize) -> Vec<Rgb> {
+    let whole: f32 = pixels.par_iter().map(|p| p.exact[3]).sum();
+    let samples = whole / pixels.len() as f32;
+    if samples >= CLEAN_SAMPLES {
+        return pixels
+            .par_iter()
+            .map(|p| scaled(p.exact, 1.0 / p.exact[3]))
+            .collect();
+    }
     let guides: Vec<Guide> = pixels
         .iter()
         .map(|p| {
             let length = p.normal[..3].iter().map(|v| v * v).sum::<f32>().sqrt();
             Guide {
                 normal: scaled(p.normal, 1.0 / length.max(1e-6)),
-                distance: p.lit[3] / samples,
+                distance: p.lit[3] / p.exact[3],
                 met: p.albedo[3] > 0.0,
             }
         })
         .collect();
     let mut light: Vec<Rgb> = pixels
         .iter()
-        .map(|p| scaled(p.lit, 1.0 / samples))
+        .map(|p| scaled(p.lit, 1.0 / p.exact[3]))
         .collect();
     let height = pixels.len() / width;
     let spread = 3.0 / samples.sqrt();
@@ -119,7 +118,7 @@ fn filtered(pixels: &[Pixel], width: usize, samples: f32) -> Vec<Rgb> {
     pixels
         .iter()
         .zip(light)
-        .map(|(p, lit)| std::array::from_fn(|i| (p.plain[i] + lit[i] * p.albedo[i]) / samples))
+        .map(|(p, lit)| std::array::from_fn(|i| (p.plain[i] + lit[i] * p.albedo[i]) / p.exact[3]))
         .collect()
 }
 
@@ -242,7 +241,7 @@ mod tests {
                 }
             })
             .collect();
-        let out = filtered(&pixels, width, 1.0);
+        let out = filtered(&pixels, width);
         let middle = &out[8 * width..9 * width];
         assert!(
             middle[..16].iter().all(|c| (c[0] - 1.0).abs() < 0.15),

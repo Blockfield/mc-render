@@ -18,7 +18,13 @@ pub struct Shot {
     /// Terrain farther from the camera than this many blocks is left out.
     #[serde(default = "default_radius")]
     pub radius: f64,
+    /// Size of the picture, and where a still is taken from.
     pub camera: Camera,
+    /// Where the camera flies; without it the camera stands.
+    #[serde(default)]
+    pub flight: Vec<Key>,
+    #[serde(default = "default_fps")]
+    pub fps: f64,
     #[serde(default)]
     pub light: Light,
     #[serde(default)]
@@ -57,6 +63,29 @@ impl Default for Light {
     }
 }
 
+/// A place on the way of the camera; between two of them it moves smoothly.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Key {
+    pub second: f64,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub yaw: f64,
+    pub pitch: f64,
+    pub fov: f64,
+}
+
+impl Key {
+    fn numbers(&self) -> [f64; 6] {
+        [self.x, self.y, self.z, self.yaw, self.pitch, self.fov]
+    }
+}
+
+fn default_fps() -> f64 {
+    60.0
+}
+
 fn default_radius() -> f64 {
     160.0
 }
@@ -84,7 +113,56 @@ impl Shot {
         let mut shot: Self =
             serde_json::from_slice(bytes).map_err(|e| format!("invalid shot: {e}"))?;
         shot.camera = shot.camera.normalized();
+        if !shot.flight.is_sorted_by(|a, b| a.second < b.second) {
+            return Err("invalid shot: flight goes back in time".to_owned());
+        }
         Ok(shot)
+    }
+
+    /// The camera of a frame: a cubic curve through the keys of the flight.
+    pub fn camera_at(&self, frame: usize) -> Camera {
+        let keys = &self.flight;
+        let (Some(first), Some(last)) = (keys.first(), keys.last()) else {
+            return self.camera;
+        };
+        let now = (frame as f64 / self.fps).clamp(first.second, last.second);
+        let next = keys
+            .partition_point(|k| k.second <= now)
+            .min(keys.len() - 1);
+        let from = next.saturating_sub(1);
+        let slope = |at: usize, i: usize| {
+            let (a, b) = (
+                &keys[at.saturating_sub(1)],
+                &keys[(at + 1).min(keys.len() - 1)],
+            );
+            if at == 0 || at + 1 == keys.len() {
+                return 0.0;
+            }
+            (b.numbers()[i] - a.numbers()[i]) / (b.second - a.second)
+        };
+        let span = keys[next].second - keys[from].second;
+        let t = if span > 0.0 {
+            (now - keys[from].second) / span
+        } else {
+            0.0
+        };
+        let [x, y, z, yaw, pitch, fov] = std::array::from_fn(|i| {
+            let (a, b) = (keys[from].numbers()[i], keys[next].numbers()[i]);
+            let (t2, t3) = (t * t, t * t * t);
+            a * (2.0 * t3 - 3.0 * t2 + 1.0)
+                + b * (3.0 * t2 - 2.0 * t3)
+                + slope(from, i) * span * (t3 - 2.0 * t2 + t)
+                + slope(next, i) * span * (t3 - t2)
+        });
+        Camera {
+            x,
+            y,
+            z,
+            yaw,
+            pitch,
+            fov,
+            ..self.camera
+        }
     }
 }
 
@@ -92,7 +170,7 @@ impl Stage {
     pub fn load(shot: &Shot, assets: Option<&Path>) -> Result<Self, String> {
         let pack = assets.map(AssetPack::open).transpose()?;
         let world = load_world(&shot.world, pack.as_ref())?;
-        let eye = shot.camera;
+        let eye = shot.camera_at(0);
         let origin = [eye.x, eye.y, eye.z].map(f64::floor);
         let mut terrain = Mesh::default();
         let mut images = Textures::default();
@@ -182,5 +260,25 @@ fn add_clouds(pattern: &CloudPattern, origin: [f64; 3], into: &mut Mesh, images:
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_flight_passes_through_its_keys_and_stops_at_the_last() {
+        let shot = Shot::parse(
+            br#"{"world": "w", "fps": 10, "camera": {"x": 0, "y": 0, "z": 0}, "flight": [
+                {"second": 0, "x": 0, "y": 5, "z": 0, "yaw": 0, "pitch": 0, "fov": 60},
+                {"second": 1, "x": 4, "y": 5, "z": 0, "yaw": 90, "pitch": 0, "fov": 60},
+                {"second": 3, "x": 6, "y": 5, "z": 0, "yaw": 90, "pitch": 0, "fov": 40}]}"#,
+        )
+        .unwrap();
+        let x = |frame| shot.camera_at(frame).x;
+        assert_eq!([x(0), x(10), x(30), x(99)], [0.0, 4.0, 6.0, 6.0]);
+        assert!((0..30).all(|f| x(f) < x(f + 1)));
+        assert_eq!(shot.camera_at(30).fov, 40.0);
     }
 }

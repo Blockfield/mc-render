@@ -158,6 +158,17 @@ mc-render-gpu --shot shot.json --assets render-assets.zip --out still.png --draf
 
 `sun` is the yaw it is seen at and its height in degrees. `person` is a tile of a `preview-person` scene, and `--frame` picks its pose. `--draft` takes 8 samples per pixel, the default is 256, and `--samples` sets any other number.
 
+`--frames 0..300 --out <folder>` draws a clip and leaves out frames that are already there, so an interrupted one goes on where it stopped. `flight` moves the camera smoothly through keys; `fps` is 60 by default:
+
+```json
+"flight": [
+  { "second": 0, "x": 60.5, "y": 72.6, "z": 1.5, "yaw": 82, "pitch": 2, "fov": 60 },
+  { "second": 5, "x": 48, "y": 74, "z": 6, "yaw": 120, "pitch": 8, "fov": 50 }
+]
+```
+
+`--denoiser <libOpenImageDenoise.so>` cleans noise with [Open Image Denoise](https://www.openimagedenoise.org) 2 instead of the filter built in, which keeps more detail.
+
 Not drawn yet: the second magazine of a reload, tints of display entities, and light from invisible `minecraft:light` blocks.
 
 ## License

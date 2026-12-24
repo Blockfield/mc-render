@@ -476,6 +476,7 @@ dependencies = [
  "base64",
  "bytemuck",
  "flate2",
+ "libloading",
  "mimalloc",
  "png",
  "pollster",

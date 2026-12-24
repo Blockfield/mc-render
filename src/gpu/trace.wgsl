@@ -19,6 +19,8 @@ struct Params {
     floor: f32,
     // The first row of pixels of this pass.
     row: u32,
+    // Differs from frame to frame, so that noise does not stick to the glass.
+    frame: u32,
 }
 
 struct Surface {
@@ -53,6 +55,7 @@ struct Pixel {
 @group(0) @binding(5) var<storage, read> lamps: array<Lamp>;
 @group(0) @binding(6) var<storage, read> bases: array<u32>;
 @group(0) @binding(7) var<storage, read_write> pixels: array<Pixel>;
+@group(0) @binding(8) var<storage, read> moving: array<Surface>;
 
 const GLOWS = 1u;
 const GLASS = 2u;
@@ -67,8 +70,15 @@ const LEAF_THROUGH = 0.35;
 const HAZE_HEIGHT = 24.0;
 const HAZE_REACH = 260.0;
 const CANDIDATES = 8u;
+// Width of the bell a pixel gathers light with.
+const PIXEL_BLUR = 0.4;
+// Dimmer lamp light than this is looked at only now and then, and counts for more.
+const DIM = 0.15;
+// Bounces that always go on; later ones go on the likelier the more light they carry.
+const SURE_BOUNCES = 1u;
 
 var<private> state: u32;
+var<private> own: u32;
 
 fn random() -> f32 {
     state = state * 747796405u + 2891336453u;
@@ -76,12 +86,50 @@ fn random() -> f32 {
     return f32(((word >> 22u) ^ word) >> 8u) / 16777216.0;
 }
 
-fn seed(pixel: vec2u) {
-    var v = vec3u(pixel, params.sample) * 1664525u + 1013904223u;
+fn mixed(parts: vec3u) -> u32 {
+    var v = parts * 1664525u + 1013904223u;
     v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
     v ^= v >> vec3u(16u);
     v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
-    state = v.x ^ v.z;
+    return v.x ^ v.z;
+}
+
+fn seed(pixel: vec2u) {
+    own = mixed(vec3u(pixel, params.frame));
+    state = mixed(vec3u(own, params.sample, 1u));
+}
+
+// Hashed Owen scrambling (Burley 2020): shuffles the points but keeps them evenly spread.
+fn scrambled(value: u32, by: u32) -> u32 {
+    var x = reverseBits(value) + by;
+    x ^= x * 0x6c50b47cu;
+    x ^= x * 0xb82f1e52u;
+    x ^= x * 0xc7afe638u;
+    x ^= x * 0x8d22f6e6u;
+    return reverseBits(x);
+}
+
+// Two numbers that the samples of one pixel share out evenly; `choice` tells decisions apart.
+fn spread(choice: u32) -> vec2f {
+    let key = mixed(vec3u(own, choice, 7u));
+    var index = scrambled(params.sample, key);
+    let first = reverseBits(index);
+    var second = 0u;
+    for (var v = 0x80000000u; index != 0u; index >>= 1u) {
+        if (index & 1u) != 0u { second ^= v; }
+        v ^= v >> 1u;
+    }
+    let both = vec2u(scrambled(first, key * 3u + 1u), scrambled(second, key * 5u + 2u));
+    return vec2f(both >> vec2u(8u)) / 16777216.0;
+}
+
+const EVEN_BOUNCES = 3u;
+const CHOICES = 2u;
+
+// The same for the choices of one bounce; far bounces matter too little for it.
+fn draw(bounce: u32, choice: u32) -> vec2f {
+    if bounce < EVEN_BOUNCES { return spread(2u + bounce * CHOICES + choice); }
+    return vec2f(random(), random());
 }
 
 fn basis(n: vec3f) -> mat3x3f {
@@ -91,16 +139,16 @@ fn basis(n: vec3f) -> mat3x3f {
     return mat3x3f(vec3f(1.0 + s * n.x * n.x * a, s * b, -s * n.x), vec3f(b, s + n.y * n.y * a, -n.y), n);
 }
 
-fn cosine(n: vec3f) -> vec3f {
-    let r = sqrt(random());
-    let a = 2.0 * PI * random();
+fn cosine(n: vec3f, u: vec2f) -> vec3f {
+    let r = sqrt(u.x);
+    let a = 2.0 * PI * u.y;
     return normalize(basis(n) * vec3f(r * cos(a), r * sin(a), sqrt(max(0.0, 1.0 - r * r))));
 }
 
-fn toward_sun() -> vec3f {
-    let c = mix(1.0, params.sun.w, random());
+fn toward_sun(u: vec2f) -> vec3f {
+    let c = mix(1.0, params.sun.w, u.x);
     let r = sqrt(max(0.0, 1.0 - c * c));
-    let a = 2.0 * PI * random();
+    let a = 2.0 * PI * u.y;
     return basis(params.sun.xyz) * vec3f(r * cos(a), r * sin(a), c);
 }
 
@@ -108,6 +156,13 @@ fn decode(c: vec3f) -> vec3f { return pow(c, vec3f(2.2)); }
 
 fn index_of(custom: u32, geometry: u32, primitive: u32) -> u32 {
     return bases[custom * 2u + geometry] + primitive;
+}
+
+// Surfaces of the frame are numbered after those that stay.
+fn surface_at(i: u32) -> Surface {
+    let still = arrayLength(&surfaces);
+    if i < still { return surfaces[i]; }
+    return moving[i - still];
 }
 
 fn texel(s: Surface, bary: vec2f) -> vec4f {
@@ -128,7 +183,7 @@ struct Hit {
 
 // How much of a ray a texel stops: glass by chance, so that many rays make it see-through.
 fn stops(surface: u32, bary: vec2f, shadow: bool) -> bool {
-    let s = surfaces[surface];
+    let s = surface_at(surface);
     if (s.flags & WATER) != 0u { return !shadow || random() < 0.35; }
     let alpha = texel(s, bary).a;
     if (s.flags & GLASS) != 0u { return random() < alpha; }
@@ -166,7 +221,7 @@ fn sky(dir: vec3f, disc: bool) -> vec3f {
 }
 
 // Light of one lamp picked among a few, the brighter and nearer the likelier.
-fn lamp_light(p: vec3f, n: vec3f) -> vec3f {
+fn lamp_light(p: vec3f, n: vec3f, through: vec3f) -> vec3f {
     if params.lamps == 0u { return vec3f(0.0); }
     var total = 0.0;
     var picked = 0u;
@@ -185,10 +240,13 @@ fn lamp_light(p: vec3f, n: vec3f) -> vec3f {
     let to = spot - p;
     let d = length(to);
     let dir = to / d;
+    let weight = total / (f32(CANDIDATES) * chosen) * f32(params.lamps);
+    let light = through * lamp.color.rgb * LAMP_POWER * max(dot(n, dir), 0.0) / max(d * d, 0.25) * weight / PI;
+    let look = min(max(light.r, max(light.g, light.b)) / DIM, 1.0);
+    if random() >= look { return vec3f(0.0); }
     // The lamp's own block does not shade it.
     if d > 1.0 && blocked(p, dir, d - 0.8) { return vec3f(0.0); }
-    let weight = total / (f32(CANDIDATES) * chosen) * f32(params.lamps);
-    return lamp.color.rgb * LAMP_POWER * max(dot(n, dir), 0.0) / max(d * d, 0.25) * weight / PI;
+    return light / look;
 }
 
 fn fresnel(cosine_in: f32, f0: f32) -> f32 {
@@ -199,7 +257,8 @@ fn fresnel(cosine_in: f32, f0: f32) -> f32 {
 fn haze(origin: vec3f, dir: vec3f, t: f32) -> vec4f {
     if params.haze <= 0.0 { return vec4f(0.0, 0.0, 0.0, 1.0); }
     let reach = min(t, HAZE_REACH);
-    let s = reach * random();
+    let u = spread(1u);
+    let s = reach * u.x;
     let p = origin + dir * s;
     let thick = params.haze * exp(-max(p.y + params.floor, 0.0) / HAZE_HEIGHT);
     let mean = params.haze * exp(-max(origin.y + params.floor + dir.y * reach * 0.5, 0.0) / HAZE_HEIGHT);
@@ -207,7 +266,7 @@ fn haze(origin: vec3f, dir: vec3f, t: f32) -> vec4f {
     let g = 0.6;
     let phase = (1.0 - g * g) / (4.0 * PI * pow(1.0 + g * g - 2.0 * g * mu, 1.5));
     var light = mix(params.horizon.rgb, params.zenith.rgb, 0.4);
-    if !blocked(p, toward_sun(), FAR) { light += params.sun_color.rgb * phase; }
+    if !blocked(p, toward_sun(vec2f(random(), u.y)), FAR) { light += params.sun_color.rgb * phase; }
     return vec4f(light * thick * reach * exp(-thick * s), exp(-mean * reach));
 }
 
@@ -215,8 +274,10 @@ fn haze(origin: vec3f, dir: vec3f, t: f32) -> vec4f {
 fn main(@builtin(global_invocation_id) place: vec3u) {
     let id = vec2u(place.x, place.y + params.row);
     if any(id >= params.size) { return; }
+    let at = id.y * params.size.x + id.x;
     seed(id);
-    let jitter = vec2f(random(), random());
+    let u = spread(0u);
+    let jitter = 0.5 + PIXEL_BLUR * sqrt(-2.0 * log(1.0 - u.x)) * vec2f(cos(2.0 * PI * u.y), sin(2.0 * PI * u.y));
     let ndc = (vec2f(id) + jitter) / vec2f(params.size) * 2.0 - 1.0;
     var origin = params.eye.xyz;
     var dir = normalize(params.forward.xyz + ndc.x * params.right.xyz - ndc.y * params.up.xyz);
@@ -242,7 +303,7 @@ fn main(@builtin(global_invocation_id) place: vec3u) {
             if seen { light += c; } else { out.plain += vec4f(c * clear, 0.0); }
             break;
         }
-        let s = surfaces[hit.surface];
+        let s = surface_at(hit.surface);
         let geometric = vec3f(s.nx, s.ny, s.nz);
         let n = select(geometric, -geometric, dot(geometric, dir) > 0.0);
         let px = texel(s, hit.bary);
@@ -269,8 +330,8 @@ fn main(@builtin(global_invocation_id) place: vec3u) {
         }
 
         if (s.flags & GLOWS) != 0u && mirror {
-            let bright = max(px.r, max(px.g, px.b));
-            let c = through * decode(px.rgb) * GLOW_POWER * s.emission * smoothstep(0.35, 0.9, bright);
+            let peak = max(px.r, max(px.g, px.b));
+            let c = through * decode(px.rgb) * GLOW_POWER * s.emission * smoothstep(0.35, 0.9, peak);
             if seen { light += c; } else { out.plain += vec4f(c * clear, 0.0); }
         }
 
@@ -284,7 +345,7 @@ fn main(@builtin(global_invocation_id) place: vec3u) {
             through *= albedo;
         }
 
-        let to_sun = toward_sun();
+        let to_sun = toward_sun(draw(bounce, 0u));
         let facing = dot(n, to_sun);
         let leaf = (s.flags & LEAF) != 0u;
         if facing > 0.0 || leaf {
@@ -300,16 +361,16 @@ fn main(@builtin(global_invocation_id) place: vec3u) {
                 light += through * c;
             }
         }
-        light += through * lamp_light(p, n);
+        light += lamp_light(p, n, through);
 
-        if bounce >= 2u {
+        if bounce >= SURE_BOUNCES {
             let keep = clamp(max(through.r, max(through.g, through.b)), 0.05, 0.95);
             if random() > keep { break; }
             through /= keep;
         }
         mirror = false;
         if s.gloss > 0.0 && random() < s.gloss * 0.25 + fresnel(-dot(dir, n), 0.04) * s.gloss {
-            let blur = cosine(n);
+            let blur = cosine(n, draw(bounce, 1u));
             dir = normalize(reflect(dir, n) + blur * 0.25);
             origin = p;
             mirror = false;
@@ -318,14 +379,13 @@ fn main(@builtin(global_invocation_id) place: vec3u) {
         origin = p;
         if leaf && random() < LEAF_THROUGH {
             origin = p - n * 0.0016;
-            dir = cosine(-n);
+            dir = cosine(-n, draw(bounce, 1u));
         } else {
-            dir = cosine(n);
+            dir = cosine(n, draw(bounce, 1u));
         }
     }
     light = min(light, vec3f(24.0));
     out.lit = vec4f(light * clear, out.lit.w);
-    let at = id.y * params.size.x + id.x;
     pixels[at].lit += out.lit;
     pixels[at].plain += out.plain;
     pixels[at].albedo += out.albedo;

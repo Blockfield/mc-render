@@ -1,22 +1,25 @@
 //! Traces light through a [`Stage`](crate::shot::Stage) on a video card with ray queries.
+mod denoise;
 mod develop;
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::{BufferInitDescriptor, DeviceExt};
 
 use crate::assets::TexImage;
-use crate::mesh::{Mesh, Triangles};
+use crate::mesh::{Mesh, Surface, Triangles};
 use crate::renderer::Camera;
 use crate::shot::Light;
 
-pub use develop::develop;
+pub use denoise::Denoiser;
+pub use develop::{Rgb, develop, filtered};
 
 /// Radius of the sun on the sky, wider than the real one for softer edges of shadows.
 const SUN_RADIUS_DEGREES: f32 = 0.8;
 /// Frames between two waits for the card, so that a long picture does not look like a hang.
-const SAMPLES_AT_ONCE: u32 = 2;
+const SAMPLES_AT_ONCE: u32 = 16;
 /// Side of a workgroup of the shader, in pixels.
 const GROUP: u32 = 8;
 /// How long one pass may hold a card that also draws the desktop.
@@ -46,6 +49,8 @@ struct Params {
     haze: f32,
     floor: f32,
     row: u32,
+    frame: u32,
+    pad: [u32; 3],
 }
 
 /// Sums over the samples of one pixel, as the shader leaves them.
@@ -82,10 +87,19 @@ impl Quality {
     };
 }
 
+/// What one frame looks from, and in what light.
+pub struct View {
+    pub camera: Camera,
+    /// The place of the world that the meshes count from.
+    pub origin: [f64; 3],
+    pub light: Light,
+    /// Each frame scatters its rays in its own way.
+    pub frame: u32,
+}
+
 /// Triangles on the card.
 struct Built {
     blas: wgpu::Blas,
-    surfaces: Vec<crate::mesh::Surface>,
     /// How many of the surfaces have no holes; the rest follow them.
     solid: u32,
 }
@@ -99,12 +113,18 @@ pub struct Gpu {
     pub name: String,
 }
 
-/// Terrain and textures that stay on the card from frame to frame.
+/// What stays on the card from frame to frame.
 pub struct Still {
     terrain: Built,
     clouds: Built,
     lamps: wgpu::Buffer,
     lamp_count: u32,
+    surfaces: wgpu::Buffer,
+    /// Numbers of the first surfaces of the clouds and of a frame.
+    after: [u32; 2],
+    images: wgpu::Buffer,
+    texels: wgpu::Buffer,
+    image_count: usize,
 }
 
 impl Gpu {
@@ -168,7 +188,7 @@ impl Gpu {
         })
     }
 
-    fn build(&self, mesh: &Mesh) -> Built {
+    fn build(&self, mesh: &Mesh) -> (Built, Vec<Surface>) {
         let nothing = Triangles {
             corners: vec![[[0.0; 3]; 3]],
             surfaces: vec![Zeroable::zeroed()],
@@ -236,11 +256,11 @@ impl Gpu {
         self.queue.submit([encoder.finish()]);
         drop(entry);
         let [solid, pierced] = parts;
-        Built {
+        let built = Built {
             blas,
             solid: solid.surfaces.len() as u32,
-            surfaces: [solid.surfaces, pierced.surfaces].concat(),
-        }
+        };
+        (built, [solid.surfaces, pierced.surfaces].concat())
     }
 
     pub fn keep(&self, terrain: &Mesh, clouds: &Mesh) -> Still {
@@ -252,56 +272,75 @@ impl Gpu {
                 [x, y, z, 0.0, r, g, b, 0.0]
             })
             .collect();
+        let (terrain, mut surfaces) = self.build(terrain);
+        let (clouds, more) = self.build(clouds);
+        let first = surfaces.len();
+        surfaces.extend(more);
+        let (images, texels) = self.textures(&[]);
         Still {
-            terrain: self.build(terrain),
-            clouds: self.build(clouds),
+            terrain,
+            clouds,
+            surfaces: self.storage("surfaces", bytemuck::cast_slice(&surfaces)),
+            after: [first as u32, surfaces.len() as u32],
+            images,
+            texels,
+            image_count: 0,
             lamps: self.storage("lamps", bytemuck::cast_slice(&lamps)),
             lamp_count: lamps.len() as u32,
         }
     }
 
+    fn textures(&self, images: &[Arc<TexImage>]) -> (wgpu::Buffer, wgpu::Buffer) {
+        let (table, texels) = pack(images);
+        (
+            self.storage("images", bytemuck::cast_slice(&table)),
+            self.storage("texels", bytemuck::cast_slice(&texels)),
+        )
+    }
+
     /// One frame: the light that reaches each pixel, summed over the samples.
     pub fn trace(
         &self,
-        still: &Still,
+        still: &mut Still,
         moving: &Mesh,
-        images: &[std::sync::Arc<TexImage>],
-        view: (Camera, [f64; 3]),
-        light: Light,
+        images: &[Arc<TexImage>],
+        view: View,
         quality: Quality,
     ) -> Result<Vec<Pixel>, String> {
-        let moving = self.build(moving);
+        if still.image_count != images.len() {
+            (still.images, still.texels) = self.textures(images);
+            still.image_count = images.len();
+        }
+        let (moving, surfaces) = self.build(moving);
         let mut world = self.device.create_tlas(&wgpu::CreateTlasDescriptor {
             label: None,
             max_instances: 3,
             flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
             update_mode: wgpu::AccelerationStructureUpdateMode::Build,
         });
+        let [clouds_first, moving_first] = still.after;
         let parts = [
-            (&still.terrain, SHADES),
-            (&moving, SHADES),
-            (&still.clouds, SEEN_ONLY),
+            (&still.terrain, SHADES, 0),
+            (&still.clouds, SEEN_ONLY, clouds_first),
+            (&moving, SHADES, moving_first),
         ];
         let mut bases = Vec::new();
-        let mut surfaces = Vec::new();
-        for (i, (built, mask)) in parts.into_iter().enumerate() {
+        for (i, (built, mask, first)) in parts.into_iter().enumerate() {
             let mut instance = wgpu::TlasInstance::from_blas_untransformed(&built.blas);
             instance.custom_data = i as u32;
             instance.mask = mask;
             world[i] = Some(instance);
-            let first = surfaces.len() as u32;
             bases.extend([first, first + built.solid]);
-            surfaces.extend_from_slice(&built.surfaces);
         }
         let mut encoder = self.device.create_command_encoder(&Default::default());
         encoder.build_acceleration_structures([], [&world]);
         self.queue.submit([encoder.finish()]);
 
-        let (table, texels) = pack(images);
-        let (camera, origin) = view;
-        let mut params = params(camera, origin, light);
+        let camera = view.camera;
+        let mut params = params(camera, view.origin, view.light);
         params.bounces = quality.bounces;
         params.lamps = still.lamp_count;
+        params.frame = view.frame;
 
         let count = u64::from(camera.width) * u64::from(camera.height);
         let bytes = count * size_of::<Pixel>() as u64;
@@ -317,21 +356,18 @@ impl Gpu {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let stored = [
-            self.storage("surfaces", bytemuck::cast_slice(&surfaces)),
-            self.storage("images", bytemuck::cast_slice(&table)),
-            self.storage("texels", bytemuck::cast_slice(&texels)),
-        ];
+        let surfaces = self.storage("moving", bytemuck::cast_slice(&surfaces));
         let bases = self.storage("bases", bytemuck::cast_slice(&bases));
         let bound = [
             uniform.as_entire_binding(),
             world.as_binding(),
-            stored[0].as_entire_binding(),
-            stored[1].as_entire_binding(),
-            stored[2].as_entire_binding(),
+            still.surfaces.as_entire_binding(),
+            still.images.as_entire_binding(),
+            still.texels.as_entire_binding(),
             still.lamps.as_entire_binding(),
             bases.as_entire_binding(),
             pixels.as_entire_binding(),
+            surfaces.as_entire_binding(),
         ];
         let entries: Vec<_> = (0..)
             .zip(bound)
@@ -419,7 +455,7 @@ impl Gpu {
 }
 
 /// All textures one after another, and where each of them starts.
-fn pack(images: &[std::sync::Arc<TexImage>]) -> (Vec<[u32; 4]>, Vec<[u8; 4]>) {
+fn pack(images: &[Arc<TexImage>]) -> (Vec<[u32; 4]>, Vec<[u8; 4]>) {
     let mut table = Vec::with_capacity(images.len());
     let mut texels = Vec::new();
     for image in images {
@@ -466,5 +502,7 @@ fn params(camera: Camera, origin: [f64; 3], light: Light) -> Params {
         haze: light.haze,
         floor: eye[1] as f32 + HAZE_DEPTH,
         row: 0,
+        frame: 0,
+        pad: [0; 3],
     }
 }
