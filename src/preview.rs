@@ -2765,33 +2765,23 @@ impl MeshRenderer {
         if scratch.pose.additional_magazine_active
             && let Some(&add_idx) = assembly.model.bone_index.get("additional_magazine")
             && scratch.pose.visible.get(add_idx).copied().unwrap_or(false)
-            && let Some(&mag_idx) = assembly.model.bone_index.get("magazine")
-            && scratch.pose.visible.get(mag_idx).copied().unwrap_or(false)
-            && let Some(mag_inv) = scratch.pose.world_mats[mag_idx].invert()
         {
-            let clone_xform = root.mul(&scratch.pose.world_mats[add_idx]).mul(&mag_inv);
-            let mut in_mag = vec![false; assembly.model.bones.len()];
-            in_mag[mag_idx] = true;
+            let second = root.mul(&scratch.pose.world_mats[add_idx]);
             for (bone_idx, bone) in assembly.model.bones.iter().enumerate() {
-                if bone_idx != mag_idx {
-                    in_mag[bone_idx] = bone
-                        .parent
-                        .and_then(|p| in_mag.get(p).copied())
-                        .unwrap_or(false);
-                }
-                if !in_mag[bone_idx]
-                    || !scratch.pose.visible[bone_idx]
-                    || scratch
-                        .pose
-                        .skip_self_quads
-                        .get(bone_idx)
-                        .copied()
-                        .unwrap_or(false)
+                let Some(within) = scratch.pose.in_magazine.get(bone_idx).copied().flatten() else {
+                    continue;
+                };
+                if scratch
+                    .pose
+                    .skip_self_quads
+                    .get(bone_idx)
+                    .copied()
+                    .unwrap_or(false)
                     || bone.quads.is_empty()
                 {
                     continue;
                 }
-                let mat = clone_xform.mul(&scratch.pose.world_mats[bone_idx]);
+                let mat = second.mul(&within);
                 let emissive = emissive_mask.get(bone_idx).copied().unwrap_or(false);
                 Self::rasterize_bone_quads_ex(
                     &bone.quads,

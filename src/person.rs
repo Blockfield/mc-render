@@ -270,6 +270,9 @@ impl Posed {
                 if changes {
                     bones.visible[i] = moved.shown;
                 }
+                if !moved.shown {
+                    bones.in_magazine[i] = None;
+                }
             }
         }
     }
@@ -287,6 +290,7 @@ impl Posed {
             .mul(&inverse(&parent_matrix(model, rest, index)));
         let mut alone = rest.clone();
         alone.visible.fill(false);
+        alone.in_magazine.fill(None);
         for i in carried_by(model, index) {
             alone.visible[i] = true;
         }
