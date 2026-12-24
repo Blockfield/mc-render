@@ -2671,6 +2671,36 @@ fn synthetic_player_anim() -> &'static str {
 }
 
 #[test]
+fn the_second_magazine_is_whole_while_a_clip_shrinks_the_first() {
+    let model = BedrockModel::parse(synthetic_tacz_gun_geo().as_bytes(), None).unwrap();
+    let anims = BedrockAnimationSet::parse(
+        br#"{
+        "format_version": "1.8.0",
+        "animations": {"swap": {"animation_length": 1.0, "bones": {
+            "magazine": {"scale": [0, 0, 0]},
+            "additional_magazine": {"position": [1, 0, 0]}
+        }}}
+    }"#,
+    )
+    .unwrap();
+    let mut pose = BedrockPose::default();
+    model.evaluate_pose(anims.clips.get("swap"), 0.5, &mut pose);
+    GunState {
+        ammo: 5,
+        ..GunState::default()
+    }
+    .apply_visibility(&model, &BedrockPoseOverrides::default(), &mut pose);
+
+    let held = |name: &str| pose.in_magazine[model.bone_index[name]];
+    assert!(!pose.visible[model.bone_index["mag_standard"]]);
+    assert!(pose.visible[model.bone_index["additional_magazine"]]);
+    assert!(held("mag_standard").is_some());
+    assert!(held("bullet_in_mag").is_some());
+    assert!(held("mag_extended_1").is_none());
+    assert!(held("gun").is_none());
+}
+
+#[test]
 fn tacz_gun_state_visibility_and_placeholder_skip() {
     let model = BedrockModel::parse(synthetic_tacz_gun_geo().as_bytes(), None).unwrap();
     let anims = BedrockAnimationSet::parse(synthetic_tacz_gun_anim().as_bytes()).unwrap();

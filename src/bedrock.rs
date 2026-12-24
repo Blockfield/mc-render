@@ -65,6 +65,22 @@ pub struct BedrockPose {
     pub visible: Vec<bool>,
     pub skip_self_quads: Vec<bool>,
     pub additional_magazine_active: bool,
+    /// Where `magazine` and what it holds are within it. The game draws them once more in
+    /// `additional_magazine`, whatever a clip does to `magazine` itself.
+    pub in_magazine: Vec<Option<Affine3x4>>,
+}
+
+/// Where a bone is within `magazine`, given where its parents are and its own transform.
+fn within_magazine(
+    bone: &BedrockBone,
+    placed: &[Option<Affine3x4>],
+    local: &Affine3x4,
+) -> Option<Affine3x4> {
+    if bone.name == "magazine" {
+        return Some(Affine3x4::IDENTITY);
+    }
+    let parent = placed[bone.parent?]?;
+    Some(parent.mul(local))
 }
 
 /// Pre-blended local transform delta for a single Bedrock bone.
@@ -472,6 +488,7 @@ impl BedrockModel {
         out.visible.resize(self.bones.len(), true);
         out.skip_self_quads.resize(self.bones.len(), false);
         out.skip_self_quads.fill(false);
+        out.in_magazine.resize(self.bones.len(), None);
         out.additional_magazine_active = samples.contains_key("additional_magazine");
 
         let active_overrides = overrides.filter(|ov| !ov.is_empty());
@@ -551,6 +568,10 @@ impl BedrockModel {
                 out.world_mats[i] = local;
                 out.visible[i] = !ov_hidden && (force_show || scale_visible);
             }
+            out.in_magazine[i] = (!ov_hidden)
+                .then(|| within_magazine(bone, &out.in_magazine, &local))
+                .flatten()
+                .filter(|_| force_show || scale_visible || bone.name == "magazine");
         }
     }
 
@@ -570,6 +591,7 @@ impl BedrockModel {
         out.visible.resize(self.bones.len(), true);
         out.skip_self_quads.resize(self.bones.len(), false);
         out.skip_self_quads.fill(false);
+        out.in_magazine.resize(self.bones.len(), None);
         out.additional_magazine_active = base_clip
             .is_some_and(|c| c.bones.contains_key("additional_magazine"))
             || overlay_clip.is_some_and(|c| c.bones.contains_key("additional_magazine"));
@@ -693,6 +715,10 @@ impl BedrockModel {
                 out.world_mats[i] = local;
                 out.visible[i] = !ov_hidden && (force_show || scale_visible);
             }
+            out.in_magazine[i] = (!ov_hidden)
+                .then(|| within_magazine(bone, &out.in_magazine, &local))
+                .flatten()
+                .filter(|_| force_show || scale_visible || bone.name == "magazine");
         }
     }
 
