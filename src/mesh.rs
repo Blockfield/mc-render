@@ -12,6 +12,8 @@ pub const GLASS: u32 = 2;
 pub const WATER: u32 = 4;
 /// Light that falls on one side of a leaf also shows on the other.
 pub const LEAF: u32 = 8;
+/// A small cloud: light scatters in it both ways, and `gloss` says how dense it is.
+pub const PUFF: u32 = 16;
 
 /// Holes and overlays lie this far in front of the face they share a plane with.
 const OVERLAY_LIFT: f32 = 0.000_6;
@@ -88,7 +90,7 @@ impl Mesh {
         }
         let normal = normal.map(|v| v / length);
         let (texture, image) = texture;
-        let pierced = image.has_transparent || finish.flags & (GLASS | WATER) != 0;
+        let pierced = image.has_transparent || finish.flags & (GLASS | WATER | PUFF) != 0;
         let (into, lift) = if pierced {
             (&mut self.pierced, OVERLAY_LIFT)
         } else {

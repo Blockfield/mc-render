@@ -50,7 +50,8 @@ struct Params {
     floor: f32,
     row: u32,
     frame: u32,
-    pad: [u32; 3],
+    flashes: u32,
+    pad: [u32; 2],
 }
 
 /// Sums over the samples of one pixel, as the shader leaves them.
@@ -117,8 +118,7 @@ pub struct Gpu {
 pub struct Still {
     terrain: Built,
     clouds: Built,
-    lamps: wgpu::Buffer,
-    lamp_count: u32,
+    lamps: Vec<[f32; 8]>,
     surfaces: wgpu::Buffer,
     /// Numbers of the first surfaces of the clouds and of a frame.
     after: [u32; 2],
@@ -264,14 +264,7 @@ impl Gpu {
     }
 
     pub fn keep(&self, terrain: &Mesh, clouds: &Mesh) -> Still {
-        let lamps: Vec<[f32; 8]> = terrain
-            .lamps
-            .iter()
-            .map(|lamp| {
-                let ([x, y, z], [r, g, b]) = (lamp.center, lamp.color);
-                [x, y, z, 0.0, r, g, b, 0.0]
-            })
-            .collect();
+        let lamps = lamps(terrain);
         let (terrain, mut surfaces) = self.build(terrain);
         let (clouds, more) = self.build(clouds);
         let first = surfaces.len();
@@ -285,8 +278,7 @@ impl Gpu {
             images,
             texels,
             image_count: 0,
-            lamps: self.storage("lamps", bytemuck::cast_slice(&lamps)),
-            lamp_count: lamps.len() as u32,
+            lamps,
         }
     }
 
@@ -311,6 +303,9 @@ impl Gpu {
             (still.images, still.texels) = self.textures(images);
             still.image_count = images.len();
         }
+        let mut lamps = lamps(moving);
+        let flashes = lamps.len();
+        lamps.extend(&still.lamps);
         let (moving, surfaces) = self.build(moving);
         let mut world = self.device.create_tlas(&wgpu::CreateTlasDescriptor {
             label: None,
@@ -339,7 +334,8 @@ impl Gpu {
         let camera = view.camera;
         let mut params = params(camera, view.origin, view.light);
         params.bounces = quality.bounces;
-        params.lamps = still.lamp_count;
+        params.lamps = lamps.len() as u32;
+        params.flashes = flashes as u32;
         params.frame = view.frame;
 
         let count = u64::from(camera.width) * u64::from(camera.height);
@@ -357,6 +353,7 @@ impl Gpu {
             mapped_at_creation: false,
         });
         let surfaces = self.storage("moving", bytemuck::cast_slice(&surfaces));
+        let lamps = self.storage("lamps", bytemuck::cast_slice(&lamps));
         let bases = self.storage("bases", bytemuck::cast_slice(&bases));
         let bound = [
             uniform.as_entire_binding(),
@@ -364,7 +361,7 @@ impl Gpu {
             still.surfaces.as_entire_binding(),
             still.images.as_entire_binding(),
             still.texels.as_entire_binding(),
-            still.lamps.as_entire_binding(),
+            lamps.as_entire_binding(),
             bases.as_entire_binding(),
             pixels.as_entire_binding(),
             surfaces.as_entire_binding(),
@@ -454,6 +451,16 @@ impl Gpu {
     }
 }
 
+fn lamps(mesh: &Mesh) -> Vec<[f32; 8]> {
+    mesh.lamps
+        .iter()
+        .map(|lamp| {
+            let ([x, y, z], [r, g, b]) = (lamp.center, lamp.color);
+            [x, y, z, 0.0, r, g, b, 0.0]
+        })
+        .collect()
+}
+
 /// All textures one after another, and where each of them starts.
 fn pack(images: &[Arc<TexImage>]) -> (Vec<[u32; 4]>, Vec<[u8; 4]>) {
     let mut table = Vec::with_capacity(images.len());
@@ -503,6 +510,7 @@ fn params(camera: Camera, origin: [f64; 3], light: Light) -> Params {
         floor: eye[1] as f32 + HAZE_DEPTH,
         row: 0,
         frame: 0,
-        pad: [0; 3],
+        flashes: 0,
+        pad: [0; 2],
     }
 }

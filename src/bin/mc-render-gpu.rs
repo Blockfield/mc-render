@@ -141,8 +141,8 @@ fn draw(shot: &Path, out: &Path, options: &Options) -> Result<(), String> {
                 light: shot.light,
                 frame: frame as u32,
             };
-            let people = stage.people(&shot, frame);
-            let pixels = gpu.trace(&mut still, &people, &stage.images.list, view, quality)?;
+            let moving = stage.moving(&shot, frame);
+            let pixels = gpu.trace(&mut still, &moving, &stage.images.list, view, quality)?;
             if send_traced.send((file, pixels)).is_err() {
                 break;
             }

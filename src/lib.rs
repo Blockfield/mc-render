@@ -5,6 +5,8 @@ mod block_entity;
 pub mod cloth;
 mod decor;
 pub mod depth;
+#[cfg(feature = "gpu")]
+pub mod effects;
 pub mod flicker;
 #[cfg(feature = "gpu")]
 pub mod gpu;

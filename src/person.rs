@@ -710,50 +710,75 @@ impl Cast {
     ) {
         let (assets, held, poses) = &self.people[index];
         let posed = &poses[frame % poses.len()];
-        let mut put = |quads: &[BedrockQuad], world: &Affine3x4, image: &Arc<TexImage>, finish| {
-            let id = images.id(image);
+        let mut put = |quads: &[BedrockQuad], world: &Affine3x4, image: &Arc<TexImage>| {
             let world = place.mul(world);
-            for quad in quads {
-                add_quad(quad, &world, (id, image), finish, into);
-            }
+            add_quads(quads, &world, image, Finish::default(), into, images);
         };
-        let dull = Finish::default();
         for (quads, world) in assets.visible_skin(&posed.player) {
-            put(quads, &world, &assets.skin, dull);
+            put(quads, &world, &assets.skin);
         }
         for worn in &assets.wearables {
             for (quads, world) in worn.posed_quads(&posed.player) {
-                put(&quads, &world, &worn.texture, dull);
+                put(&quads, &world, &worn.texture);
             }
         }
-        let Some(held) = held.as_deref() else {
-            return;
-        };
-        for (root, bones) in held.placed(posed) {
-            match held {
-                HeldModel::Gun(gun, _) => {
+        if let Some(held) = held {
+            held.add(&held.placed(posed), place, into, images);
+        }
+    }
+}
+
+#[cfg(feature = "gpu")]
+impl HeldModel {
+    /// Adds the model as `placed`, all of it moved by `place`.
+    pub(crate) fn add(
+        &self,
+        placed: &[Placed],
+        place: &Affine3x4,
+        into: &mut Mesh,
+        images: &mut Textures,
+    ) {
+        for (root, bones) in placed {
+            let root = place.mul(root);
+            match self {
+                Self::Gun(gun, _) => {
                     let steel = Finish {
                         gloss: GUN_GLOSS,
-                        ..dull
+                        ..Finish::default()
                     };
-                    for (i, bone) in shown_bones(&gun.model, &bones) {
+                    for (i, bone) in shown_bones(&gun.model, bones) {
                         let world = root.mul(&bones.world_mats[i]);
-                        put(&bone.quads, &world, &gun.texture, steel);
+                        add_quads(&bone.quads, &world, &gun.texture, steel, into, images);
                     }
                 }
-                HeldModel::Item(item) => {
+                Self::Item(item) => {
                     for batch in &item.batches {
                         let finish = Finish {
                             tint: batch.tint.map(|v| v.powf(2.2)),
                             flags: if batch.emissive { GLOWS } else { 0 },
                             emission: if batch.emissive { 0.5 } else { 0.0 },
-                            ..dull
+                            ..Finish::default()
                         };
-                        put(&batch.quads, &root, &batch.texture, finish);
+                        add_quads(&batch.quads, &root, &batch.texture, finish, into, images);
                     }
                 }
             }
         }
+    }
+}
+
+#[cfg(feature = "gpu")]
+fn add_quads(
+    quads: &[BedrockQuad],
+    world: &Affine3x4,
+    image: &Arc<TexImage>,
+    finish: Finish,
+    into: &mut Mesh,
+    images: &mut Textures,
+) {
+    let id = images.id(image);
+    for quad in quads {
+        add_quad(quad, world, (id, image), finish, into);
     }
 }
 

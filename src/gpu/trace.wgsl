@@ -21,6 +21,8 @@ struct Params {
     row: u32,
     // Differs from frame to frame, so that noise does not stick to the glass.
     frame: u32,
+    // Lights of this frame alone; they come before the lamps of the world.
+    flashes: u32,
 }
 
 struct Surface {
@@ -61,12 +63,15 @@ const GLOWS = 1u;
 const GLASS = 2u;
 const WATER = 4u;
 const LEAF = 8u;
+const PUFF = 16u;
 const PI = 3.14159265;
 const FAR = 2000.0;
 const LAMP_RADIUS = 0.35;
 const LAMP_POWER = 5.0;
 const GLOW_POWER = 5.0;
 const LEAF_THROUGH = 0.35;
+// How much more of the light goes on through a puff than turns back.
+const PUFF_FORWARD = 0.45;
 const HAZE_HEIGHT = 24.0;
 const HAZE_REACH = 260.0;
 const CANDIDATES = 8u;
@@ -187,6 +192,8 @@ fn stops(surface: u32, bary: vec2f, shadow: bool) -> bool {
     if (s.flags & WATER) != 0u { return !shadow || random() < 0.35; }
     let alpha = texel(s, bary).a;
     if (s.flags & GLASS) != 0u { return random() < alpha; }
+    // Fire casts no shadow.
+    if (s.flags & PUFF) != 0u { return random() < alpha * s.gloss * select(1.0, 1.0 - min(s.emission, 1.0), shadow); }
     return alpha > 0.5;
 }
 
@@ -220,17 +227,22 @@ fn sky(dir: vec3f, disc: bool) -> vec3f {
     return c;
 }
 
+// How much of the light from `dir` a surface takes; a cloud takes it from everywhere.
+fn falls(n: vec3f, dir: vec3f, cloud: bool) -> f32 {
+    return select(max(dot(n, dir), 0.0), 0.5, cloud);
+}
+
 // Light of one lamp picked among a few, the brighter and nearer the likelier.
-fn lamp_light(p: vec3f, n: vec3f, through: vec3f) -> vec3f {
-    if params.lamps == 0u { return vec3f(0.0); }
+fn lamp_light(p: vec3f, n: vec3f, through: vec3f, cloud: bool, first: u32, count: u32) -> vec3f {
+    if count == 0u { return vec3f(0.0); }
     var total = 0.0;
     var picked = 0u;
     var chosen = 0.0;
     for (var i = 0u; i < CANDIDATES; i++) {
-        let k = min(u32(random() * f32(params.lamps)), params.lamps - 1u);
+        let k = first + min(u32(random() * f32(count)), count - 1u);
         let to = lamps[k].center.xyz - p;
         let d2 = max(dot(to, to), 0.25);
-        let w = max(dot(n, to / sqrt(d2)), 0.0) * dot(lamps[k].color.rgb, vec3f(0.33)) / d2;
+        let w = falls(n, to / sqrt(d2), cloud) * dot(lamps[k].color.rgb, vec3f(0.33)) / d2;
         total += w;
         if w > 0.0 && random() * total < w { picked = k; chosen = w; }
     }
@@ -240,13 +252,27 @@ fn lamp_light(p: vec3f, n: vec3f, through: vec3f) -> vec3f {
     let to = spot - p;
     let d = length(to);
     let dir = to / d;
-    let weight = total / (f32(CANDIDATES) * chosen) * f32(params.lamps);
-    let light = through * lamp.color.rgb * LAMP_POWER * max(dot(n, dir), 0.0) / max(d * d, 0.25) * weight / PI;
+    let weight = total / (f32(CANDIDATES) * chosen) * f32(count);
+    let light = through * lamp.color.rgb * LAMP_POWER * falls(n, dir, cloud) / max(d * d, 0.25) * weight / PI;
     let look = min(max(light.r, max(light.g, light.b)) / DIM, 1.0);
     if random() >= look { return vec3f(0.0); }
     // The lamp's own block does not shade it.
     if d > 1.0 && blocked(p, dir, d - 0.8) { return vec3f(0.0); }
     return light / look;
+}
+
+fn all_lamps(p: vec3f, n: vec3f, through: vec3f, cloud: bool) -> vec3f {
+    return lamp_light(p, n, through, cloud, 0u, params.flashes)
+        + lamp_light(p, n, through, cloud, params.flashes, params.lamps - params.flashes);
+}
+
+// Which way a puff sends light that came along `dir` (Henyey-Greenstein).
+fn scattered(dir: vec3f, u: vec2f) -> vec3f {
+    let g = PUFF_FORWARD;
+    let k = (1.0 - g * g) / (1.0 - g + 2.0 * g * u.x);
+    let c = (1.0 + g * g - k * k) / (2.0 * g);
+    let r = sqrt(max(0.0, 1.0 - c * c));
+    return basis(dir) * vec3f(r * cos(2.0 * PI * u.y), r * sin(2.0 * PI * u.y), c);
 }
 
 fn fresnel(cosine_in: f32, f0: f32) -> f32 {
@@ -345,6 +371,30 @@ fn main(@builtin(global_invocation_id) place: vec3u) {
             through *= albedo;
         }
 
+        if (s.flags & PUFF) != 0u {
+            let inside = origin + dir * hit.t;
+            if mirror {
+                let c = first_albedo * GLOW_POWER * s.emission;
+                if bounce == 0u { out.plain += vec4f(c * clear, 0.0); } else { light += through * c; }
+            }
+            let to_sun = toward_sun(draw(bounce, 0u));
+            if !blocked(inside, to_sun, FAR) {
+                let g = PUFF_FORWARD;
+                let bend = 1.0 + g * g - 2.0 * g * dot(dir, to_sun);
+                light += through * params.sun_color.rgb * (1.0 - g * g) / (4.0 * PI * bend * sqrt(bend));
+            }
+            light += all_lamps(inside, n, through, true);
+            let keep = clamp(max(through.r, max(through.g, through.b)), 0.05, 0.95);
+            if bounce >= SURE_BOUNCES {
+                if random() > keep { break; }
+                through /= keep;
+            }
+            mirror = false;
+            origin = inside;
+            dir = scattered(dir, draw(bounce, 1u));
+            continue;
+        }
+
         let to_sun = toward_sun(draw(bounce, 0u));
         let facing = dot(n, to_sun);
         let leaf = (s.flags & LEAF) != 0u;
@@ -361,7 +411,7 @@ fn main(@builtin(global_invocation_id) place: vec3u) {
                 light += through * c;
             }
         }
-        light += lamp_light(p, n, through);
+        light += all_lamps(p, n, through, false);
 
         if bounce >= SURE_BOUNCES {
             let keep = clamp(max(through.r, max(through.g, through.b)), 0.05, 0.95);

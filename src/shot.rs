@@ -5,9 +5,10 @@ use std::sync::Arc;
 use serde::Deserialize;
 
 use crate::assets::{AssetPack, CloudPattern, TexImage, Texel};
+use crate::effects::{Effects, Prop};
 use crate::math::Affine3x4;
 use crate::mesh::{Finish, LEAF, Mesh, Point, Textures};
-use crate::person::{Cast, PersonTile};
+use crate::person::{Cast, HeldModel, PersonTile};
 use crate::renderer::{Camera, raster};
 use crate::world::load_world;
 
@@ -29,6 +30,10 @@ pub struct Shot {
     pub light: Light,
     #[serde(default)]
     pub actors: Vec<Actor>,
+    #[serde(default)]
+    pub props: Vec<Prop>,
+    #[serde(default)]
+    pub effects: Effects,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -106,6 +111,8 @@ pub struct Stage {
     pub clouds: Mesh,
     pub images: Textures,
     cast: Cast,
+    props: Vec<HeldModel>,
+    effect_images: Vec<Arc<TexImage>>,
 }
 
 impl Shot {
@@ -186,11 +193,17 @@ impl Stage {
             clouds,
             images,
             cast: Cast::load(&tiles, assets)?,
+            props: shot
+                .props
+                .iter()
+                .map(|prop| HeldModel::load(&prop.model, assets))
+                .collect::<Result<_, _>>()?,
+            effect_images: shot.effects.load()?,
         })
     }
 
-    /// Everybody as they stand in `frame`.
-    pub fn people(&mut self, shot: &Shot, frame: usize) -> Mesh {
+    /// Everybody as they stand in `frame`, and what flies around them.
+    pub fn moving(&mut self, shot: &Shot, frame: usize) -> Mesh {
         let mut mesh = Mesh::default();
         for (index, actor) in shot.actors.iter().enumerate() {
             let [x, y, z] = std::array::from_fn(|i| actor.at[i] - self.origin[i]);
@@ -199,6 +212,16 @@ impl Stage {
                 .mul(&Affine3x4::from_axis_angle(0.0, 1.0, 0.0, turn));
             self.cast
                 .add(index, frame, &place, &mut mesh, &mut self.images);
+        }
+        for (prop, model) in shot.props.iter().zip(&self.props) {
+            if let Some(place) = prop.place(frame, self.origin) {
+                model.add(&model.at_rest(), &place, &mut mesh, &mut self.images);
+            }
+        }
+        if let Some(effects) = shot.effects.frames.get(frame) {
+            let view = shot.camera_at(frame).basis_echo().1;
+            let images = &mut self.images;
+            effects.add(&self.effect_images, self.origin, &view, &mut mesh, images);
         }
         mesh
     }
