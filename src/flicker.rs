@@ -9,7 +9,8 @@ use serde::Serialize;
 use crate::depth::{DepthMode, GameDepth, Painter};
 use crate::person::{Held, HeldModel, People, Person, Posed};
 use crate::preview::{
-    BgMode, FrameScratch, MeshRenderer, StudioCam, compose_contact_sheet_rgb, write_image_output,
+    BgMode, FrameScratch, MeshRenderer, StudioCam, StudioLights, compose_contact_sheet_rgb,
+    write_image_output,
 };
 
 /// How a player looks at a model: blocks to its nearest point and the zoom of the sight.
@@ -189,7 +190,8 @@ impl Subject for HeldModel {
     }
 
     fn draw(&self, cam: &StudioCam, scratch: &mut FrameScratch) {
-        HeldModel::draw(self, &self.at_rest(), true, cam, scratch);
+        let lights = StudioLights::for_camera(cam);
+        HeldModel::draw(self, &self.at_rest(), true, cam, &lights, scratch);
         MeshRenderer::flush_translucent(scratch);
     }
 
