@@ -167,6 +167,22 @@ mc-render-gpu --shot shot.json --assets render-assets.zip --out still.png --draf
 ]
 ```
 
+`props` are models that fly on their own, and `effects` hold what hangs in the air. Both list every frame of the clip, as do the `frames` of a person:
+
+```json
+"props": [{ "model": { "gun": { "geo": "rocket.json", "texture": "rocket.png", "scale": 1 } }, "frames": [[60, 73, 2, 262, 0, 0], null] }],
+"effects": {
+  "textures": ["smoke.png", "stone.png"],
+  "frames": [{
+    "sprites": [{ "texture": 0, "at": [60, 73, 2], "size": [0.5, 0.5], "turn": 0.3, "color": [1, 0.6, 0.2], "opacity": 0.8, "glow": 2 }],
+    "chunks": [{ "texture": 1, "at": [58, 74, 2], "size": [0.4, 0.4, 0.4], "turn": [0, 1, 0, 0.5], "piece": [0, 0, 1] }],
+    "flashes": [{ "at": [60, 73, 2], "color": [10, 6, 3] }]
+  }]
+}
+```
+
+A prop is placed by x, y, z, yaw, pitch and roll. Sprites face the camera and scatter light like small clouds; `along` lays one along a direction, as a spark. Chunks are boxes cut out of a texture, and flashes light the scene for one frame.
+
 `--denoiser <libOpenImageDenoise.so>` cleans noise with [Open Image Denoise](https://www.openimagedenoise.org) 2 instead of the filter built in, which keeps more detail.
 
 Not drawn yet: the second magazine of a reload, tints of display entities, and light from invisible `minecraft:light` blocks.
