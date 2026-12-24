@@ -6,12 +6,18 @@ pub mod cloth;
 mod decor;
 pub mod depth;
 pub mod flicker;
+#[cfg(feature = "gpu")]
+pub mod gpu;
 pub mod math;
+#[cfg(feature = "gpu")]
+pub mod mesh;
 pub mod nbt;
 pub mod person;
 pub mod player;
 pub mod preview;
 pub mod renderer;
+#[cfg(feature = "gpu")]
+pub mod shot;
 pub mod sky;
 pub mod tacz;
 pub mod text;

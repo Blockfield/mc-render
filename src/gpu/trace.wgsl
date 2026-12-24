@@ -1,0 +1,332 @@
+enable wgpu_ray_query;
+
+struct Params {
+    eye: vec4f,
+    right: vec4f,
+    up: vec4f,
+    forward: vec4f,
+    // Direction to the sun and the cosine of its angular radius.
+    sun: vec4f,
+    sun_color: vec4f,
+    zenith: vec4f,
+    horizon: vec4f,
+    size: vec2u,
+    sample: u32,
+    bounces: u32,
+    lamps: u32,
+    haze: f32,
+    // Height of the camera's origin over the haze floor.
+    floor: f32,
+    pad: u32,
+}
+
+struct Surface {
+    uv0x: f32, uv0y: f32, uv1x: f32, uv1y: f32, uv2x: f32, uv2y: f32,
+    nx: f32, ny: f32, nz: f32,
+    texture: u32,
+    tr: f32, tg: f32, tb: f32,
+    flags: u32,
+    emission: f32,
+    gloss: f32,
+}
+
+struct Image { offset: u32, width: u32, height: u32, pad: u32 }
+struct Lamp { center: vec4f, color: vec4f }
+
+struct Pixel {
+    // Light that surfaces scatter, divided by their colour, and the first distance.
+    lit: vec4f,
+    // Light that needs no filter: sky, haze and lamps seen directly.
+    plain: vec4f,
+    albedo: vec4f,
+    normal: vec4f,
+    // The finished light of the pixel, without any filter.
+    exact: vec4f,
+}
+
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var world: acceleration_structure;
+@group(0) @binding(2) var<storage, read> surfaces: array<Surface>;
+@group(0) @binding(3) var<storage, read> images: array<Image>;
+@group(0) @binding(4) var<storage, read> texels: array<u32>;
+@group(0) @binding(5) var<storage, read> lamps: array<Lamp>;
+@group(0) @binding(6) var<storage, read> bases: array<u32>;
+@group(0) @binding(7) var<storage, read_write> pixels: array<Pixel>;
+
+const GLOWS = 1u;
+const GLASS = 2u;
+const WATER = 4u;
+const LEAF = 8u;
+const PI = 3.14159265;
+const FAR = 2000.0;
+const LAMP_RADIUS = 0.35;
+const LAMP_POWER = 5.0;
+const GLOW_POWER = 5.0;
+const LEAF_THROUGH = 0.35;
+const HAZE_HEIGHT = 24.0;
+const HAZE_REACH = 260.0;
+const CANDIDATES = 8u;
+
+var<private> state: u32;
+
+fn random() -> f32 {
+    state = state * 747796405u + 2891336453u;
+    let word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return f32(((word >> 22u) ^ word) >> 8u) / 16777216.0;
+}
+
+fn seed(pixel: vec2u) {
+    var v = vec3u(pixel, params.sample) * 1664525u + 1013904223u;
+    v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+    v ^= v >> vec3u(16u);
+    v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+    state = v.x ^ v.z;
+}
+
+fn basis(n: vec3f) -> mat3x3f {
+    let s = select(-1.0, 1.0, n.z >= 0.0);
+    let a = -1.0 / (s + n.z);
+    let b = n.x * n.y * a;
+    return mat3x3f(vec3f(1.0 + s * n.x * n.x * a, s * b, -s * n.x), vec3f(b, s + n.y * n.y * a, -n.y), n);
+}
+
+fn cosine(n: vec3f) -> vec3f {
+    let r = sqrt(random());
+    let a = 2.0 * PI * random();
+    return normalize(basis(n) * vec3f(r * cos(a), r * sin(a), sqrt(max(0.0, 1.0 - r * r))));
+}
+
+fn toward_sun() -> vec3f {
+    let c = mix(1.0, params.sun.w, random());
+    let r = sqrt(max(0.0, 1.0 - c * c));
+    let a = 2.0 * PI * random();
+    return basis(params.sun.xyz) * vec3f(r * cos(a), r * sin(a), c);
+}
+
+fn decode(c: vec3f) -> vec3f { return pow(c, vec3f(2.2)); }
+
+fn index_of(custom: u32, geometry: u32, primitive: u32) -> u32 {
+    return bases[custom * 2u + geometry] + primitive;
+}
+
+fn texel(s: Surface, bary: vec2f) -> vec4f {
+    let uv = vec2f(s.uv0x, s.uv0y) * (1.0 - bary.x - bary.y)
+        + vec2f(s.uv1x, s.uv1y) * bary.x + vec2f(s.uv2x, s.uv2y) * bary.y;
+    let image = images[s.texture];
+    let size = vec2f(f32(image.width), f32(image.height));
+    let at = min(vec2u(max(uv, vec2f(0.0)) * size), vec2u(image.width - 1u, image.height - 1u));
+    return unpack4x8unorm(texels[image.offset + at.y * image.width + at.x]);
+}
+
+struct Hit {
+    found: bool,
+    t: f32,
+    surface: u32,
+    bary: vec2f,
+}
+
+// How much of a ray a texel stops: glass by chance, so that many rays make it see-through.
+fn stops(surface: u32, bary: vec2f, shadow: bool) -> bool {
+    let s = surfaces[surface];
+    if (s.flags & WATER) != 0u { return !shadow || random() < 0.35; }
+    let alpha = texel(s, bary).a;
+    if (s.flags & GLASS) != 0u { return random() < alpha; }
+    return alpha > 0.5;
+}
+
+fn trace(origin: vec3f, dir: vec3f, far: f32, shadow: bool) -> Hit {
+    var query: ray_query;
+    let flags = select(0u, 4u, shadow);
+    rayQueryInitialize(&query, world, RayDesc(flags, select(0xffu, 1u, shadow), 0.0002, far, origin, dir));
+    while rayQueryProceed(&query) {
+        let near = rayQueryGetCandidateIntersection(&query);
+        if near.kind == RAY_QUERY_INTERSECTION_TRIANGLE {
+            let surface = index_of(near.instance_custom_data, near.geometry_index, near.primitive_index);
+            if stops(surface, near.barycentrics, shadow) { rayQueryConfirmIntersection(&query); }
+        }
+    }
+    let hit = rayQueryGetCommittedIntersection(&query);
+    if hit.kind == RAY_QUERY_INTERSECTION_NONE { return Hit(false, far, 0u, vec2f(0.0)); }
+    return Hit(true, hit.t, index_of(hit.instance_custom_data, hit.geometry_index, hit.primitive_index), hit.barycentrics);
+}
+
+fn blocked(origin: vec3f, dir: vec3f, far: f32) -> bool {
+    return trace(origin, dir, far, true).found;
+}
+
+fn sky(dir: vec3f, disc: bool) -> vec3f {
+    let up = max(dir.y, 0.0);
+    var c = mix(params.horizon.rgb, params.zenith.rgb, 1.0 - exp(-3.2 * up));
+    let mu = max(dot(dir, params.sun.xyz), 0.0);
+    let warm = params.sun_color.rgb;
+    c += warm * (0.012 * pow(mu, 8.0) + 0.05 * pow(mu, 96.0)) ;
+    if disc && mu > params.sun.w { c += warm * 60.0; }
+    return c;
+}
+
+// Light of one lamp picked among a few, the brighter and nearer the likelier.
+fn lamp_light(p: vec3f, n: vec3f) -> vec3f {
+    if params.lamps == 0u { return vec3f(0.0); }
+    var total = 0.0;
+    var picked = 0u;
+    var chosen = 0.0;
+    for (var i = 0u; i < CANDIDATES; i++) {
+        let k = min(u32(random() * f32(params.lamps)), params.lamps - 1u);
+        let to = lamps[k].center.xyz - p;
+        let d2 = max(dot(to, to), 0.25);
+        let w = max(dot(n, to / sqrt(d2)), 0.0) * dot(lamps[k].color.rgb, vec3f(0.33)) / d2;
+        total += w;
+        if w > 0.0 && random() * total < w { picked = k; chosen = w; }
+    }
+    if chosen <= 0.0 { return vec3f(0.0); }
+    let lamp = lamps[picked];
+    let spot = lamp.center.xyz + LAMP_RADIUS * normalize(vec3f(random(), random(), random()) * 2.0 - 1.0);
+    let to = spot - p;
+    let d = length(to);
+    let dir = to / d;
+    // The lamp's own block does not shade it.
+    if d > 1.0 && blocked(p, dir, d - 0.8) { return vec3f(0.0); }
+    let weight = total / (f32(CANDIDATES) * chosen) * f32(params.lamps);
+    return lamp.color.rgb * LAMP_POWER * max(dot(n, dir), 0.0) / max(d * d, 0.25) * weight / PI;
+}
+
+fn fresnel(cosine_in: f32, f0: f32) -> f32 {
+    return f0 + (1.0 - f0) * pow(1.0 - clamp(cosine_in, 0.0, 1.0), 5.0);
+}
+
+// The haze between the eye and a hit: what it hides and the light it scatters to the eye.
+fn haze(origin: vec3f, dir: vec3f, t: f32) -> vec4f {
+    if params.haze <= 0.0 { return vec4f(0.0, 0.0, 0.0, 1.0); }
+    let reach = min(t, HAZE_REACH);
+    let s = reach * random();
+    let p = origin + dir * s;
+    let thick = params.haze * exp(-max(p.y + params.floor, 0.0) / HAZE_HEIGHT);
+    let mean = params.haze * exp(-max(origin.y + params.floor + dir.y * reach * 0.5, 0.0) / HAZE_HEIGHT);
+    let mu = dot(dir, params.sun.xyz);
+    let g = 0.6;
+    let phase = (1.0 - g * g) / (4.0 * PI * pow(1.0 + g * g - 2.0 * g * mu, 1.5));
+    var light = mix(params.horizon.rgb, params.zenith.rgb, 0.4);
+    if !blocked(p, toward_sun(), FAR) { light += params.sun_color.rgb * phase; }
+    return vec4f(light * thick * reach * exp(-thick * s), exp(-mean * reach));
+}
+
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+    if any(id.xy >= params.size) { return; }
+    seed(id.xy);
+    let jitter = vec2f(random(), random());
+    let ndc = (vec2f(id.xy) + jitter) / vec2f(params.size) * 2.0 - 1.0;
+    var origin = params.eye.xyz;
+    var dir = normalize(params.forward.xyz + ndc.x * params.right.xyz - ndc.y * params.up.xyz);
+
+    var out = Pixel(vec4f(0.0), vec4f(0.0), vec4f(0.0), vec4f(0.0), vec4f(0.0));
+    var light = vec3f(0.0);
+    var through = vec3f(1.0);
+    var seen = false;
+    var first_albedo = vec3f(1.0);
+    var mirror = true;
+    var clear = 1.0;
+
+    for (var bounce = 0u; bounce <= params.bounces; bounce++) {
+        let hit = trace(origin, dir, FAR, false);
+        if bounce == 0u {
+            let air = haze(origin, dir, hit.t);
+            out.plain = vec4f(air.rgb, 0.0);
+            clear = air.a;
+            out.lit.w = hit.t;
+        }
+        if !hit.found {
+            let c = through * sky(dir, mirror);
+            if seen { light += c; } else { out.plain += vec4f(c * clear, 0.0); }
+            break;
+        }
+        let s = surfaces[hit.surface];
+        let geometric = vec3f(s.nx, s.ny, s.nz);
+        let n = select(geometric, -geometric, dot(geometric, dir) > 0.0);
+        let px = texel(s, hit.bary);
+        let albedo = decode(px.rgb) * vec3f(s.tr, s.tg, s.tb);
+        let p = origin + dir * hit.t + n * 0.0008;
+
+        if (s.flags & WATER) != 0u {
+            let ripple = 0.03 * vec3f(sin(p.x * 3.1 + p.z * 1.7), 0.0, cos(p.z * 2.7 - p.x * 1.3));
+            let wave = normalize(n + ripple * abs(n.y));
+            if random() < fresnel(-dot(dir, wave), 0.02) {
+                dir = reflect(dir, wave);
+                dir.y = select(dir.y, abs(dir.y), n.y > 0.5);
+                origin = p;
+            } else {
+                through *= mix(vec3f(1.0), albedo, 0.75);
+                origin = p - n * 0.0016;
+            }
+            continue;
+        }
+        if (s.flags & GLASS) != 0u && random() < fresnel(-dot(dir, n), 0.04) {
+            dir = reflect(dir, n);
+            origin = p;
+            continue;
+        }
+
+        if (s.flags & GLOWS) != 0u && mirror {
+            let bright = max(px.r, max(px.g, px.b));
+            let c = through * decode(px.rgb) * GLOW_POWER * s.emission * smoothstep(0.35, 0.9, bright);
+            if seen { light += c; } else { out.plain += vec4f(c * clear, 0.0); }
+        }
+
+        if !seen {
+            seen = true;
+            first_albedo = max(albedo, vec3f(0.01));
+            out.albedo = vec4f(through * first_albedo, 1.0);
+            out.normal = vec4f(n, 1.0);
+            through = albedo / first_albedo;
+        } else {
+            through *= albedo;
+        }
+
+        let to_sun = toward_sun();
+        let facing = dot(n, to_sun);
+        let leaf = (s.flags & LEAF) != 0u;
+        if facing > 0.0 || leaf {
+            let side = select(-n, n, facing > 0.0);
+            let share = select(LEAF_THROUGH, 1.0, facing > 0.0);
+            if !blocked(p + select(-n * 0.0016, vec3f(0.0), facing > 0.0), to_sun, FAR) {
+                var c = params.sun_color.rgb * abs(dot(side, to_sun)) * share / PI;
+                if s.gloss > 0.0 {
+                    let h = normalize(to_sun - dir);
+                    let power = 24.0;
+                    c += params.sun_color.rgb * s.gloss * 0.35 * pow(max(dot(n, h), 0.0), power) * max(facing, 0.0);
+                }
+                light += through * c;
+            }
+        }
+        light += through * lamp_light(p, n);
+
+        if bounce >= 2u {
+            let keep = clamp(max(through.r, max(through.g, through.b)), 0.05, 0.95);
+            if random() > keep { break; }
+            through /= keep;
+        }
+        mirror = false;
+        if s.gloss > 0.0 && random() < s.gloss * 0.25 + fresnel(-dot(dir, n), 0.04) * s.gloss {
+            let blur = cosine(n);
+            dir = normalize(reflect(dir, n) + blur * 0.25);
+            origin = p;
+            mirror = false;
+            continue;
+        }
+        origin = p;
+        if leaf && random() < LEAF_THROUGH {
+            origin = p - n * 0.0016;
+            dir = cosine(-n);
+        } else {
+            dir = cosine(n);
+        }
+    }
+    light = min(light, vec3f(24.0));
+    out.lit = vec4f(light * clear, out.lit.w);
+    let at = id.y * params.size.x + id.x;
+    pixels[at].lit += out.lit;
+    pixels[at].plain += out.plain;
+    pixels[at].albedo += out.albedo;
+    pixels[at].normal += out.normal;
+    pixels[at].exact += vec4f(out.plain.rgb + out.lit.rgb * out.albedo.rgb, 1.0);
+}

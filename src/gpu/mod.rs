@@ -1,0 +1,436 @@
+//! Traces light through a [`Stage`](crate::shot::Stage) on a video card with ray queries.
+mod develop;
+
+use bytemuck::{Pod, Zeroable};
+use wgpu::util::{BufferInitDescriptor, DeviceExt};
+
+use crate::assets::TexImage;
+use crate::mesh::{Mesh, Triangles};
+use crate::renderer::Camera;
+use crate::shot::Light;
+
+pub use develop::develop;
+
+/// Radius of the sun on the sky, wider than the real one for softer edges of shadows.
+const SUN_RADIUS_DEGREES: f32 = 0.8;
+/// Frames between two waits for the card, so that a long picture does not look like a hang.
+const SAMPLES_AT_ONCE: u32 = 2;
+/// The haze is thickest this many blocks under the first camera.
+const HAZE_DEPTH: f32 = 4.0;
+
+/// Bits of things by the rays that meet them; rays to a light ask for the first one alone.
+const SHADES: u8 = 1;
+const SEEN_ONLY: u8 = 2;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct Params {
+    eye: [f32; 4],
+    right: [f32; 4],
+    up: [f32; 4],
+    forward: [f32; 4],
+    sun: [f32; 4],
+    sun_color: [f32; 4],
+    zenith: [f32; 4],
+    horizon: [f32; 4],
+    size: [u32; 2],
+    sample: u32,
+    bounces: u32,
+    lamps: u32,
+    haze: f32,
+    floor: f32,
+    pad: u32,
+}
+
+/// Sums over the samples of one pixel, as the shader leaves them.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct Pixel {
+    /// Scattered light without the colour of the surface, and the distance.
+    pub lit: [f32; 4],
+    /// Sky, haze and lamps.
+    pub plain: [f32; 4],
+    /// Colour of the surface, and how many samples met one.
+    pub albedo: [f32; 4],
+    pub normal: [f32; 4],
+    /// Finished light, and how many samples there are.
+    pub exact: [f32; 4],
+}
+
+/// How much work goes into a picture.
+#[derive(Debug, Clone, Copy)]
+pub struct Quality {
+    pub samples: u32,
+    pub bounces: u32,
+}
+
+impl Quality {
+    /// A look at the frame within seconds; the filter hides most of the noise.
+    pub const DRAFT: Self = Self {
+        samples: 8,
+        bounces: 2,
+    };
+    pub const FINAL: Self = Self {
+        samples: 256,
+        bounces: 5,
+    };
+}
+
+/// Triangles on the card.
+struct Built {
+    blas: wgpu::Blas,
+    surfaces: Vec<crate::mesh::Surface>,
+    /// How many of the surfaces have no holes; the rest follow them.
+    solid: u32,
+}
+
+pub struct Gpu {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    pipeline: wgpu::ComputePipeline,
+    pub name: String,
+}
+
+/// Terrain and textures that stay on the card from frame to frame.
+pub struct Still {
+    terrain: Built,
+    clouds: Built,
+    lamps: wgpu::Buffer,
+    lamp_count: u32,
+}
+
+impl Gpu {
+    pub fn open() -> Result<Self, String> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::VULKAN,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let adapter = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN))
+            .into_iter()
+            .filter(|a| {
+                a.features()
+                    .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
+            })
+            .min_by_key(|a| match a.get_info().device_type {
+                wgpu::DeviceType::DiscreteGpu => 0,
+                wgpu::DeviceType::IntegratedGpu => 1,
+                wgpu::DeviceType::VirtualGpu => 2,
+                wgpu::DeviceType::Other | wgpu::DeviceType::Cpu => 3,
+            })
+            .ok_or("no Vulkan device can trace rays (VK_KHR_ray_query)")?;
+        // SAFETY: ray queries are the one experimental feature in use, and the shader keeps to
+        // their rules: every query is initialized before it proceeds.
+        let experimental = unsafe { wgpu::ExperimentalFeatures::enabled() };
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: None,
+            required_features: wgpu::Features::EXPERIMENTAL_RAY_QUERY,
+            required_limits: adapter.limits(),
+            experimental_features: experimental,
+            ..Default::default()
+        }))
+        .map_err(|e| format!("open the video card: {e}"))?;
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("trace"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("trace.wgsl").into()),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("trace"),
+            layout: None,
+            module: &module,
+            entry_point: Some("main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+        Ok(Self {
+            device,
+            queue,
+            pipeline,
+            name: adapter.get_info().name,
+        })
+    }
+
+    fn storage(&self, label: &str, bytes: &[u8]) -> wgpu::Buffer {
+        // A binding cannot be empty.
+        let padded = if bytes.is_empty() { &[0; 256] } else { bytes };
+        self.device.create_buffer_init(&BufferInitDescriptor {
+            label: Some(label),
+            contents: padded,
+            usage: wgpu::BufferUsages::STORAGE,
+        })
+    }
+
+    fn build(&self, mesh: &Mesh) -> Built {
+        let nothing = Triangles {
+            corners: vec![[[0.0; 3]; 3]],
+            surfaces: vec![Zeroable::zeroed()],
+        };
+        let or_nothing = |part: &'_ Triangles| {
+            if part.corners.is_empty() {
+                nothing.clone()
+            } else {
+                part.clone()
+            }
+        };
+        let parts = [or_nothing(&mesh.solid), or_nothing(&mesh.pierced)];
+        let flags = [
+            wgpu::AccelerationStructureGeometryFlags::OPAQUE,
+            wgpu::AccelerationStructureGeometryFlags::NO_DUPLICATE_ANY_HIT_INVOCATION,
+        ];
+        let sizes: Vec<_> = parts
+            .iter()
+            .zip(flags)
+            .map(|(part, flags)| wgpu::BlasTriangleGeometrySizeDescriptor {
+                vertex_format: wgpu::VertexFormat::Float32x3,
+                vertex_count: part.corners.len() as u32 * 3,
+                index_format: None,
+                index_count: None,
+                flags,
+            })
+            .collect();
+        let blas = self.device.create_blas(
+            &wgpu::CreateBlasDescriptor {
+                label: None,
+                flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
+                update_mode: wgpu::AccelerationStructureUpdateMode::Build,
+            },
+            wgpu::BlasGeometrySizeDescriptors::Triangles {
+                descriptors: sizes.clone(),
+            },
+        );
+        let buffers = parts.each_ref().map(|part| {
+            self.device.create_buffer_init(&BufferInitDescriptor {
+                label: Some("corners"),
+                contents: bytemuck::cast_slice(&part.corners),
+                usage: wgpu::BufferUsages::BLAS_INPUT,
+            })
+        });
+        let geometry =
+            sizes
+                .iter()
+                .zip(&buffers)
+                .map(|(size, corners)| wgpu::BlasTriangleGeometry {
+                    size,
+                    vertex_buffer: corners,
+                    first_vertex: 0,
+                    vertex_stride: 12,
+                    index_buffer: None,
+                    first_index: None,
+                    transform_buffer: None,
+                    transform_buffer_offset: None,
+                });
+        let entry = wgpu::BlasBuildEntry {
+            blas: &blas,
+            geometry: wgpu::BlasGeometries::TriangleGeometries(geometry.collect()),
+        };
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        encoder.build_acceleration_structures([&entry], []);
+        self.queue.submit([encoder.finish()]);
+        drop(entry);
+        let [solid, pierced] = parts;
+        Built {
+            blas,
+            solid: solid.surfaces.len() as u32,
+            surfaces: [solid.surfaces, pierced.surfaces].concat(),
+        }
+    }
+
+    pub fn keep(&self, terrain: &Mesh, clouds: &Mesh) -> Still {
+        let lamps: Vec<[f32; 8]> = terrain
+            .lamps
+            .iter()
+            .map(|lamp| {
+                let ([x, y, z], [r, g, b]) = (lamp.center, lamp.color);
+                [x, y, z, 0.0, r, g, b, 0.0]
+            })
+            .collect();
+        Still {
+            terrain: self.build(terrain),
+            clouds: self.build(clouds),
+            lamps: self.storage("lamps", bytemuck::cast_slice(&lamps)),
+            lamp_count: lamps.len() as u32,
+        }
+    }
+
+    /// One frame: the light that reaches each pixel, summed over the samples.
+    pub fn trace(
+        &self,
+        still: &Still,
+        moving: &Mesh,
+        images: &[std::sync::Arc<TexImage>],
+        view: (Camera, [f64; 3]),
+        light: Light,
+        quality: Quality,
+    ) -> Result<Vec<Pixel>, String> {
+        let moving = self.build(moving);
+        let mut world = self.device.create_tlas(&wgpu::CreateTlasDescriptor {
+            label: None,
+            max_instances: 3,
+            flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
+            update_mode: wgpu::AccelerationStructureUpdateMode::Build,
+        });
+        let parts = [
+            (&still.terrain, SHADES),
+            (&moving, SHADES),
+            (&still.clouds, SEEN_ONLY),
+        ];
+        let mut bases = Vec::new();
+        let mut surfaces = Vec::new();
+        for (i, (built, mask)) in parts.into_iter().enumerate() {
+            let mut instance = wgpu::TlasInstance::from_blas_untransformed(&built.blas);
+            instance.custom_data = i as u32;
+            instance.mask = mask;
+            world[i] = Some(instance);
+            let first = surfaces.len() as u32;
+            bases.extend([first, first + built.solid]);
+            surfaces.extend_from_slice(&built.surfaces);
+        }
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        encoder.build_acceleration_structures([], [&world]);
+        self.queue.submit([encoder.finish()]);
+
+        let (table, texels) = pack(images);
+        let (camera, origin) = view;
+        let mut params = params(camera, origin, light);
+        params.bounces = quality.bounces;
+        params.lamps = still.lamp_count;
+
+        let count = u64::from(camera.width) * u64::from(camera.height);
+        let bytes = count * size_of::<Pixel>() as u64;
+        let pixels = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pixels"),
+            size: bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("params"),
+            size: size_of::<Params>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let stored = [
+            self.storage("surfaces", bytemuck::cast_slice(&surfaces)),
+            self.storage("images", bytemuck::cast_slice(&table)),
+            self.storage("texels", bytemuck::cast_slice(&texels)),
+        ];
+        let bases = self.storage("bases", bytemuck::cast_slice(&bases));
+        let bound = [
+            uniform.as_entire_binding(),
+            world.as_binding(),
+            stored[0].as_entire_binding(),
+            stored[1].as_entire_binding(),
+            stored[2].as_entire_binding(),
+            still.lamps.as_entire_binding(),
+            bases.as_entire_binding(),
+            pixels.as_entire_binding(),
+        ];
+        let entries: Vec<_> = (0..)
+            .zip(bound)
+            .map(|(binding, resource)| wgpu::BindGroupEntry { binding, resource })
+            .collect();
+        let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &self.pipeline.get_bind_group_layout(0),
+            entries: &entries,
+        });
+        for sample in 0..quality.samples {
+            params.sample = sample;
+            self.queue
+                .write_buffer(&uniform, 0, bytemuck::bytes_of(&params));
+            let mut encoder = self.device.create_command_encoder(&Default::default());
+            {
+                let mut pass = encoder.begin_compute_pass(&Default::default());
+                pass.set_pipeline(&self.pipeline);
+                pass.set_bind_group(0, &group, &[]);
+                pass.dispatch_workgroups(camera.width.div_ceil(8), camera.height.div_ceil(8), 1);
+            }
+            self.queue.submit([encoder.finish()]);
+            if sample % SAMPLES_AT_ONCE == SAMPLES_AT_ONCE - 1 {
+                self.wait()?;
+            }
+        }
+        self.read(&pixels, bytes)
+    }
+
+    fn wait(&self) -> Result<(), String> {
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map(|_| ())
+            .map_err(|e| format!("the video card stopped: {e}"))
+    }
+
+    fn read(&self, from: &wgpu::Buffer, bytes: u64) -> Result<Vec<Pixel>, String> {
+        let out = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("out"),
+            size: bytes,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        encoder.copy_buffer_to_buffer(from, 0, &out, 0, bytes);
+        self.queue.submit([encoder.finish()]);
+        let (done, mapped) = std::sync::mpsc::channel();
+        out.map_async(wgpu::MapMode::Read, .., move |result| {
+            // The receiver lives until the message comes.
+            let _ = done.send(result);
+        });
+        self.wait()?;
+        mapped
+            .recv()
+            .map_err(|e| e.to_string())?
+            .map_err(|e| format!("read the picture back: {e}"))?;
+        let view = out.get_mapped_range(..).map_err(|e| e.to_string())?;
+        Ok(bytemuck::cast_slice(&view).to_vec())
+    }
+}
+
+/// All textures one after another, and where each of them starts.
+fn pack(images: &[std::sync::Arc<TexImage>]) -> (Vec<[u32; 4]>, Vec<[u8; 4]>) {
+    let mut table = Vec::with_capacity(images.len());
+    let mut texels = Vec::new();
+    for image in images {
+        table.push([texels.len() as u32, image.w as u32, image.h as u32, 0]);
+        texels.extend(image.pix.iter().map(|t| [t.r, t.g, t.b, t.a]));
+    }
+    (table, texels)
+}
+
+fn mix(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t.clamp(0.0, 1.0))
+}
+
+fn params(camera: Camera, origin: [f64; 3], light: Light) -> Params {
+    let (_, basis) = camera.basis_echo();
+    let scaled = |v: [f64; 3], by: f64| {
+        let [x, y, z] = v.map(|c| (c * by) as f32);
+        [x, y, z, 0.0]
+    };
+    let eye: [f64; 3] = std::array::from_fn(|i| basis.eye[i] - origin[i]);
+    let [yaw, height] = light.sun.map(f64::to_radians);
+    let sun = [
+        (-yaw.sin() * height.cos()) as f32,
+        height.sin() as f32,
+        (yaw.cos() * height.cos()) as f32,
+        SUN_RADIUS_DEGREES.to_radians().cos(),
+    ];
+    let day = (sun[1] / 0.5).clamp(0.0, 1.0);
+    let with = |[r, g, b]: [f32; 3], by: f32| [r * by, g * by, b * by, 0.0];
+    let up = (sun[1] * 12.0).clamp(0.0, 1.0);
+    Params {
+        eye: scaled(eye, 1.0),
+        right: scaled(basis.right, basis.half_w),
+        up: scaled(basis.up, basis.half_h),
+        forward: scaled(basis.forward, 1.0),
+        sun,
+        sun_color: with(mix([1.0, 0.42, 0.16], [1.0, 0.82, 0.58], day), 15.0 * up),
+        zenith: with(mix([0.16, 0.22, 0.44], [0.16, 0.40, 1.0], day), 1.9),
+        horizon: with(mix([1.0, 0.55, 0.32], [0.62, 0.80, 1.0], day), 1.9),
+        size: [camera.width, camera.height],
+        sample: 0,
+        bounces: 0,
+        lamps: 0,
+        haze: light.haze,
+        floor: eye[1] as f32 + HAZE_DEPTH,
+        pad: 0,
+    }
+}

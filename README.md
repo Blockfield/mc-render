@@ -130,6 +130,36 @@ mc-render check-flicker --item blockfield:drone --assets-dir mod/client/src/main
 
 What the game does, from its code: near plane 0.05, far plane four render distances, `LEQUAL`, the main buffer turned into `DEPTH32F_STENCIL8` by TaCZ (as fine as 24 bits beyond 0.1 blocks), `VIEW_OFFSET_Z_LAYERING` on armour and wearables, and wearables drawn in the order of Blockfield's `UniformModel`. What is assumed: the video card interpolates depth without an error of its own; the shin is drawn before the knee pad (Java shuffles the two at every start of the client); quads too small to show are drawn, though the client skips them. Shader packs and blocks as the world draws them are not covered; a block is checked as its item.
 
+## Traced light on a video card
+
+`mc-render-gpu` is a separate binary for promotional stills: the same worlds and people as above, lit by path tracing with a sun, bounced light, glowing blocks, haze, water and glass. It needs a Vulkan driver with `VK_KHR_ray_query`; the ordinary `mc-render` does not change and needs no video card.
+
+```bash
+cargo install --locked --features gpu --bin mc-render-gpu --git https://github.com/Blockfield/mc-render.git
+mc-render-gpu --check
+mc-render-gpu --shot shot.json --assets render-assets.zip --out still.png --draft
+```
+
+```json
+{
+  "world": "world.zip",
+  "radius": 160,
+  "camera": { "x": 60.5, "y": 72.6, "z": 1.5, "yaw": 82, "pitch": 2, "fov": 60, "width": 1920, "height": 1080 },
+  "light": { "sun": [250, 24], "haze": 0.001, "exposure": 0 },
+  "actors": [{ "at": [55, 71, 2], "yaw": 262, "person": {
+    "skin": "steve.png",
+    "frames": [{
+      "body": [0, 0, 0, 0, 0, 0],
+      "parts": [[0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0], [-5, 2, 0, 0, 0, 0, 0], [5, 2, 0, 0, 0, 0, 0], [-1.9, 12, 0, 0, 0, 0, 0], [1.9, 12, 0, 0, 0, 0, 0]]
+    }]
+  } }]
+}
+```
+
+`sun` is the yaw it is seen at and its height in degrees. `person` is a tile of a `preview-person` scene, and `--frame` picks its pose. `--draft` takes 8 samples per pixel, the default is 256, and `--samples` sets any other number.
+
+Not drawn yet: the second magazine of a reload, tints of display entities, and light from invisible `minecraft:light` blocks.
+
 ## License
 
 [MIT](LICENSE)
