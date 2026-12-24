@@ -3238,6 +3238,18 @@ fn clip_tri_near(
     count
 }
 
+/// Texel columns or rows a triangle owns: a pixel centre on its very edge must not read the
+/// neighbour in the atlas.
+fn texel_span(coord_z: &[f32; 3], iz: &[f32; 3], size: usize) -> (usize, usize) {
+    const EDGE: f32 = 1e-3;
+    let at = |k: usize| (coord_z[k] / iz[k]).clamp(0.0, 1.0) * size as f32;
+    let (a, b, c) = (at(0), at(1), at(2));
+    let last = size.saturating_sub(1);
+    let first = ((a.min(b).min(c) + EDGE) as usize).min(last);
+    let end = (a.max(b).max(c) - EDGE).ceil().max(1.0) as usize - 1;
+    (first, end.clamp(first, last))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn rasterize_opaque_tri(
     x: [f32; 3],
@@ -3289,8 +3301,8 @@ fn rasterize_opaque_tri(
 
     let tex_w = tex.w as f32;
     let tex_h = tex.h as f32;
-    let tex_w_max = tex.w.saturating_sub(1);
-    let tex_h_max = tex.h.saturating_sub(1);
+    let (tx_min, tx_max) = texel_span(&uz, &iz, tex.w);
+    let (ty_min, ty_max) = texel_span(&vz, &iz, tex.h);
     let tex_w_usize = tex.w;
     let tex_pix = &tex.pix;
     let has_cutout = tex.has_transparent;
@@ -3319,8 +3331,8 @@ fn rasterize_opaque_tri(
                         let z = 1.0 / cur_iz;
                         let u = (cur_uz * z).clamp(0.0, 1.0);
                         let v = (cur_vz * z).clamp(0.0, 1.0);
-                        let tx = ((u * tex_w) as usize).min(tex_w_max);
-                        let ty = ((v * tex_h) as usize).min(tex_h_max);
+                        let tx = ((u * tex_w) as usize).clamp(tx_min, tx_max);
+                        let ty = ((v * tex_h) as usize).clamp(ty_min, ty_max);
                         let txl = tex_pix[ty * tex_w_usize + tx];
                         let ex = ((u * ew) as usize).min(ew_max);
                         let ey = ((v * eh) as usize).min(eh_max);
@@ -3387,8 +3399,8 @@ fn rasterize_opaque_tri(
                     let z = 1.0 / cur_iz;
                     let u = (cur_uz * z).clamp(0.0, 1.0);
                     let v = (cur_vz * z).clamp(0.0, 1.0);
-                    let tx = ((u * tex_w) as usize).min(tex_w_max);
-                    let ty = ((v * tex_h) as usize).min(tex_h_max);
+                    let tx = ((u * tex_w) as usize).clamp(tx_min, tx_max);
+                    let ty = ((v * tex_h) as usize).clamp(ty_min, ty_max);
                     let txl = tex_pix[ty * tex_w_usize + tx];
                     if !has_cutout || txl.a >= 128 {
                         scratch.depth[idx] = stored;
@@ -3469,8 +3481,8 @@ fn rasterize_translucent_tri(
     let tex = &tri.tex;
     let tex_w = tex.w as f32;
     let tex_h = tex.h as f32;
-    let tex_w_max = tex.w.saturating_sub(1);
-    let tex_h_max = tex.h.saturating_sub(1);
+    let (tx_min, tx_max) = texel_span(&tri.uz, &tri.iz, tex.w);
+    let (ty_min, ty_max) = texel_span(&tri.vz, &tri.iz, tex.h);
     let tex_w_usize = tex.w;
     let tex_pix = &tex.pix;
     let stride = scratch.w;
@@ -3491,8 +3503,8 @@ fn rasterize_translucent_tri(
                     let z = 1.0 / cur_iz;
                     let u = (cur_uz * z).clamp(0.0, 1.0);
                     let v = (cur_vz * z).clamp(0.0, 1.0);
-                    let tx = ((u * tex_w) as usize).min(tex_w_max);
-                    let ty = ((v * tex_h) as usize).min(tex_h_max);
+                    let tx = ((u * tex_w) as usize).clamp(tx_min, tx_max);
+                    let ty = ((v * tex_h) as usize).clamp(ty_min, ty_max);
                     let txl = tex_pix[ty * tex_w_usize + tx];
                     let etxl = tri.emissive_tex.as_deref().map(|et| {
                         let ex = ((u * et.w as f32) as usize).min(et.w.saturating_sub(1));
@@ -5804,4 +5816,23 @@ pub fn peak_rss_kb() -> u64 {
         }
     }
     0
+}
+
+#[cfg(test)]
+mod texel_span_tests {
+    use super::texel_span;
+
+    #[test]
+    fn a_face_never_reads_the_neighbouring_texel() {
+        let iz = [0.31_f32, 0.007, 1.9];
+        let edge = |a: f32, b: f32, c: f32| {
+            let uv = [a / 64.0 * iz[0], b / 64.0 * iz[1], c / 64.0 * iz[2]];
+            texel_span(&uv, &iz, 64)
+        };
+        assert_eq!(edge(32.0, 36.0, 36.0), (32, 35));
+        assert_eq!(edge(36.0, 32.0, 32.0), (32, 35));
+        assert_eq!(edge(0.0, 64.0, 0.0), (0, 63));
+        assert_eq!(edge(5.0, 5.0, 5.0), (5, 5));
+        assert_eq!(edge(5.25, 5.5, 7.5), (5, 7));
+    }
 }
