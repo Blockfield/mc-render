@@ -94,6 +94,23 @@ A zip package is loaded lazily: a shot reads only the chunks within its render d
 - Successful responses may include `warnings` (unreadable chunks/sections or unknown chunk `DataVersion`) and `entityWarnings` (skipped entities, missing painting textures, `displayLimitExceeded`, `overlayLayersDropped` beyond the nearest 8 see-through text layers per ray sample, `ignoredCustomModelData`, `unsupportedItemComponents`).
 - If loading fails with no renderable terrain, the response returns `{"id":"...","ok":false,"error":"..."}`.
 
+## Loose cloth and the light of the game
+
+A cube of a Bedrock model with `"sway": "<name>"` is loose cloth: it hangs from its `pivot`, the seam, and bends in the wind the way Blockfield's `UniformCloth` bends it. The geometry says next to `bones` how each kind swings:
+
+```json
+"sways": {"tail": {"lift": 150, "side": 65, "breeze": 5, "flutter": 24, "step": 1.2}}
+```
+
+- `lift` and `side` are the degrees by which cloth may swing away from the body and along it. It nears `lift` softly and never passes it.
+- `breeze` and `flutter` are the waves of the free end in degrees, in still air and on a run.
+- `step` is the longest straight piece in pixels; a part is cut into as many as it needs.
+- `"springy": true` leans against the motion instead of hanging, as an aerial does. `"whole": true` lets all parts of the kind wave as one sheet.
+
+A frame of a `preview-person` scene takes the air as `"wind": {"near": [0, -1, 0], "far": [0, -1, 0], "strength": 0, "seconds": 2.5}`: unit vectors of the pull at the seam and at the free end in the axes of the scene, how strong the wind is from 0 to 1, and the time for the waves. Without `wind` the cloth hangs as it is sewn.
+
+`"light": "game"` in the scene lights players with the two lamps of the 1.21.1 overworld, which stand still while the camera turns. `"studio"`, the default, moves with the camera.
+
 ## Flicker of faces that lie too close
 
 The previews keep exact depth, so two faces a hair apart always draw cleanly, while the game rounds depth and lets them show through each other. `"game_depth": {}` in a `preview-person` scene draws with the depth buffer of the 1.21.1 client instead (`"view_distance"` in chunks, 12 by default, moves its far plane).

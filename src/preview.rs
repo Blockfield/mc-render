@@ -2012,6 +2012,8 @@ pub(crate) struct StudioLights {
     rim_dir: [f32; 3],
     view_dir: [f32; 3],
     vanilla_hand: bool,
+    /// The back of a face is lit as its front.
+    one_light: bool,
 }
 
 impl StudioLights {
@@ -2035,6 +2037,7 @@ impl StudioLights {
                 -cam.forward.z as f32,
             ],
             vanilla_hand: false,
+            one_light: false,
         }
     }
 
@@ -2058,6 +2061,21 @@ impl StudioLights {
                 -cam.forward.z as f32,
             ],
             vanilla_hand: true,
+            one_light: false,
+        }
+    }
+
+    /// The two lights of the game's Overworld, which stand still over the world.
+    pub(crate) fn overworld(cam: &StudioCam) -> Self {
+        let above = |x, z| {
+            let v = Vec3::new(x, 1.0, z).normalized();
+            [v.x as f32, v.y as f32, v.z as f32]
+        };
+        Self {
+            key_dir: above(0.2, -0.7),
+            fill_dir: above(-0.2, 0.7),
+            one_light: true,
+            ..Self::vanilla_hand(cam)
         }
     }
 
@@ -3078,6 +3096,8 @@ impl MeshRenderer {
                         vz.swap(1, 2);
                         light = if emissive {
                             tint
+                        } else if lights.one_light {
+                            face_light
                         } else {
                             *back_light.get_or_insert_with(|| {
                                 let l = lights.shade_normal([-n[0], -n[1], -n[2]]);

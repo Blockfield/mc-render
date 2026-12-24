@@ -11,6 +11,7 @@ use serde_json::Value;
 
 use crate::assets::{Mips, TexImage, Texel, decode_png};
 use crate::bedrock::{BedrockModel, BedrockPose, BedrockQuad};
+use crate::cloth::{Cloth, Wind};
 use crate::math::{Aabb, Affine3x4};
 
 const PIXELS_PER_BLOCK: f64 = 16.0;
@@ -441,6 +442,7 @@ pub struct Wearable {
     pub jointed: bool,
     joints: Vec<Option<Joint>>,
     sleeves: Vec<Vec<SleeveQuad>>,
+    cloth: Vec<Vec<Cloth>>,
     drawn: Vec<usize>,
 }
 
@@ -570,6 +572,27 @@ impl Wearable {
                 cut
             })
             .collect();
+        let cloth = model
+            .bones
+            .iter()
+            .enumerate()
+            .map(|(i, bone)| {
+                let Some(slot) = bone_slots[i] else {
+                    return Vec::new();
+                };
+                let rest = locals[slot as usize].mul(&bind_pose.world_mats[i]);
+                let loose = bone.loose.iter().map(|loose| {
+                    let quads: Vec<_> = bone
+                        .quads
+                        .iter()
+                        .filter(|quad| quad.cube == loose.cube)
+                        .cloned()
+                        .collect();
+                    Cloth::new(loose, &quads, bone.pivot, &rest)
+                });
+                loose.collect()
+            })
+            .collect();
         Self {
             drawn: (0..model.bones.len()).collect(),
             model,
@@ -581,6 +604,7 @@ impl Wearable {
             jointed,
             joints,
             sleeves,
+            cloth,
         }
     }
 
@@ -640,7 +664,8 @@ impl Wearable {
         });
     }
 
-    /// Every drawn bone in `pose` with its world transform; a jointed wearable folds its limbs.
+    /// Every drawn bone in `pose` with its world transform; a jointed wearable folds its limbs, and
+    /// in the wind its loose cubes come after the rest of their bone.
     pub fn posed_quads(&self, pose: &PlayerPose) -> Vec<(Cow<'_, [BedrockQuad]>, Affine3x4)> {
         let slots = pose.slots();
         let locals = parts_from_geometry();
@@ -660,32 +685,39 @@ impl Wearable {
                 0.0
             };
             let (upper, lower) = limb_halves(slot, bend);
-            if bend != 0.0 && !self.sleeves[i].is_empty() {
-                posed.push((
-                    Cow::Owned(bent_sleeve(&self.sleeves[i], bend)),
-                    part.mul(&upper),
-                ));
-                continue;
-            }
-            let half = match self.joints[i] {
+            let half = part.mul(&match self.joints[i] {
                 Some(Joint::Shin) => lower,
                 Some(Joint::Knee) => upper.mul(&knee_turn(bend)),
                 _ => upper,
-            };
+            });
             let rest = locals[slot as usize].mul(&self.bind_pose.world_mats[i]);
-            if bend != 0.0
-                && let Some(joint @ (Joint::Thigh | Joint::Shin)) = self.joints[i]
-            {
-                let quads: Vec<_> = bone
-                    .quads
-                    .iter()
-                    .map(|quad| transformed_quad(quad, &rest))
-                    .collect();
-                posed.push((Cow::Owned(bent_leg(&quads, joint, bend)), part.mul(&half)));
+            let wind = pose.wind.filter(|_| !self.cloth[i].is_empty());
+            let folded = if bend == 0.0 {
+                None
+            } else if !self.sleeves[i].is_empty() {
+                Some(bent_sleeve(&self.sleeves[i], bend))
+            } else if let Some(joint @ (Joint::Thigh | Joint::Shin)) = self.joints[i] {
+                Some(bent_leg(&moved_quads(&bone.quads, &rest), joint, bend))
+            } else {
+                None
+            };
+            let Some(wind) = wind else {
+                posed.push(match folded {
+                    Some(quads) => (Cow::Owned(quads), half),
+                    None => (Cow::Borrowed(bone.quads.as_slice()), half.mul(&rest)),
+                });
                 continue;
+            };
+            let mut quads = folded.unwrap_or_else(|| moved_quads(&bone.quads, &rest));
+            quads.retain(|quad| bone.loose.iter().all(|loose| loose.cube != quad.cube));
+            let pull = wind.inside(&half);
+            let elbow = elbow_turn(bend);
+            let arm = matches!(slot, HumanoidSlot::RightArm | HumanoidSlot::LeftArm);
+            for cloth in &self.cloth[i] {
+                let forearm = arm && bend != 0.0 && cloth.seam_height() >= f64::from(ELBOW_Y);
+                quads.extend(cloth.hang(&pull, forearm.then_some(&elbow)));
             }
-            let world = part.mul(&half).mul(&rest);
-            posed.push((Cow::Borrowed(bone.quads.as_slice()), world));
+            posed.push((Cow::Owned(quads), half));
         }
         posed
     }
@@ -710,6 +742,13 @@ pub fn posed_corners<'a>(
     })
 }
 
+fn moved_quads(quads: &[BedrockQuad], by: &Affine3x4) -> Vec<BedrockQuad> {
+    quads
+        .iter()
+        .map(|quad| transformed_quad(quad, by))
+        .collect()
+}
+
 fn transformed_quad(quad: &BedrockQuad, by: &Affine3x4) -> BedrockQuad {
     let (nx, ny, nz) = by.apply_dir(
         f64::from(quad.normal[0]),
@@ -726,11 +765,16 @@ fn transformed_quad(quad: &BedrockQuad, by: &Affine3x4) -> BedrockQuad {
     }
 }
 
-/// Turns the forearm around the elbow and slants the ring between both halves of the sleeve.
-fn bent_sleeve(sleeve: &[SleeveQuad], bend: f64) -> Vec<BedrockQuad> {
-    let elbow = Affine3x4::translation(0.0, ELBOW / PIXELS_PER_BLOCK, 0.0)
+/// Turns the forearm around the elbow.
+fn elbow_turn(bend: f64) -> Affine3x4 {
+    Affine3x4::translation(0.0, ELBOW / PIXELS_PER_BLOCK, 0.0)
         .mul(&Affine3x4::from_axis_angle(1.0, 0.0, 0.0, bend))
-        .mul(&Affine3x4::translation(0.0, -ELBOW / PIXELS_PER_BLOCK, 0.0));
+        .mul(&Affine3x4::translation(0.0, -ELBOW / PIXELS_PER_BLOCK, 0.0))
+}
+
+/// Turns the forearm and slants the ring between both halves of the sleeve.
+fn bent_sleeve(sleeve: &[SleeveQuad], bend: f64) -> Vec<BedrockQuad> {
+    let elbow = elbow_turn(bend);
     let slope = (bend / 2.0).tan() as f32;
     sleeve
         .iter()
@@ -864,6 +908,8 @@ pub struct PlayerPose {
     pub left_leg: Affine3x4,
     pub right_hand_item_mount: Affine3x4,
     pub bends: LimbBends,
+    /// What pulls the loose parts of the clothes; without it they stay as they are sewn.
+    pub wind: Option<Wind>,
 }
 
 /// Folds of the elbows and knees in radians; a clip turns a limb along the line between its ends.
@@ -988,6 +1034,7 @@ pub fn evaluate_passenger_pose(
                 left_leg: offset.mul(&base.left_leg),
                 right_hand_item_mount: offset.mul(&base.right_hand_item_mount),
                 bends: base.bends,
+                wind: base.wind,
             };
         }
         return base;
@@ -1031,6 +1078,7 @@ pub fn evaluate_passenger_pose(
         left_leg: root_mp.mul(&left_leg_mp),
         right_hand_item_mount,
         bends: LimbBends::default(),
+        wind: None,
     }
 }
 
@@ -1063,6 +1111,7 @@ pub fn evaluate_item_holding_pose(
         left_leg: world_from_mp.mul(&left_leg_mp),
         right_hand_item_mount,
         bends: LimbBends::default(),
+        wind: None,
     }
 }
 
@@ -1318,6 +1367,7 @@ pub fn pose_from_parts(
             right_leg: parts[4].bend,
             left_leg: parts[5].bend,
         },
+        wind: None,
     }
 }
 

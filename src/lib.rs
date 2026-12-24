@@ -2,6 +2,7 @@ pub mod assets;
 pub mod bedrock;
 pub mod biome;
 mod block_entity;
+pub mod cloth;
 mod decor;
 pub mod depth;
 pub mod flicker;

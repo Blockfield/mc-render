@@ -3,8 +3,10 @@
 use std::collections::BTreeMap;
 
 use rustc_hash::{FxHashMap, FxHashSet};
+use serde::Deserialize;
 use serde_json::Value;
 
+use crate::cloth::{LooseCube, Sway};
 use crate::math::{Aabb, Affine3x4};
 
 const PIXELS_PER_BLOCK: f64 = 16.0;
@@ -35,6 +37,8 @@ pub struct BedrockBone {
     pub quads: Vec<BedrockQuad>,
     /// Where the quads of each cube end in `quads`.
     pub cube_ends: Vec<usize>,
+    /// Cubes that hang loose; their quads are in `quads` as they are sewn.
+    pub loose: Vec<LooseCube>,
     pub locators: Vec<BedrockLocator>,
 }
 
@@ -152,6 +156,7 @@ struct RawBone {
     quads: Vec<BedrockQuad>,
     locators: Vec<BedrockLocator>,
     cube_ends: Vec<usize>,
+    loose: Vec<LooseCube>,
 }
 
 impl BedrockModel {
@@ -201,7 +206,13 @@ impl BedrockModel {
                 .and_then(Value::as_array)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            return Self::from_raw_bones(identifier, tex_w, tex_h, bones_val);
+            let sways = chosen
+                .get("sways")
+                .map(FxHashMap::<String, Sway>::deserialize)
+                .transpose()
+                .map_err(|e| format!("sways of {identifier}: {e}"))?
+                .unwrap_or_default();
+            return Self::from_raw_bones(identifier, tex_w, tex_h, bones_val, &sways);
         }
 
         let mut candidates: Vec<(&String, &Value)> = obj
@@ -237,7 +248,8 @@ impl BedrockModel {
             .and_then(Value::as_array)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        Self::from_raw_bones(identifier.clone(), tex_w, tex_h, bones_val)
+        let sways = FxHashMap::default();
+        Self::from_raw_bones(identifier.clone(), tex_w, tex_h, bones_val, &sways)
     }
 
     fn from_raw_bones(
@@ -245,6 +257,7 @@ impl BedrockModel {
         texture_width: f32,
         texture_height: f32,
         bones_val: &[Value],
+        sways: &FxHashMap<String, Sway>,
     ) -> Result<Self, String> {
         let mut raw_bones = Vec::with_capacity(bones_val.len());
         for (idx, bval) in bones_val.iter().enumerate() {
@@ -269,6 +282,7 @@ impl BedrockModel {
 
             let mut quads = Vec::new();
             let mut cube_ends = Vec::new();
+            let mut loose = Vec::new();
             if let Some(cubes) = bobj.get("cubes").and_then(Value::as_array) {
                 for cval in cubes {
                     if let Some(cobj) = cval.as_object() {
@@ -281,9 +295,11 @@ impl BedrockModel {
                             texture_height,
                             &mut quads,
                         );
+                        let index = cube_ends.len() as u16;
                         for quad in &mut quads[earlier..] {
-                            quad.cube = cube_ends.len() as u16;
+                            quad.cube = index;
                         }
+                        loose.extend(LooseCube::parse(cobj, index, sways)?);
                         cube_ends.push(quads.len());
                     }
                 }
@@ -310,6 +326,7 @@ impl BedrockModel {
                 quads,
                 locators,
                 cube_ends,
+                loose,
             });
         }
 
@@ -344,6 +361,7 @@ impl BedrockModel {
                 quads: rb.quads,
                 locators: rb.locators,
                 cube_ends: rb.cube_ends,
+                loose: rb.loose,
             });
         }
 

@@ -9,6 +9,7 @@ use serde::Deserialize;
 
 use crate::assets::{AssetPack, decode_png};
 use crate::bedrock::{BedrockBone, BedrockModel, BedrockPose};
+use crate::cloth::Wind;
 use crate::depth::{DepthMode, GameDepth};
 use crate::math::{Aabb, Affine3x4};
 use crate::player::{
@@ -49,6 +50,8 @@ pub struct PersonScene {
     pub fps: u32,
     #[serde(default)]
     pub background: Background,
+    #[serde(default)]
+    pub light: Light,
     #[serde(default)]
     pub floor: bool,
     /// Whether edges are smoothed; the game itself takes only the centre of each pixel.
@@ -121,6 +124,9 @@ pub struct PersonFrame {
     /// Whether the gun has rounds to show.
     #[serde(default = "yes")]
     pub loaded: bool,
+    /// What pulls the loose parts of the clothes; without it they stay as they are sewn.
+    #[serde(default)]
+    pub wind: Option<Wind>,
 }
 
 /// One bone of a gun with everything under it.
@@ -159,6 +165,26 @@ pub enum Background {
     Dark,
     Light,
     Transparent,
+}
+
+/// What the players are lit with.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Light {
+    /// Lights that follow the camera.
+    #[default]
+    Studio,
+    /// Noon in the game's Overworld, where the player faces north.
+    Game,
+}
+
+impl Light {
+    fn seen_by(self, cam: &StudioCam) -> StudioLights {
+        match self {
+            Self::Studio => StudioLights::for_camera(cam),
+            Self::Game => StudioLights::overworld(cam),
+        }
+    }
 }
 
 fn one() -> u32 {
@@ -206,7 +232,10 @@ impl Posed {
             .parts
             .map(|[x, y, z, rx, ry, rz, bend]| part([x, y, z, rx, ry, rz], bend));
         Self {
-            player: pose_from_parts(&root, &parts, &part(frame.item, 0.0), slim),
+            player: PlayerPose {
+                wind: frame.wind,
+                ..pose_from_parts(&root, &parts, &part(frame.item, 0.0), slim)
+            },
             left_hand: hand_matrix(&root, &parts[3], if slim { -0.5 } else { 0.0 }),
             frame: frame.clone(),
         }
@@ -446,19 +475,19 @@ impl HeldModel {
         placed: &[Placed],
         loaded: bool,
         cam: &StudioCam,
+        lights: &StudioLights,
         scratch: &mut FrameScratch,
     ) {
-        let lights = StudioLights::for_camera(cam);
         for (root, bones) in placed {
             match self {
                 Self::Gun(assembly, scale) => {
                     let cfg = Self::weapon_config(*scale, loaded);
                     scratch.pose = bones.clone();
                     MeshRenderer::rasterize_weapon_with_config(
-                        assembly, &cfg, root, cam, &lights, scratch,
+                        assembly, &cfg, root, cam, lights, scratch,
                     );
                 }
-                Self::Item(mesh) => rasterize_item_mesh(mesh, root, cam, &lights, scratch),
+                Self::Item(mesh) => rasterize_item_mesh(mesh, root, cam, lights, scratch),
             }
         }
     }
@@ -491,6 +520,7 @@ pub(crate) struct Person {
     held: Option<Arc<HeldModel>>,
     pub(crate) poses: Vec<Posed>,
     looped: bool,
+    light: Light,
     camera: StudioCam,
     floor: Option<Aabb>,
 }
@@ -536,11 +566,17 @@ impl Person {
 
     pub(crate) fn draw_from(&self, cam: &StudioCam, posed: &Posed, scratch: &mut FrameScratch) {
         let pose = &posed.player;
-        let lights = StudioLights::for_camera(cam);
+        let lights = self.light.seen_by(cam);
         let root = Affine3x4::IDENTITY;
         MeshRenderer::rasterize_character_3p(&self.assets, pose, &root, cam, &lights, scratch);
         if let Some(held) = self.held.as_deref() {
-            held.draw(&held.placed(posed), posed.frame.loaded, cam, scratch);
+            held.draw(
+                &held.placed(posed),
+                posed.frame.loaded,
+                cam,
+                &lights,
+                scratch,
+            );
         }
         MeshRenderer::flush_translucent(scratch);
     }
@@ -620,6 +656,7 @@ impl People {
                     .map(|f| Posed::new(f, tile.slim))
                     .collect(),
                 looped: tile.looped,
+                light: scene.light,
                 camera: unplaced,
                 floor: None,
             });
