@@ -17,7 +17,8 @@ struct Params {
     haze: f32,
     // Height of the camera's origin over the haze floor.
     floor: f32,
-    pad: u32,
+    // The first row of pixels of this pass.
+    row: u32,
 }
 
 struct Surface {
@@ -211,11 +212,12 @@ fn haze(origin: vec3f, dir: vec3f, t: f32) -> vec4f {
 }
 
 @compute @workgroup_size(8, 8)
-fn main(@builtin(global_invocation_id) id: vec3u) {
-    if any(id.xy >= params.size) { return; }
-    seed(id.xy);
+fn main(@builtin(global_invocation_id) place: vec3u) {
+    let id = vec2u(place.x, place.y + params.row);
+    if any(id >= params.size) { return; }
+    seed(id);
     let jitter = vec2f(random(), random());
-    let ndc = (vec2f(id.xy) + jitter) / vec2f(params.size) * 2.0 - 1.0;
+    let ndc = (vec2f(id) + jitter) / vec2f(params.size) * 2.0 - 1.0;
     var origin = params.eye.xyz;
     var dir = normalize(params.forward.xyz + ndc.x * params.right.xyz - ndc.y * params.up.xyz);
 

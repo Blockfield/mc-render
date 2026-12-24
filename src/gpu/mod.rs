@@ -1,6 +1,8 @@
 //! Traces light through a [`Stage`](crate::shot::Stage) on a video card with ray queries.
 mod develop;
 
+use std::time::{Duration, Instant};
+
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::{BufferInitDescriptor, DeviceExt};
 
@@ -15,6 +17,10 @@ pub use develop::develop;
 const SUN_RADIUS_DEGREES: f32 = 0.8;
 /// Frames between two waits for the card, so that a long picture does not look like a hang.
 const SAMPLES_AT_ONCE: u32 = 2;
+/// Side of a workgroup of the shader, in pixels.
+const GROUP: u32 = 8;
+/// How long one pass may hold a card that also draws the desktop.
+const SHORT_PASS: Duration = Duration::from_millis(5);
 /// The haze is thickest this many blocks under the first camera.
 const HAZE_DEPTH: f32 = 4.0;
 
@@ -39,7 +45,7 @@ struct Params {
     lamps: u32,
     haze: f32,
     floor: f32,
-    pad: u32,
+    row: u32,
 }
 
 /// Sums over the samples of one pixel, as the shader leaves them.
@@ -88,6 +94,8 @@ pub struct Gpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
     pipeline: wgpu::ComputePipeline,
+    /// Whether the desktop is likely drawn by this very card.
+    shared: bool,
     pub name: String,
 }
 
@@ -145,6 +153,7 @@ impl Gpu {
             device,
             queue,
             pipeline,
+            shared: adapter.get_info().device_type != wgpu::DeviceType::DiscreteGpu,
             name: adapter.get_info().name,
         })
     }
@@ -333,20 +342,45 @@ impl Gpu {
             layout: &self.pipeline.get_bind_group_layout(0),
             entries: &entries,
         });
-        for sample in 0..quality.samples {
-            params.sample = sample;
+        let columns = camera.width.div_ceil(GROUP);
+        let rows = camera.height.div_ceil(GROUP);
+        let pass = |params: &Params, rows: u32| {
             self.queue
-                .write_buffer(&uniform, 0, bytemuck::bytes_of(&params));
+                .write_buffer(&uniform, 0, bytemuck::bytes_of(params));
             let mut encoder = self.device.create_command_encoder(&Default::default());
             {
                 let mut pass = encoder.begin_compute_pass(&Default::default());
                 pass.set_pipeline(&self.pipeline);
                 pass.set_bind_group(0, &group, &[]);
-                pass.dispatch_workgroups(camera.width.div_ceil(8), camera.height.div_ceil(8), 1);
+                pass.dispatch_workgroups(columns, rows, 1);
             }
             self.queue.submit([encoder.finish()]);
-            if sample % SAMPLES_AT_ONCE == SAMPLES_AT_ONCE - 1 {
-                self.wait()?;
+        };
+        let mut band = 1;
+        for sample in 0..quality.samples {
+            params.sample = sample;
+            if self.shared {
+                let mut row = 0;
+                while row < rows {
+                    params.row = row * GROUP;
+                    let height = band.min(rows - row);
+                    let start = Instant::now();
+                    pass(&params, height);
+                    self.wait()?;
+                    let spent = start.elapsed();
+                    std::thread::sleep(spent);
+                    row += height;
+                    band = if spent > SHORT_PASS {
+                        (band / 2).max(1)
+                    } else {
+                        band + 1
+                    };
+                }
+            } else {
+                pass(&params, rows);
+                if sample % SAMPLES_AT_ONCE == SAMPLES_AT_ONCE - 1 {
+                    self.wait()?;
+                }
             }
         }
         self.read(&pixels, bytes)
@@ -431,6 +465,6 @@ fn params(camera: Camera, origin: [f64; 3], light: Light) -> Params {
         lamps: 0,
         haze: light.haze,
         floor: eye[1] as f32 + HAZE_DEPTH,
-        pad: 0,
+        row: 0,
     }
 }
