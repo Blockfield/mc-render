@@ -87,6 +87,7 @@ impl GunState {
         pose.visible.resize(model.bones.len(), true);
         pose.skip_self_quads.resize(model.bones.len(), false);
         pose.skip_self_quads.fill(false);
+        pose.in_magazine.resize(model.bones.len(), None);
 
         let mut hidden_by_rule = vec![false; model.bones.len()];
 
@@ -111,6 +112,7 @@ impl GunState {
             if forced_hide || parent_hidden {
                 hidden_by_rule[i] = true;
                 pose.visible[i] = false;
+                pose.in_magazine[i] = None;
                 continue;
             }
 
@@ -137,11 +139,13 @@ impl GunState {
             if !rule_visible {
                 hidden_by_rule[i] = true;
                 pose.visible[i] = false;
+                pose.in_magazine[i] = None;
             } else if let Some(parent_idx) = bone.parent
                 && model.bones[parent_idx].name == "attachment_adapter"
             {
                 hidden_by_rule[i] = true;
                 pose.visible[i] = false;
+                pose.in_magazine[i] = None;
             }
         }
     }
