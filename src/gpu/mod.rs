@@ -2,6 +2,7 @@
 mod denoise;
 mod develop;
 
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -88,9 +89,14 @@ impl Quality {
     };
 }
 
-/// What one frame looks from, and in what light.
-pub struct View {
+/// What stands before the camera while a part of a frame gathers light.
+pub struct Moment {
     pub camera: Camera,
+    pub moving: Mesh,
+}
+
+/// What all moments of a frame share.
+pub struct View {
     /// The place of the world that the meshes count from.
     pub origin: [f64; 3],
     pub light: Light,
@@ -290,11 +296,11 @@ impl Gpu {
         )
     }
 
-    /// One frame: the light that reaches each pixel, summed over the samples.
+    /// One frame: the light that reaches each pixel, summed over the samples that its moments share.
     pub fn trace(
         &self,
         still: &mut Still,
-        moving: &Mesh,
+        moments: &[Moment],
         images: &[Arc<TexImage>],
         view: View,
         quality: Quality,
@@ -303,10 +309,41 @@ impl Gpu {
             (still.images, still.texels) = self.textures(images);
             still.image_count = images.len();
         }
-        let mut lamps = lamps(moving);
+        let camera = moments.first().ok_or("a frame without moments")?.camera;
+        let count = u64::from(camera.width) * u64::from(camera.height);
+        let bytes = count * size_of::<Pixel>() as u64;
+        let pixels = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pixels"),
+            size: bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let share = |moment: usize| {
+            (u64::from(quality.samples) * moment as u64 / moments.len() as u64) as u32
+        };
+        for (i, moment) in moments.iter().enumerate() {
+            let samples = share(i)..share(i + 1);
+            if !samples.is_empty() {
+                self.gather(still, moment, &view, quality.bounces, samples, &pixels)?;
+            }
+        }
+        self.read(&pixels, bytes)
+    }
+
+    /// Adds the light of some samples, all taken at one moment, to `pixels`.
+    fn gather(
+        &self,
+        still: &Still,
+        moment: &Moment,
+        view: &View,
+        bounces: u32,
+        samples: Range<u32>,
+        pixels: &wgpu::Buffer,
+    ) -> Result<(), String> {
+        let mut lamps = lamps(&moment.moving);
         let flashes = lamps.len();
         lamps.extend(&still.lamps);
-        let (moving, surfaces) = self.build(moving);
+        let (moving, surfaces) = self.build(&moment.moving);
         let mut world = self.device.create_tlas(&wgpu::CreateTlasDescriptor {
             label: None,
             max_instances: 3,
@@ -331,21 +368,13 @@ impl Gpu {
         encoder.build_acceleration_structures([], [&world]);
         self.queue.submit([encoder.finish()]);
 
-        let camera = view.camera;
+        let camera = moment.camera;
         let mut params = params(camera, view.origin, view.light);
-        params.bounces = quality.bounces;
+        params.bounces = bounces;
         params.lamps = lamps.len() as u32;
         params.flashes = flashes as u32;
         params.frame = view.frame;
 
-        let count = u64::from(camera.width) * u64::from(camera.height);
-        let bytes = count * size_of::<Pixel>() as u64;
-        let pixels = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("pixels"),
-            size: bytes,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
         let uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("params"),
             size: size_of::<Params>() as u64,
@@ -390,7 +419,7 @@ impl Gpu {
             self.queue.submit([encoder.finish()]);
         };
         let mut band = 1;
-        for sample in 0..quality.samples {
+        for sample in samples {
             params.sample = sample;
             if self.shared {
                 let mut row = 0;
@@ -416,7 +445,7 @@ impl Gpu {
                 }
             }
         }
-        self.read(&pixels, bytes)
+        Ok(())
     }
 
     fn wait(&self) -> Result<(), String> {

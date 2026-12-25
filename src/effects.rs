@@ -6,7 +6,7 @@ use serde::Deserialize;
 
 use crate::assets::{TexImage, decode_png};
 use crate::math::Affine3x4;
-use crate::mesh::{Finish, Lamp, Mesh, PUFF, Point, Textures};
+use crate::mesh::{Finish, Lamp, Mesh, PUFF, Point, Textures, ball};
 use crate::person::Held;
 use crate::renderer::CameraBasisEcho;
 
@@ -18,7 +18,7 @@ pub struct Effects {
     pub frames: Vec<EffectFrame>,
 }
 
-/// What hangs in the air in one frame; places are in blocks of the world.
+/// What hangs in the air in one moment; places are in blocks of the world.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct EffectFrame {
@@ -163,7 +163,7 @@ impl Sprite {
             })
         });
         let finish = Finish {
-            flags: PUFF,
+            flags: self.along.map_or_else(|| ball(self.turn), |_| PUFF),
             tint: self.color.map(|c| c.powf(2.2)),
             emission: self.glow,
             gloss: self.opacity,

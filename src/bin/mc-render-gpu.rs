@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use std::sync::mpsc::sync_channel;
 use std::time::Instant;
 
-use mc_render::gpu::{Denoiser, Gpu, Pixel, Quality, Rgb, View, develop, filtered};
+use mc_render::gpu::{Denoiser, Gpu, Moment, Pixel, Quality, Rgb, View, develop, filtered};
 use mc_render::preview::write_image_output;
 use mc_render::shot::{Shot, Stage};
 
@@ -136,13 +136,18 @@ fn draw(shot: &Path, out: &Path, options: &Options) -> Result<(), String> {
         });
         for (frame, file) in frames {
             let view = View {
-                camera: shot.camera_at(frame),
                 origin: stage.origin,
                 light: shot.light,
                 frame: frame as u32,
             };
-            let moving = stage.moving(&shot, frame);
-            let pixels = gpu.trace(&mut still, &moving, &stage.images.list, view, quality)?;
+            let first = frame * shot.shutter.moments;
+            let moments: Vec<Moment> = (first..first + shot.shutter.moments)
+                .map(|moment| Moment {
+                    camera: shot.camera_at(moment),
+                    moving: stage.moving(&shot, moment),
+                })
+                .collect();
+            let pixels = gpu.trace(&mut still, &moments, &stage.images.list, view, quality)?;
             if send_traced.send((file, pixels)).is_err() {
                 break;
             }

@@ -14,6 +14,15 @@ pub const WATER: u32 = 4;
 pub const LEAF: u32 = 8;
 /// A small cloud: light scatters in it both ways, and `gloss` says how dense it is.
 pub const PUFF: u32 = 16;
+/// A puff that faces the camera and is shaded as a ball; its turn is in the upper half of the flags.
+pub const BALL: u32 = 32;
+const TURN_SHIFT: u32 = 16;
+
+/// Flags of a ball turned by `radians` around the line of sight.
+pub fn ball(radians: f64) -> u32 {
+    let part = (radians / std::f64::consts::TAU).rem_euclid(1.0);
+    PUFF | BALL | (((part * 65536.0) as u32 & 0xffff) << TURN_SHIFT)
+}
 
 /// Holes and overlays lie this far in front of the face they share a plane with.
 const OVERLAY_LIFT: f32 = 0.000_6;

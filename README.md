@@ -183,6 +183,8 @@ mc-render-gpu --shot shot.json --assets render-assets.zip --out still.png --draf
 
 A prop is placed by x, y, z, yaw, pitch and roll. Sprites face the camera and scatter light like small clouds; `along` lays one along a direction, as a spark. Chunks are boxes cut out of a texture, and flashes light the scene for one frame.
 
+`"shutter": { "open": 0.5, "moments": 8 }` smears what moves: a frame is put together from that many moments, spread over the part of the frame that the shutter stays open. People, props and effects then list every moment, eight for each frame here.
+
 `--denoiser <libOpenImageDenoise.so>` cleans noise with [Open Image Denoise](https://www.openimagedenoise.org) 2 instead of the filter built in, which keeps more detail.
 
 Not drawn yet: the second magazine of a reload, tints of display entities, and light from invisible `minecraft:light` blocks.

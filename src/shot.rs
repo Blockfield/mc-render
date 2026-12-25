@@ -27,6 +27,8 @@ pub struct Shot {
     #[serde(default = "default_fps")]
     pub fps: f64,
     #[serde(default)]
+    pub shutter: Shutter,
+    #[serde(default)]
     pub light: Light,
     #[serde(default)]
     pub actors: Vec<Actor>,
@@ -64,6 +66,27 @@ impl Default for Light {
             sun: [135.0, 38.0],
             haze: 0.0010,
             exposure: 0.0,
+        }
+    }
+}
+
+/// How long a frame gathers light, which smears whatever moves meanwhile.
+///
+/// People, props and effects then list every moment of every frame, one frame after another.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Shutter {
+    /// The part of a frame that the shutter stays open; films keep to a half.
+    pub open: f64,
+    /// Moments that a frame is put together from.
+    pub moments: usize,
+}
+
+impl Default for Shutter {
+    fn default() -> Self {
+        Self {
+            open: 0.5,
+            moments: 1,
         }
     }
 }
@@ -120,19 +143,27 @@ impl Shot {
         let mut shot: Self =
             serde_json::from_slice(bytes).map_err(|e| format!("invalid shot: {e}"))?;
         shot.camera = shot.camera.normalized();
+        if shot.shutter.moments == 0 || !(0.0..=1.0).contains(&shot.shutter.open) {
+            return Err("invalid shot: the shutter needs moments and opens for 0 to 1".to_owned());
+        }
         if !shot.flight.is_sorted_by(|a, b| a.second < b.second) {
             return Err("invalid shot: flight goes back in time".to_owned());
         }
         Ok(shot)
     }
 
-    /// The camera of a frame: a cubic curve through the keys of the flight.
-    pub fn camera_at(&self, frame: usize) -> Camera {
+    /// The camera at a moment: a cubic curve through the keys of the flight.
+    ///
+    /// Moments are counted through the clip, as in the lists of people, props and effects.
+    pub fn camera_at(&self, moment: usize) -> Camera {
         let keys = &self.flight;
         let (Some(first), Some(last)) = (keys.first(), keys.last()) else {
             return self.camera;
         };
-        let now = (frame as f64 / self.fps).clamp(first.second, last.second);
+        let Shutter { open, moments } = self.shutter;
+        let part = (moment % moments) as f64 / moments as f64;
+        let now =
+            (((moment / moments) as f64 + open * part) / self.fps).clamp(first.second, last.second);
         let next = keys
             .partition_point(|k| k.second <= now)
             .min(keys.len() - 1);
@@ -202,8 +233,8 @@ impl Stage {
         })
     }
 
-    /// Everybody as they stand in `frame`, and what flies around them.
-    pub fn moving(&mut self, shot: &Shot, frame: usize) -> Mesh {
+    /// Everybody as they stand at `moment`, and what flies around them.
+    pub fn moving(&mut self, shot: &Shot, moment: usize) -> Mesh {
         let mut mesh = Mesh::default();
         for (index, actor) in shot.actors.iter().enumerate() {
             let [x, y, z] = std::array::from_fn(|i| actor.at[i] - self.origin[i]);
@@ -211,15 +242,15 @@ impl Stage {
             let place = Affine3x4::translation(x, y, z)
                 .mul(&Affine3x4::from_axis_angle(0.0, 1.0, 0.0, turn));
             self.cast
-                .add(index, frame, &place, &mut mesh, &mut self.images);
+                .add(index, moment, &place, &mut mesh, &mut self.images);
         }
         for (prop, model) in shot.props.iter().zip(&self.props) {
-            if let Some(place) = prop.place(frame, self.origin) {
+            if let Some(place) = prop.place(moment, self.origin) {
                 model.add(&model.at_rest(), &place, &mut mesh, &mut self.images);
             }
         }
-        if let Some(effects) = shot.effects.frames.get(frame) {
-            let view = shot.camera_at(frame).basis_echo().1;
+        if let Some(effects) = shot.effects.frames.get(moment) {
+            let view = shot.camera_at(moment).basis_echo().1;
             let images = &mut self.images;
             effects.add(&self.effect_images, self.origin, &view, &mut mesh, images);
         }
@@ -303,5 +334,21 @@ mod tests {
         assert_eq!([x(0), x(10), x(30), x(99)], [0.0, 4.0, 6.0, 6.0]);
         assert!((0..30).all(|f| x(f) < x(f + 1)));
         assert_eq!(shot.camera_at(30).fov, 40.0);
+    }
+
+    #[test]
+    fn an_open_shutter_splits_a_frame_into_moments() {
+        let shot = Shot::parse(
+            br#"{"world": "w", "fps": 10, "shutter": {"open": 0.5, "moments": 4},
+                "camera": {"x": 0, "y": 0, "z": 0}, "flight": [
+                {"second": 0, "x": 0, "y": 5, "z": 0, "yaw": 0, "pitch": 0, "fov": 60},
+                {"second": 1, "x": 4, "y": 5, "z": 0, "yaw": 0, "pitch": 0, "fov": 60},
+                {"second": 2, "x": 8, "y": 5, "z": 0, "yaw": 0, "pitch": 0, "fov": 60}]}"#,
+        )
+        .unwrap();
+        let x = |moment| shot.camera_at(moment).x;
+        assert_eq!(x(10 * 4), 4.0);
+        let (step, pause) = (x(43) - x(42), x(44) - x(43));
+        assert!(step > 0.0 && pause > 4.0 * step, "{step} {pause}");
     }
 }

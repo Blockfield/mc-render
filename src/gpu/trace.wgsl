@@ -64,6 +64,7 @@ const GLASS = 2u;
 const WATER = 4u;
 const LEAF = 8u;
 const PUFF = 16u;
+const BALL = 32u;
 const PI = 3.14159265;
 const FAR = 2000.0;
 const LAMP_RADIUS = 0.35;
@@ -72,6 +73,8 @@ const GLOW_POWER = 5.0;
 const LEAF_THROUGH = 0.35;
 // How much more of the light goes on through a puff than turns back.
 const PUFF_FORWARD = 0.45;
+// Light that a puff sends on many times over reaches farther than one ray would.
+const PUFF_SHADE = 0.4;
 const HAZE_HEIGHT = 24.0;
 const HAZE_REACH = 260.0;
 const CANDIDATES = 8u;
@@ -170,9 +173,31 @@ fn surface_at(i: u32) -> Surface {
     return moving[i - still];
 }
 
-fn texel(s: Surface, bary: vec2f) -> vec4f {
-    let uv = vec2f(s.uv0x, s.uv0y) * (1.0 - bary.x - bary.y)
+fn place_on(s: Surface, bary: vec2f) -> vec2f {
+    return vec2f(s.uv0x, s.uv0y) * (1.0 - bary.x - bary.y)
         + vec2f(s.uv1x, s.uv1y) * bary.x + vec2f(s.uv2x, s.uv2y) * bary.y;
+}
+
+// Where a ball is met, one point for a whole texel: right, up and toward the eye, 0 to 1.
+fn on_ball(s: Surface, bary: vec2f) -> vec3f {
+    let image = images[s.texture];
+    let size = vec2f(f32(image.width), f32(image.height));
+    let uv = (floor(place_on(s, bary) * size) + 0.5) / size;
+    let flat_part = vec2f(2.0 * uv.x - 1.0, 1.0 - 2.0 * uv.y);
+    return vec3f(flat_part, sqrt(max(0.0, 1.0 - dot(flat_part, flat_part))));
+}
+
+fn ball_normal(s: Surface, on: vec3f) -> vec3f {
+    let turn = f32(s.flags >> 16u) / 65536.0 * 2.0 * PI;
+    let right = normalize(params.right.xyz);
+    let up = normalize(params.up.xyz);
+    let across = right * cos(turn) + up * sin(turn);
+    let along = up * cos(turn) - right * sin(turn);
+    return normalize(across * on.x + along * on.y - params.forward.xyz * on.z + vec3f(0.0, 1e-5, 0.0));
+}
+
+fn texel(s: Surface, bary: vec2f) -> vec4f {
+    let uv = place_on(s, bary);
     let image = images[s.texture];
     let size = vec2f(f32(image.width), f32(image.height));
     let at = min(vec2u(max(uv, vec2f(0.0)) * size), vec2u(image.width - 1u, image.height - 1u));
@@ -193,7 +218,12 @@ fn stops(surface: u32, bary: vec2f, shadow: bool) -> bool {
     let alpha = texel(s, bary).a;
     if (s.flags & GLASS) != 0u { return random() < alpha; }
     // Fire casts no shadow.
-    if (s.flags & PUFF) != 0u { return random() < alpha * s.gloss * select(1.0, 1.0 - min(s.emission, 1.0), shadow); }
+    if (s.flags & PUFF) != 0u {
+        var thick = alpha * s.gloss;
+        if (s.flags & BALL) != 0u { thick *= min(1.5 * on_ball(s, bary).z, 1.0); }
+        if shadow { thick *= PUFF_SHADE * (1.0 - min(s.emission, 1.0)); }
+        return random() < thick;
+    }
     return alpha > 0.5;
 }
 
@@ -331,7 +361,10 @@ fn main(@builtin(global_invocation_id) place: vec3u) {
         }
         let s = surface_at(hit.surface);
         let geometric = vec3f(s.nx, s.ny, s.nz);
-        let n = select(geometric, -geometric, dot(geometric, dir) > 0.0);
+        let ball = (s.flags & BALL) != 0u;
+        var on = vec3f(0.0, 0.0, 1.0);
+        var n = select(geometric, -geometric, dot(geometric, dir) > 0.0);
+        if ball { on = on_ball(s, hit.bary); n = ball_normal(s, on); }
         let px = texel(s, hit.bary);
         let albedo = decode(px.rgb) * vec3f(s.tr, s.tg, s.tb);
         let p = origin + dir * hit.t + n * 0.0008;
@@ -374,14 +407,16 @@ fn main(@builtin(global_invocation_id) place: vec3u) {
         if (s.flags & PUFF) != 0u {
             let inside = origin + dir * hit.t;
             if mirror {
-                let c = first_albedo * GLOW_POWER * s.emission;
+                let c = first_albedo * GLOW_POWER * s.emission * select(1.0, mix(0.45, 1.1, on.z), ball);
                 if bounce == 0u { out.plain += vec4f(c * clear, 0.0); } else { light += through * c; }
             }
             let to_sun = toward_sun(draw(bounce, 0u));
             if !blocked(inside, to_sun, FAR) {
                 let g = PUFF_FORWARD;
                 let bend = 1.0 + g * g - 2.0 * g * dot(dir, to_sun);
-                light += through * params.sun_color.rgb * (1.0 - g * g) / (4.0 * PI * bend * sqrt(bend));
+                // The side of a ball that looks at the sun is brighter; the mean stays 1.
+                let side = select(1.0, 0.4 + 1.6 * max(dot(n, to_sun) + 0.5, 0.0) / 1.5, ball);
+                light += side * through * params.sun_color.rgb * (1.0 - g * g) / (4.0 * PI * bend * sqrt(bend));
             }
             light += all_lamps(inside, n, through, true);
             let keep = clamp(max(through.r, max(through.g, through.b)), 0.05, 0.95);
