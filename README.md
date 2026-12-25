@@ -130,6 +130,67 @@ mc-render check-flicker --item blockfield:drone --assets-dir mod/client/src/main
 
 What the game does, from its code: near plane 0.05, far plane four render distances, `LEQUAL`, the main buffer turned into `DEPTH32F_STENCIL8` by TaCZ (as fine as 24 bits beyond 0.1 blocks), `VIEW_OFFSET_Z_LAYERING` on armour and wearables, and wearables drawn in the order of Blockfield's `UniformModel`. What is assumed: the video card interpolates depth without an error of its own; the shin is drawn before the knee pad (Java shuffles the two at every start of the client); quads too small to show are drawn, though the client skips them. Shader packs and blocks as the world draws them are not covered; a block is checked as its item.
 
+## Traced light on a video card
+
+`mc-render-gpu` is a separate binary for promotional stills: the same worlds and people as above, lit by path tracing with a sun, bounced light, glowing blocks, haze, water and glass. It needs a Vulkan driver with `VK_KHR_ray_query`; the ordinary `mc-render` does not change and needs no video card.
+
+```bash
+cargo install --locked --features gpu --bin mc-render-gpu --git https://github.com/Blockfield/mc-render.git
+mc-render-gpu --check
+mc-render-gpu --shot shot.json --assets render-assets.zip --out still.png --draft
+```
+
+```json
+{
+  "world": "world.zip",
+  "radius": 160,
+  "camera": { "x": 60.5, "y": 72.6, "z": 1.5, "yaw": 82, "pitch": 2, "fov": 60, "width": 1920, "height": 1080 },
+  "light": { "sun": [250, 24], "haze": 0.001, "exposure": 0 },
+  "actors": [{ "at": [55, 71, 2], "yaw": 262, "person": {
+    "skin": "steve.png",
+    "frames": [{
+      "body": [0, 0, 0, 0, 0, 0],
+      "parts": [[0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0], [-5, 2, 0, 0, 0, 0, 0], [5, 2, 0, 0, 0, 0, 0], [-1.9, 12, 0, 0, 0, 0, 0], [1.9, 12, 0, 0, 0, 0, 0]]
+    }]
+  } }]
+}
+```
+
+`sun` is the yaw it is seen at and its height in degrees. `person` is a tile of a `preview-person` scene, and `--frame` picks its pose. `--draft` takes 8 samples per pixel, the default is 256, and `--samples` sets any other number.
+
+`--frames 0..300 --out <folder>` draws a clip and leaves out frames that are already there, so an interrupted one goes on where it stopped. `flight` moves the camera smoothly through keys; `fps` is 60 by default:
+
+```json
+"flight": [
+  { "second": 0, "x": 60.5, "y": 72.6, "z": 1.5, "yaw": 82, "pitch": 2, "fov": 60 },
+  { "second": 5, "x": 48, "y": 74, "z": 6, "yaw": 120, "pitch": 8, "fov": 50 }
+]
+```
+
+`props` are models that fly on their own, and `effects` hold what hangs in the air. Both list every frame of the clip, as do the `frames` of a person:
+
+```json
+"props": [{ "model": { "gun": { "geo": "rocket.json", "texture": "rocket.png", "scale": 1 } }, "frames": [[60, 73, 2, 262, 0, 0], null] }],
+"effects": {
+  "textures": ["smoke.png", "stone.png"],
+  "frames": [{
+    "sprites": [{ "texture": 0, "at": [60, 73, 2], "size": [0.5, 0.5], "turn": 0.3, "color": [1, 0.6, 0.2], "opacity": 0.8, "glow": 2 }],
+    "chunks": [{ "texture": 1, "at": [58, 74, 2], "size": [0.4, 0.4, 0.4], "turn": [0, 1, 0, 0.5], "piece": [0, 0, 1] }],
+    "flashes": [{ "at": [60, 73, 2], "color": [10, 6, 3] }]
+  }]
+}
+```
+
+A prop is placed by x, y, z, yaw, pitch and roll. Sprites face the camera and scatter light like small clouds; `along` lays one along a direction, as a spark. Chunks are boxes cut out of a texture, and flashes light the scene for one frame. A chunk that lies still, such as a stain, is named once in `stays` next to `frames`: `{ "from": 12, "chunk": { … } }` keeps it from the thirteenth entry of `frames` to the end.
+
+`"shutter": { "open": 0.5, "moments": 8 }` smears what moves: a frame is put together from that many moments, spread over the part of the frame that the shutter stays open. People, props and effects then list every moment, eight for each frame here.
+
+`--denoiser <libOpenImageDenoise.so>` cleans noise with [Open Image Denoise](https://www.openimagedenoise.org) 2 instead of the filter built in, which keeps more detail. With `--draft` it works in its fast mode.
+
+`--barrels` prints where the gun of every actor ends and points in each frame, as if they stood at zero and faced north, so that shots can start at the muzzle.
+
+Not drawn yet: the second magazine of a reload, tints of display entities, and light from invisible `minecraft:light` blocks.
+
 ## License
 
 [MIT](LICENSE)

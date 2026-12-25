@@ -16,4 +16,5 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test --locked
+      - run: cargo clippy --all-targets --features gpu -- -D warnings
+      - run: cargo test --locked --features gpu

@@ -11,6 +11,8 @@ use crate::assets::{AssetPack, decode_png};
 use crate::bedrock::{BedrockBone, BedrockModel, BedrockPose};
 use crate::cloth::Wind;
 use crate::depth::{DepthMode, GameDepth};
+#[cfg(feature = "gpu")]
+use crate::math::Vec3;
 use crate::math::{Aabb, Affine3x4};
 use crate::optics::Viewer;
 use crate::player::{
@@ -25,12 +27,20 @@ use crate::preview::{
 };
 use crate::renderer::Camera;
 use crate::tacz::GunState;
+#[cfg(feature = "gpu")]
+use crate::{
+    assets::TexImage,
+    bedrock::BedrockQuad,
+    mesh::{Finish, GLOWS, Mesh, Textures},
+};
 
 const FRAMES_AT_ONCE: usize = 24;
 const SKIN_PARTS: [&str; 6] = [
     "head", "torso", "rightArm", "leftArm", "rightLeg", "leftLeg",
 ];
 const LARGEST_SIDE: u32 = 4096;
+#[cfg(feature = "gpu")]
+const GUN_GLOSS: f32 = 0.5;
 
 /// A picture or video of one or more posed players.
 #[derive(Debug, Clone, Deserialize)]
@@ -610,6 +620,231 @@ impl Person {
     }
 }
 
+/// Models of people, each file loaded once.
+struct Models<'a> {
+    vanilla: Option<&'a Path>,
+    game_order: bool,
+    held: Vec<(&'a Held, Arc<HeldModel>)>,
+    worn: FxHashMap<&'a [PathBuf; 2], Arc<Wearable>>,
+}
+
+impl<'a> Models<'a> {
+    fn new(vanilla: Option<&'a Path>, game_order: bool) -> Self {
+        Self {
+            vanilla,
+            game_order,
+            held: Vec::new(),
+            worn: FxHashMap::default(),
+        }
+    }
+
+    fn dress(
+        &mut self,
+        tile: &'a PersonTile,
+    ) -> Result<(PlayerRenderAssets, Option<Arc<HeldModel>>), String> {
+        for files in &tile.wearables {
+            if !self.worn.contains_key(files) {
+                let mut model = Wearable::load(&files[0], &files[1])?;
+                if self.game_order {
+                    model.draw_in_game_order();
+                }
+                self.worn.insert(files, Arc::new(model));
+            }
+        }
+        let held = match &tile.held {
+            None => None,
+            Some(held) => match self.held.iter().find(|(known, _)| *known == held) {
+                Some((_, model)) => Some(model.clone()),
+                None => {
+                    let model = Arc::new(HeldModel::load(held, self.vanilla)?);
+                    self.held.push((held, model.clone()));
+                    Some(model)
+                }
+            },
+        };
+        let assets = PlayerRenderAssets::from_appearance(&CharacterAppearance {
+            skin: tile.skin.as_deref().map(load_player_skin).transpose()?,
+            slim: tile.slim,
+            wearables: tile
+                .wearables
+                .iter()
+                .map(|files| self.worn[files].clone())
+                .collect(),
+            ..CharacterAppearance::default()
+        });
+        Ok((assets, held))
+    }
+}
+
+impl PersonTile {
+    fn poses(&self) -> Vec<Posed> {
+        self.frames
+            .iter()
+            .map(|frame| Posed::new(frame, self.slim))
+            .collect()
+    }
+}
+
+/// People who stand in a world instead of on a sheet of tiles.
+#[cfg(feature = "gpu")]
+pub(crate) struct Cast {
+    people: Vec<(PlayerRenderAssets, Option<Arc<HeldModel>>, Vec<Posed>)>,
+}
+
+#[cfg(feature = "gpu")]
+impl Cast {
+    pub(crate) fn load(tiles: &[&PersonTile], vanilla: Option<&Path>) -> Result<Self, String> {
+        let mut models = Models::new(vanilla, false);
+        let people = tiles
+            .iter()
+            .map(|tile| {
+                if tile.frames.is_empty() {
+                    return Err("a person needs at least one frame".to_owned());
+                }
+                let (assets, held) = models.dress(tile)?;
+                Ok((assets, held, tile.poses()))
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Self { people })
+    }
+
+    /// Where the gun of person `index` ends in every frame, and where it points; none without a gun.
+    pub(crate) fn barrels(&self, index: usize) -> Option<Vec<[[f64; 3]; 2]>> {
+        let (_, held, poses) = &self.people[index];
+        let held = held.as_deref()?;
+        let HeldModel::Gun(gun, _) = held else {
+            return None;
+        };
+        let &bone = gun.model.bone_index.get("muzzle_flash")?;
+        let [x, y, z] = gun.model.bones[bone].pivot;
+        let ends = poses.iter().map(|posed| {
+            let (root, bones) = &held.placed(posed)[0];
+            let matrix = root.mul(&bones.world_mats[bone]);
+            let (dx, dy, dz) = matrix.apply_dir(0.0, 0.0, -1.0);
+            let ahead = Vec3::new(dx, dy, dz).normalized();
+            [
+                matrix.apply_point(x, y, z).into(),
+                [ahead.x, ahead.y, ahead.z],
+            ]
+        });
+        Some(ends.collect())
+    }
+
+    /// Adds person `index` as posed in `frame`, with the feet at `place`.
+    pub(crate) fn add(
+        &self,
+        index: usize,
+        frame: usize,
+        place: &Affine3x4,
+        into: &mut Mesh,
+        images: &mut Textures,
+    ) {
+        let (assets, held, poses) = &self.people[index];
+        let posed = &poses[frame % poses.len()];
+        let mut put = |quads: &[BedrockQuad], world: &Affine3x4, image: &Arc<TexImage>| {
+            let world = place.mul(world);
+            add_quads(quads, &world, image, Finish::default(), into, images);
+        };
+        for (quads, world) in assets.visible_skin(&posed.player) {
+            put(quads, &world, &assets.skin);
+        }
+        for worn in &assets.wearables {
+            for (quads, world) in worn.posed_quads(&posed.player) {
+                put(&quads, &world, &worn.texture);
+            }
+        }
+        if let Some(held) = held {
+            held.add(&held.placed(posed), place, into, images);
+        }
+    }
+}
+
+#[cfg(feature = "gpu")]
+impl HeldModel {
+    /// Adds the model as `placed`, all of it moved by `place`.
+    pub(crate) fn add(
+        &self,
+        placed: &[Placed],
+        place: &Affine3x4,
+        into: &mut Mesh,
+        images: &mut Textures,
+    ) {
+        for (root, bones) in placed {
+            let root = place.mul(root);
+            match self {
+                Self::Gun(gun, _) => {
+                    let steel = Finish {
+                        gloss: GUN_GLOSS,
+                        ..Finish::default()
+                    };
+                    for (i, bone) in shown_bones(&gun.model, bones) {
+                        let world = root.mul(&bones.world_mats[i]);
+                        add_quads(&bone.quads, &world, &gun.texture, steel, into, images);
+                    }
+                }
+                Self::Item(item) => {
+                    for batch in &item.batches {
+                        let finish = Finish {
+                            tint: batch.tint.map(|v| v.powf(2.2)),
+                            flags: if batch.emissive { GLOWS } else { 0 },
+                            emission: if batch.emissive { 0.5 } else { 0.0 },
+                            ..Finish::default()
+                        };
+                        add_quads(&batch.quads, &root, &batch.texture, finish, into, images);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "gpu")]
+fn add_quads(
+    quads: &[BedrockQuad],
+    world: &Affine3x4,
+    image: &Arc<TexImage>,
+    finish: Finish,
+    into: &mut Mesh,
+    images: &mut Textures,
+) {
+    let id = images.id(image);
+    for quad in quads {
+        add_quad(quad, world, (id, image), finish, into);
+    }
+}
+
+#[cfg(feature = "gpu")]
+fn add_quad(
+    quad: &BedrockQuad,
+    world: &Affine3x4,
+    image: (u32, &TexImage),
+    finish: Finish,
+    into: &mut Mesh,
+) {
+    let corners = quad.verts.map(|v| {
+        let (x, y, z) = world.apply_point(f64::from(v[0]), f64::from(v[1]), f64::from(v[2]));
+        [x as f32, y as f32, z as f32]
+    });
+    let across = |to: usize, from: usize| -> [f32; 3] {
+        std::array::from_fn(|k| corners[to][k] - corners[from][k])
+    };
+    let (a, b) = (across(2, 0), across(3, 1));
+    let normal = [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ];
+    let [x, y, z] = quad.normal.map(f64::from);
+    let (x, y, z) = world.apply_dir(x, y, z);
+    let outward = f64::from(normal[0]) * x + f64::from(normal[1]) * y + f64::from(normal[2]) * z;
+    let normal = if outward < 0.0 {
+        normal.map(|v| -v)
+    } else {
+        normal
+    };
+    into.polygon(&corners, &quad.uvs, normal, image, finish);
+}
+
 /// A scene with its models loaded and its cameras placed.
 pub struct People {
     pub(crate) tiles: Vec<Person>,
@@ -626,49 +861,19 @@ pub struct People {
 impl People {
     /// Loads every model of `scene` once and fits one camera to all frames of every group.
     pub fn load(scene: &PersonScene, vanilla: Option<&Path>) -> Result<Self, String> {
-        let mut held_models: Vec<(&Held, Arc<HeldModel>)> = Vec::new();
-        let mut worn: FxHashMap<&[PathBuf; 2], Arc<Wearable>> = FxHashMap::default();
+        let mut models = Models::new(vanilla, scene.game_depth.is_some());
         let mut tiles = Vec::with_capacity(scene.tiles.len());
-        let unplaced = StudioCam::enclosing(&[[0.0; 3]], 0.0, 0.0, scene.width, scene.height, 0);
+        let camera = StudioCam::enclosing(&[[0.0; 3]], 0.0, 0.0, scene.width, scene.height, 0);
         for tile in &scene.tiles {
-            for files in &tile.wearables {
-                if !worn.contains_key(files) {
-                    let mut model = Wearable::load(&files[0], &files[1])?;
-                    if scene.game_depth.is_some() {
-                        model.draw_in_game_order();
-                    }
-                    worn.insert(files, Arc::new(model));
-                }
-            }
-            let held = match &tile.held {
-                None => None,
-                Some(held) => match held_models.iter().find(|(known, _)| *known == held) {
-                    Some((_, model)) => Some(model.clone()),
-                    None => {
-                        let model = Arc::new(HeldModel::load(held, vanilla)?);
-                        held_models.push((held, model.clone()));
-                        Some(model)
-                    }
-                },
-            };
-            let skin = tile.skin.as_deref().map(load_player_skin).transpose()?;
+            let (assets, held) = models.dress(tile)?;
             tiles.push(Person {
                 label: tile.label.clone(),
-                assets: PlayerRenderAssets::from_appearance(&CharacterAppearance {
-                    skin,
-                    slim: tile.slim,
-                    wearables: tile.wearables.iter().map(|w| worn[w].clone()).collect(),
-                    ..CharacterAppearance::default()
-                }),
+                assets,
                 held,
-                poses: tile
-                    .frames
-                    .iter()
-                    .map(|f| Posed::new(f, tile.slim))
-                    .collect(),
+                poses: tile.poses(),
                 looped: tile.looped,
                 light: scene.light,
-                camera: unplaced,
+                camera,
                 floor: None,
             });
         }

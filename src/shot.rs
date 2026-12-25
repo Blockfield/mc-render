@@ -1,0 +1,371 @@
+//! A shot: a camera, a world, people in it and the light they stand in (`mc-render-gpu`).
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde::Deserialize;
+
+use crate::assets::{AssetPack, CloudPattern, TexImage, Texel};
+use crate::effects::{Effects, Prop};
+use crate::math::Affine3x4;
+use crate::mesh::{Finish, LEAF, Mesh, Point, Textures};
+use crate::person::{Cast, HeldModel, PersonTile};
+use crate::renderer::{Camera, raster};
+use crate::world::load_world;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Shot {
+    pub world: PathBuf,
+    /// Terrain farther from the camera than this many blocks is left out.
+    #[serde(default = "default_radius")]
+    pub radius: f64,
+    /// Size of the picture, and where a still is taken from.
+    pub camera: Camera,
+    /// Where the camera flies; without it the camera stands.
+    #[serde(default)]
+    pub flight: Vec<Key>,
+    #[serde(default = "default_fps")]
+    pub fps: f64,
+    #[serde(default)]
+    pub shutter: Shutter,
+    #[serde(default)]
+    pub light: Light,
+    #[serde(default)]
+    pub actors: Vec<Actor>,
+    #[serde(default)]
+    pub props: Vec<Prop>,
+    #[serde(default)]
+    pub effects: Effects,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Actor {
+    /// Where the feet stand, in blocks of the world.
+    pub at: [f64; 3],
+    /// Which way the person faces, as the yaw of a player.
+    #[serde(default)]
+    pub yaw: f64,
+    pub person: PersonTile,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Light {
+    /// Where the sun is seen from the ground: yaw of a player and degrees over the horizon.
+    pub sun: [f64; 2],
+    /// How much haze one block of air holds near the ground.
+    pub haze: f32,
+    /// Stops of exposure on top of the measured one.
+    pub exposure: f32,
+}
+
+impl Default for Light {
+    fn default() -> Self {
+        Self {
+            sun: [135.0, 38.0],
+            haze: 0.0010,
+            exposure: 0.0,
+        }
+    }
+}
+
+/// How long a frame gathers light, which smears whatever moves meanwhile.
+///
+/// People, props and effects then list every moment of every frame, one frame after another.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Shutter {
+    /// The part of a frame that the shutter stays open; films keep to a half.
+    pub open: f64,
+    /// Moments that a frame is put together from.
+    pub moments: usize,
+}
+
+impl Default for Shutter {
+    fn default() -> Self {
+        Self {
+            open: 0.5,
+            moments: 1,
+        }
+    }
+}
+
+/// A place on the way of the camera; between two of them it moves smoothly.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Key {
+    pub second: f64,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub yaw: f64,
+    pub pitch: f64,
+    pub fov: f64,
+}
+
+impl Key {
+    fn numbers(&self) -> [f64; 6] {
+        [self.x, self.y, self.z, self.yaw, self.pitch, self.fov]
+    }
+}
+
+fn default_fps() -> f64 {
+    60.0
+}
+
+fn default_radius() -> f64 {
+    160.0
+}
+
+/// Vanilla people face north, which is yaw 180.
+const FACING: f64 = 180.0;
+
+const CLOUD_CELL: i32 = 12;
+const CLOUD_HEIGHT: [f64; 2] = [192.33, 196.33];
+/// How far around the camera clouds are drawn, in cells.
+const CLOUD_REACH: i32 = 64;
+
+/// The triangles of a shot around `origin`, still parts and moving parts apart.
+pub struct Stage {
+    pub origin: [f64; 3],
+    pub terrain: Mesh,
+    /// Clouds of the game; they cast no shadow, so a shot never darkens by surprise.
+    pub clouds: Mesh,
+    pub images: Textures,
+    cast: Cast,
+    props: Vec<HeldModel>,
+    effect_images: Vec<Arc<TexImage>>,
+}
+
+impl Shot {
+    pub fn parse(bytes: &[u8]) -> Result<Self, String> {
+        let mut shot: Self =
+            serde_json::from_slice(bytes).map_err(|e| format!("invalid shot: {e}"))?;
+        shot.camera = shot.camera.normalized();
+        if shot.shutter.moments == 0 || !(0.0..=1.0).contains(&shot.shutter.open) {
+            return Err("invalid shot: the shutter needs moments and opens for 0 to 1".to_owned());
+        }
+        if !shot.flight.is_sorted_by(|a, b| a.second < b.second) {
+            return Err("invalid shot: flight goes back in time".to_owned());
+        }
+        Ok(shot)
+    }
+
+    /// The camera at a moment: a cubic curve through the keys of the flight.
+    ///
+    /// Moments are counted through the clip, as in the lists of people, props and effects.
+    pub fn camera_at(&self, moment: usize) -> Camera {
+        let keys = &self.flight;
+        let (Some(first), Some(last)) = (keys.first(), keys.last()) else {
+            return self.camera;
+        };
+        let Shutter { open, moments } = self.shutter;
+        let part = (moment % moments) as f64 / moments as f64;
+        let now =
+            (((moment / moments) as f64 + open * part) / self.fps).clamp(first.second, last.second);
+        let next = keys
+            .partition_point(|k| k.second <= now)
+            .min(keys.len() - 1);
+        let from = next.saturating_sub(1);
+        let slope = |at: usize, i: usize| {
+            let (a, b) = (
+                &keys[at.saturating_sub(1)],
+                &keys[(at + 1).min(keys.len() - 1)],
+            );
+            if at == 0 || at + 1 == keys.len() {
+                return 0.0;
+            }
+            (b.numbers()[i] - a.numbers()[i]) / (b.second - a.second)
+        };
+        let span = keys[next].second - keys[from].second;
+        let t = if span > 0.0 {
+            (now - keys[from].second) / span
+        } else {
+            0.0
+        };
+        let [x, y, z, yaw, pitch, fov] = std::array::from_fn(|i| {
+            let (a, b) = (keys[from].numbers()[i], keys[next].numbers()[i]);
+            let (t2, t3) = (t * t, t * t * t);
+            a * (2.0 * t3 - 3.0 * t2 + 1.0)
+                + b * (3.0 * t2 - 2.0 * t3)
+                + slope(from, i) * span * (t3 - 2.0 * t2 + t)
+                + slope(next, i) * span * (t3 - t2)
+        });
+        Camera {
+            x,
+            y,
+            z,
+            yaw,
+            pitch,
+            fov,
+            ..self.camera
+        }
+    }
+}
+
+impl Stage {
+    pub fn load(shot: &Shot, assets: Option<&Path>) -> Result<Self, String> {
+        let pack = assets.map(AssetPack::open).transpose()?;
+        let world = load_world(&shot.world, pack.as_ref())?;
+        let eye = shot.camera_at(0);
+        let origin = [eye.x, eye.y, eye.z].map(f64::floor);
+        let mut terrain = Mesh::default();
+        let mut images = Textures::default();
+        raster::terrain(&world, eye, shot.radius, origin, &mut terrain, &mut images);
+        let mut clouds = Mesh::default();
+        if let Some(pattern) = pack.as_ref().and_then(|pack| pack.clouds.as_ref()) {
+            add_clouds(pattern, origin, &mut clouds, &mut images);
+        }
+        let tiles: Vec<&PersonTile> = shot.actors.iter().map(|actor| &actor.person).collect();
+        Ok(Self {
+            origin,
+            terrain,
+            clouds,
+            images,
+            cast: Cast::load(&tiles, assets)?,
+            props: shot
+                .props
+                .iter()
+                .map(|prop| HeldModel::load(&prop.model, assets))
+                .collect::<Result<_, _>>()?,
+            effect_images: shot.effects.load()?,
+        })
+    }
+
+    /// Everybody as they stand at `moment`, and what flies around them.
+    pub fn moving(&mut self, shot: &Shot, moment: usize) -> Mesh {
+        let mut mesh = Mesh::default();
+        for (index, actor) in shot.actors.iter().enumerate() {
+            let [x, y, z] = std::array::from_fn(|i| actor.at[i] - self.origin[i]);
+            let turn = (FACING - actor.yaw).to_radians();
+            let place = Affine3x4::translation(x, y, z)
+                .mul(&Affine3x4::from_axis_angle(0.0, 1.0, 0.0, turn));
+            self.cast
+                .add(index, moment, &place, &mut mesh, &mut self.images);
+        }
+        for (prop, model) in shot.props.iter().zip(&self.props) {
+            if let Some(place) = prop.place(moment, self.origin) {
+                model.add(&model.at_rest(), &place, &mut mesh, &mut self.images);
+            }
+        }
+        if let Some(effects) = shot.effects.frames.get(moment) {
+            let view = shot.camera_at(moment).basis_echo().1;
+            let images = &mut self.images;
+            effects.add(&self.effect_images, self.origin, &view, &mut mesh, images);
+        }
+        shot.effects.add_stays(
+            moment,
+            &self.effect_images,
+            self.origin,
+            &mut mesh,
+            &mut self.images,
+        );
+        mesh
+    }
+}
+
+/// For every actor, where their gun ends and points in each frame, as if they stood at zero and
+/// faced north; empty for those without a gun.
+pub fn barrels(shot: &Shot, assets: Option<&Path>) -> Result<Vec<Vec<[[f64; 3]; 2]>>, String> {
+    let tiles: Vec<&PersonTile> = shot.actors.iter().map(|actor| &actor.person).collect();
+    let cast = Cast::load(&tiles, assets)?;
+    Ok((0..tiles.len())
+        .map(|index| cast.barrels(index).unwrap_or_default())
+        .collect())
+}
+
+fn add_clouds(pattern: &CloudPattern, origin: [f64; 3], into: &mut Mesh, images: &mut Textures) {
+    let white = Arc::new(TexImage {
+        w: 1,
+        h: 1,
+        pix: vec![Texel {
+            r: 250,
+            g: 250,
+            b: 250,
+            a: 255,
+        }],
+        has_transparent: false,
+        has_translucent: false,
+        mips: Default::default(),
+    });
+    let id = images.id(&white);
+    let finish = Finish {
+        flags: LEAF,
+        ..Finish::default()
+    };
+    let center = [origin[0], origin[2]].map(|v| (v as i32).div_euclid(CLOUD_CELL));
+    let [low, high] = CLOUD_HEIGHT.map(|y| (y - origin[1]) as f32);
+    for cx in center[0] - CLOUD_REACH..=center[0] + CLOUD_REACH {
+        for cz in center[1] - CLOUD_REACH..=center[1] + CLOUD_REACH {
+            if !pattern.is_solid(cx, cz) {
+                continue;
+            }
+            let start =
+                |cell: i32, axis: usize| (f64::from(cell * CLOUD_CELL) - origin[axis]) as f32;
+            let (x0, z0) = (start(cx, 0), start(cz, 2));
+            let (x1, z1) = (x0 + CLOUD_CELL as f32, z0 + CLOUD_CELL as f32);
+            let mut side = |corners: [Point; 4], normal: Point| {
+                into.polygon(&corners, &[[0.0; 2]; 4], normal, (id, &white), finish);
+            };
+            for (y, up) in [(low, -1.0), (high, 1.0)] {
+                side(
+                    [[x0, y, z0], [x1, y, z0], [x1, y, z1], [x0, y, z1]],
+                    [0.0, up, 0.0],
+                );
+            }
+            for (x, out) in [(x0, -1), (x1, 1)] {
+                if !pattern.is_solid(cx + out, cz) {
+                    side(
+                        [[x, low, z0], [x, high, z0], [x, high, z1], [x, low, z1]],
+                        [out as f32, 0.0, 0.0],
+                    );
+                }
+            }
+            for (z, out) in [(z0, -1), (z1, 1)] {
+                if !pattern.is_solid(cx, cz + out) {
+                    side(
+                        [[x0, low, z], [x1, low, z], [x1, high, z], [x0, high, z]],
+                        [0.0, 0.0, out as f32],
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_flight_passes_through_its_keys_and_stops_at_the_last() {
+        let shot = Shot::parse(
+            br#"{"world": "w", "fps": 10, "camera": {"x": 0, "y": 0, "z": 0}, "flight": [
+                {"second": 0, "x": 0, "y": 5, "z": 0, "yaw": 0, "pitch": 0, "fov": 60},
+                {"second": 1, "x": 4, "y": 5, "z": 0, "yaw": 90, "pitch": 0, "fov": 60},
+                {"second": 3, "x": 6, "y": 5, "z": 0, "yaw": 90, "pitch": 0, "fov": 40}]}"#,
+        )
+        .unwrap();
+        let x = |frame| shot.camera_at(frame).x;
+        assert_eq!([x(0), x(10), x(30), x(99)], [0.0, 4.0, 6.0, 6.0]);
+        assert!((0..30).all(|f| x(f) < x(f + 1)));
+        assert_eq!(shot.camera_at(30).fov, 40.0);
+    }
+
+    #[test]
+    fn an_open_shutter_splits_a_frame_into_moments() {
+        let shot = Shot::parse(
+            br#"{"world": "w", "fps": 10, "shutter": {"open": 0.5, "moments": 4},
+                "camera": {"x": 0, "y": 0, "z": 0}, "flight": [
+                {"second": 0, "x": 0, "y": 5, "z": 0, "yaw": 0, "pitch": 0, "fov": 60},
+                {"second": 1, "x": 4, "y": 5, "z": 0, "yaw": 0, "pitch": 0, "fov": 60},
+                {"second": 2, "x": 8, "y": 5, "z": 0, "yaw": 0, "pitch": 0, "fov": 60}]}"#,
+        )
+        .unwrap();
+        let x = |moment| shot.camera_at(moment).x;
+        assert_eq!(x(10 * 4), 4.0);
+        let (step, pause) = (x(43) - x(42), x(44) - x(43));
+        assert!(step > 0.0 && pause > 4.0 * step, "{step} {pause}");
+    }
+}

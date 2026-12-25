@@ -137,6 +137,14 @@ pub struct DisplayEntity {
     pub(crate) origin: Origin,
 }
 
+impl DisplayEntity {
+    /// The light column of a beacon, which marks things for players of the map.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn is_beam(&self) -> bool {
+        self.origin == Origin::Beam
+    }
+}
+
 /// Source of a display entity.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum Origin {
