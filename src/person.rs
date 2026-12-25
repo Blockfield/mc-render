@@ -12,6 +12,7 @@ use crate::bedrock::{BedrockBone, BedrockModel, BedrockPose};
 use crate::cloth::Wind;
 use crate::depth::{DepthMode, GameDepth};
 use crate::math::{Aabb, Affine3x4};
+use crate::optics::Viewer;
 use crate::player::{
     PlayerPose, PosedPart, VanillaStance, Wearable, body_root, hand_matrix, load_player_skin,
     pose_from_parts, posed_corners, vanilla_stance_root,
@@ -488,7 +489,13 @@ impl HeldModel {
                     let cfg = Self::weapon_config(*scale, loaded);
                     scratch.pose = bones.clone();
                     MeshRenderer::rasterize_weapon_with_config(
-                        assembly, &cfg, root, cam, lights, scratch,
+                        assembly,
+                        &cfg,
+                        Viewer::Bystander,
+                        root,
+                        cam,
+                        lights,
+                        scratch,
                     );
                 }
                 Self::Item(mesh) => rasterize_item_mesh(mesh, root, cam, lights, scratch),
