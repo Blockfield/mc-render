@@ -18,7 +18,7 @@ Usage: mc-render-gpu --shot <shot.json> --out <out.png|webp> [--assets <render-a
                      [--draft | --samples <1..65536>] [--frame <N>]
                      [--bounces <0..16>] [--denoiser <libOpenImageDenoise.so>]
                      [--denoiser-device auto|cuda|cpu] [--denoiser-quality fast|balanced|high]
-                     [--guides cleaned|noisy|traced] [--looks <1..64>]
+                     [--guides cleaned|noisy|traced] [--looks <1..64>] [--seed <N>]
        mc-render-gpu --shot <shot.json> --out <folder> --frames <from>..<to> ...
                      a clip; frames already in the folder are left as they are
        mc-render-gpu --queue <shot>,<shot>... --out <folder> --encoder <program>
@@ -46,6 +46,7 @@ struct Options {
     guides: Option<Guides>,
     looks: Option<u32>,
     bounces: Option<u32>,
+    seed: u32,
     queue: Vec<PathBuf>,
     encoder: Option<PathBuf>,
     video: Option<[u32; 2]>,
@@ -103,6 +104,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
                 let count = value()?.parse().ok().filter(|n| (1..=64).contains(n));
                 options.looks = Some(count.ok_or("--looks must be 1..64")?);
             }
+            "--seed" => options.seed = value()?.parse().map_err(|_| "--seed is a number")?,
             "--bounces" => {
                 let count = value()?.parse().ok().filter(|n| *n <= 16);
                 options.bounces = Some(count.ok_or("--bounces must be 0..16")?);
@@ -128,6 +130,8 @@ fn parse(args: &[String]) -> Result<Options, String> {
 const WAITING: usize = 2;
 /// Rays that look at colours and normals for every sample, when those are not cleaned.
 const LOOKS: u32 = 3;
+/// Clips are shorter than this many frames, as a power of two, so seeds never share noise.
+const SEED_SHIFT: u32 = 16;
 /// Threads that finish and pack pictures.
 const WRITERS: usize = 4;
 /// How long a queue waits for its next shot.
@@ -202,8 +206,7 @@ fn write(file: &Path, (width, height): (u32, u32), picture: &[u8]) -> Result<(),
 
 fn draw(shot: &Path, out: &Path, options: &Options) -> Result<(), String> {
     let start = Instant::now();
-    let bytes = std::fs::read(shot).map_err(|e| format!("read {}: {e}", shot.display()))?;
-    let shot = Shot::parse(&bytes)?;
+    let shot = Shot::read(shot)?;
     let frames = wanted(out, options)?;
     let mut cleaner = options
         .open_denoiser()?
@@ -233,7 +236,7 @@ fn draw(shot: &Path, out: &Path, options: &Options) -> Result<(), String> {
                 let view = View {
                     origin: stage.origin,
                     light: shot.light,
-                    frame: frame as u32,
+                    frame: (frame as u32).wrapping_add(options.seed << SEED_SHIFT),
                 };
                 let moments = moments(shot, stage, frame);
                 if send_posed.send((file, moments, view)).is_err() {
@@ -317,8 +320,7 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
     if let (Some(shot), true) = (&options.shot, options.barrels) {
-        let bytes = std::fs::read(shot).map_err(|e| format!("read {}: {e}", shot.display()))?;
-        let found = barrels(&Shot::parse(&bytes)?, options.assets.as_deref())?;
+        let found = barrels(&Shot::read(shot)?, options.assets.as_deref())?;
         println!("{}", serde_json::json!(found));
         return Ok(());
     }

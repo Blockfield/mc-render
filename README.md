@@ -156,7 +156,7 @@ mc-render-gpu --shot shot.json --assets render-assets.zip --out still.png --draf
 }
 ```
 
-`sun` is the yaw it is seen at and its height in degrees. `person` is a tile of a `preview-person` scene, and `--frame` picks its pose. `--draft` takes 8 samples per pixel, the default is 256, and `--samples` sets any other number.
+`sun` is the yaw it is seen at and its height in degrees. `person` is a tile of a `preview-person` scene, and `--frame` picks its pose. `--draft` takes 8 samples per pixel, the default is 256, and `--samples` sets any other number. `--shot` also reads the packed shots of `--queue`. `--seed` draws the same picture with other noise: the light of two seeds differs only by the error of each, which tells how far a picture is from the truth.
 
 `--frames 0..300 --out <folder>` draws a clip and leaves out frames that are already there, so an interrupted one goes on where it stopped. `flight` moves the camera smoothly through keys; `fps` is 60 by default:
 

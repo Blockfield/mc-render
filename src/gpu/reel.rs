@@ -14,7 +14,6 @@ use rayon::prelude::*;
 use super::denoise::Place;
 use super::{Denoiser, Finisher, Gpu, Light, Moment, Quality, Raised, Still, Traced, View};
 use crate::ground::Ground;
-use crate::packed;
 use crate::shot::{Shot, Stage};
 
 /// Threads that pose frames and put them on the card.
@@ -390,14 +389,7 @@ fn widen(pipe: BorrowedFd) {
 fn read(path: &Path, spent: &Spent) -> Option<Shot> {
     let changed = path.metadata().ok()?.modified().ok()?;
     let start = Instant::now();
-    let shot = if path.extension().is_some_and(|kind| kind == "json") {
-        std::fs::read(path)
-            .map_err(|e| e.to_string())
-            .and_then(|bytes| Shot::parse(&bytes))
-    } else {
-        packed::read(path)
-    };
-    match shot {
+    match Shot::read(path) {
         Ok(shot) => {
             spent.since(Work::Read, start);
             Some(shot)
