@@ -37,6 +37,17 @@ pub struct Shot {
     pub props: Vec<Prop>,
     #[serde(default)]
     pub effects: Effects,
+    #[serde(default)]
+    pub broken: Vec<Broken>,
+}
+
+/// Blocks of the world that a blast takes away in the middle of a clip.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Broken {
+    /// The number of the first moment without them; 0 when they are gone from the start.
+    pub from: usize,
+    pub blocks: Vec<[i32; 3]>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -137,6 +148,8 @@ pub struct Stage {
     /// Clouds of the game; they cast no shadow, so a shot never darkens by surprise.
     pub clouds: Mesh,
     pub images: Textures,
+    /// Blocks that stand until the moment they break at.
+    standing: Vec<(usize, Mesh)>,
     pub lying: Lying,
     cast: Cast,
     props: Vec<HeldModel>,
@@ -223,12 +236,26 @@ impl Shot {
 impl Stage {
     pub fn load(shot: &Shot, assets: Option<&Path>) -> Result<Self, String> {
         let pack = assets.map(AssetPack::open).transpose()?;
-        let world = load_world(&shot.world, pack.as_ref())?;
+        let mut world = load_world(&shot.world, pack.as_ref())?;
+        let taken: Vec<_> = shot
+            .broken
+            .iter()
+            .map(|broken| (broken.from, world.take_blocks(&broken.blocks)))
+            .collect();
         let eye = shot.camera_at(0);
         let origin = [eye.x, eye.y, eye.z].map(f64::floor);
         let mut terrain = Mesh::default();
         let mut images = Textures::default();
         raster::terrain(&world, eye, shot.radius, origin, &mut terrain, &mut images);
+        let standing = taken
+            .into_iter()
+            .map(|(from, blocks)| {
+                let mut mesh = Mesh::default();
+                world.keep_only(&blocks);
+                raster::terrain(&world, eye, shot.radius, origin, &mut mesh, &mut images);
+                (from, mesh)
+            })
+            .collect();
         let mut clouds = Mesh::default();
         if let Some(pattern) = pack.as_ref().and_then(|pack| pack.clouds.as_ref()) {
             add_clouds(pattern, origin, &mut clouds, &mut images);
@@ -252,6 +279,7 @@ impl Stage {
             clouds,
             lying: shot.effects.lying(&effect_images, origin, &images),
             images,
+            standing,
             cast,
             props,
             effect_images,
@@ -284,6 +312,9 @@ impl Stage {
 
     fn flying(&self, shot: &Shot, moment: usize) -> Mesh {
         let mut mesh = Mesh::default();
+        for (_, blocks) in self.standing.iter().filter(|(from, _)| moment < *from) {
+            mesh.extend(blocks);
+        }
         for (prop, model) in shot.props.iter().zip(&self.props) {
             if let Some(place) = prop.place(moment, self.origin) {
                 model.add(&model.at_rest(), &place, &mut mesh, &self.images);
@@ -370,6 +401,8 @@ fn add_clouds(pattern: &CloudPattern, origin: [f64; 3], into: &mut Mesh, images:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mesh::Lamp;
+    use crate::world::{WorldScene, WorldSceneBuilder};
 
     #[test]
     fn a_flight_passes_through_its_keys_and_stops_at_the_last() {
@@ -384,6 +417,52 @@ mod tests {
         assert_eq!([x(0), x(10), x(30), x(99)], [0.0, 4.0, 6.0, 6.0]);
         assert!((0..30).all(|f| x(f) < x(f + 1)));
         assert_eq!(shot.camera_at(30).fov, 40.0);
+    }
+
+    #[test]
+    fn broken_blocks_stand_until_their_moment() {
+        let mut builder = WorldSceneBuilder::new(None);
+        for x in 0..3 {
+            builder.set_block_spec(x, 0, 0, "minecraft:stone").unwrap();
+        }
+        let mut world = builder.finish();
+        let taken = world.take_blocks(&[[1, 0, 0], [1, 5, 0]]);
+        assert_eq!(taken.len(), 1);
+        let standing = |world: &WorldScene| [0, 1, 2].map(|x| world.block_id_at(x, 0, 0) != 0);
+        assert_eq!(standing(&world), [true, false, true]);
+        world.keep_only(&taken);
+        assert_eq!(standing(&world), [false, true, false]);
+
+        let shot = Shot::parse(
+            br#"{"world": "w", "camera": {"x": 0, "y": 0, "z": 0},
+                "broken": [{"from": 2, "blocks": [[1, 0, 0]]}]}"#,
+        )
+        .unwrap();
+        let mut stage = Stage {
+            origin: [0.0; 3],
+            terrain: Mesh::default(),
+            clouds: Mesh::default(),
+            images: Textures::default(),
+            lying: Lying::default(),
+            standing: Vec::new(),
+            cast: Cast::load(&[], None).unwrap(),
+            props: Vec::new(),
+            effect_images: Vec::new(),
+        };
+        let mut block = Mesh::default();
+        let lamp = Lamp {
+            center: [0.0; 3],
+            color: [1.0; 3],
+        };
+        block.lamps.push(lamp);
+        stage.standing.push((shot.broken[0].from, block));
+        assert_eq!(
+            [0, 1, 2, 9].map(|moment| {
+                let pieces = stage.moving(&shot, moment);
+                pieces.iter().map(|piece| piece.lamps.len()).sum::<usize>()
+            }),
+            [1, 1, 0, 0]
+        );
     }
 
     #[test]

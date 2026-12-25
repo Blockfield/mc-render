@@ -1047,6 +1047,42 @@ impl WorldScene {
         }
     }
 
+    /// Takes blocks out and gives back what stood there; places without a block are left out.
+    pub(crate) fn take_blocks(&mut self, cells: &[[i32; 3]]) -> Vec<([i32; 3], u16)> {
+        let mut taken = Vec::new();
+        for &cell in cells {
+            let id = self.camera_cell_at(cell[0], cell[1], cell[2]);
+            if id != 0 {
+                self.put_block(cell, 0);
+                taken.push((cell, id));
+            }
+        }
+        taken
+    }
+
+    /// Leaves nothing in the scene but these blocks of it.
+    pub(crate) fn keep_only(&mut self, blocks: &[([i32; 3], u16)]) {
+        self.chunks.clear();
+        for &(cell, id) in blocks {
+            self.put_block(cell, id);
+        }
+    }
+
+    fn put_block(&mut self, [x, y, z]: [i32; 3], id: u16) {
+        let chunk = self
+            .chunks
+            .entry((floor_div16(x), floor_div16(z)))
+            .or_default();
+        let section = chunk.sections.entry(floor_div16(y)).or_default();
+        let mut ids: Box<[u16; 4096]> = Box::new([section.uniform; 4096]);
+        if let Some(blocks) = &section.blocks {
+            ids.iter_mut().zip(blocks.iter()).for_each(|(a, b)| *a = b);
+        }
+        let [lx, ly, lz] = [x, y, z].map(|v| v.rem_euclid(16) as usize);
+        ids[(ly << 8) | (lz << 4) | lx] = id;
+        section.blocks = Some(Blocks::pack(ids));
+    }
+
     pub(crate) fn camera_cell_at(&self, x: i32, y: i32, z: i32) -> u16 {
         let cx = floor_div16(x);
         let cz = floor_div16(z);

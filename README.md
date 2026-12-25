@@ -183,6 +183,8 @@ mc-render-gpu --shot shot.json --assets render-assets.zip --out still.png --draf
 
 A prop is placed by x, y, z, yaw, pitch and roll. Sprites face the camera and scatter light like small clouds; `along` lays one along a direction, as a spark. Chunks are boxes cut out of a texture, and flashes light the scene for one frame. A chunk that lies still, such as a stain, is named once in `stays` next to `frames`: `{ "from": 12, "chunk": { … } }` keeps it from the thirteenth entry of `frames` to the end.
 
+`"broken": [{ "from": 12, "blocks": [[60, 72, 2]] }]` takes blocks out of the world from the thirteenth entry on, as a blast does; `"from": 0` leaves them out of the whole clip.
+
 `"shutter": { "open": 0.5, "moments": 8 }` smears what moves: a frame is put together from that many moments, spread over the part of the frame that the shutter stays open. People, props and effects then list every moment, eight for each frame here.
 
 `--denoiser <libOpenImageDenoise.so>` cleans noise with [Open Image Denoise](https://www.openimagedenoise.org) 2 instead of the filter built in, which keeps more detail. With `--draft` it works in its fast mode, and `--denoiser-quality` sets any other. It runs on the video card when the library has a part for it, which `--denoiser-device` can demand or forbid. Colours and normals are cleaned before the light; `--guides noisy` leaves that out, which takes about a third of the time and blurs a little more.

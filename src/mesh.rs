@@ -83,7 +83,20 @@ pub struct Mesh {
     pub lamps: Vec<Lamp>,
 }
 
+impl Triangles {
+    fn extend(&mut self, other: &Self) {
+        self.corners.extend_from_slice(&other.corners);
+        self.surfaces.extend_from_slice(&other.surfaces);
+    }
+}
+
 impl Mesh {
+    pub(crate) fn extend(&mut self, other: &Self) {
+        self.solid.extend(&other.solid);
+        self.pierced.extend(&other.pierced);
+        self.lamps.extend_from_slice(&other.lamps);
+    }
+
     /// Adds a polygon of three or four corners that turn around `normal`.
     pub fn polygon(
         &mut self,
