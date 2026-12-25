@@ -1060,12 +1060,26 @@ impl WorldScene {
         taken
     }
 
-    /// Leaves nothing in the scene but these blocks of it.
-    pub(crate) fn keep_only(&mut self, blocks: &[([i32; 3], u16)]) {
-        self.chunks.clear();
+    /// Puts back what [`Self::take_blocks`] gave.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn put_blocks(&mut self, blocks: &[([i32; 3], u16)]) {
         for &(cell, id) in blocks {
             self.put_block(cell, id);
         }
+    }
+
+    /// Lets `look` see the scene as if it had nothing but these blocks of it.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn alone<R>(
+        &mut self,
+        blocks: &[([i32; 3], u16)],
+        look: impl FnOnce(&Self) -> R,
+    ) -> R {
+        let all = std::mem::take(&mut self.chunks);
+        self.put_blocks(blocks);
+        let seen = look(self);
+        self.chunks = all;
+        seen
     }
 
     fn put_block(&mut self, [x, y, z]: [i32; 3], id: u16) {

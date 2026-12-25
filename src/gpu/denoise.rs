@@ -1,11 +1,12 @@
 //! Intel Open Image Denoise, loaded from a shared library when a picture is worth it.
 use std::ffi::{CStr, c_char, c_int, c_void};
+use std::os::fd::{IntoRawFd, OwnedFd};
 use std::path::Path;
 
 use libloading::{Library, Symbol};
 
-use super::Slim;
 use super::develop::Rgb;
+use super::{Gpu, Slim};
 
 type Handle = *mut c_void;
 
@@ -25,11 +26,16 @@ pub enum Guides {
     Cleaned,
     /// As they are: about three times faster and a little softer.
     Noisy,
+    /// As they are, but steadied by rays of their own, see [`super::Quality::looks`]: closer to the truth
+    /// than cleaned ones, and faster.
+    Traced,
 }
 
 /// `OIDN_STORAGE_DEVICE` and `OIDN_STORAGE_HOST`.
 const ON_DEVICE: c_int = 2;
 const ON_HOST: c_int = 1;
+/// `OIDN_EXTERNAL_MEMORY_TYPE_FLAG_OPAQUE_FD`.
+const OPAQUE_FILE: c_int = 1;
 /// `OIDN_FORMAT_FLOAT3`.
 const FLOAT3: c_int = 3;
 /// `OIDN_FORMAT_HALF3`.
@@ -70,6 +76,14 @@ struct Image {
     stride: usize,
 }
 
+/// Two buffers of the card, one for the [`Slim`] pixels of a picture and one for its clean light as
+/// halves, three to a pixel; the library works right in them.
+pub(crate) struct Place {
+    pub noisy: wgpu::Buffer,
+    pub clean: wgpu::Buffer,
+    number: usize,
+}
+
 /// What the library keeps from picture to picture.
 struct Prepared {
     area: (usize, usize),
@@ -87,6 +101,7 @@ pub struct Denoiser {
     care: Care,
     guides: Guides,
     prepared: Option<Prepared>,
+    places: Vec<Prepared>,
 }
 
 // SAFETY: a device of the library may be used from any thread, one call at a time, and every
@@ -105,6 +120,7 @@ impl Denoiser {
             care,
             guides,
             prepared: None,
+            places: Vec::new(),
         };
         // SAFETY: the signatures are those of `oidn.h` version 2.
         unsafe {
@@ -123,11 +139,23 @@ impl Denoiser {
 
     /// The `OIDNDeviceType` that the library has settled on.
     fn kind(&self) -> Result<c_int, String> {
+        self.ask(c"type")
+    }
+
+    /// Whether the library can work in memory that Vulkan has given away.
+    pub(crate) fn shares(&self) -> bool {
+        let cuda = self.kind() == Ok(Device::Cuda as c_int);
+        cuda && self
+            .ask(c"externalMemoryTypes")
+            .is_ok_and(|kinds| kinds & OPAQUE_FILE != 0)
+    }
+
+    fn ask(&self, about: &CStr) -> Result<c_int, String> {
         // SAFETY: the signature is that of `oidn.h` version 2, and the name is one it lists.
         unsafe {
             let ask: Symbol<unsafe extern "C" fn(Handle, *const c_char) -> c_int> =
                 self.function(c"oidnGetDeviceInt")?;
-            Ok(ask(self.device, c"type".as_ptr()))
+            Ok(ask(self.device, about.as_ptr()))
         }
     }
 
@@ -178,7 +206,9 @@ impl Denoiser {
         let area = (width, count / width);
         let fits = |p: &Prepared| p.area == area && p.format == T::FORMAT;
         if !self.prepared.as_ref().is_some_and(fits) {
-            self.release();
+            if let Some(old) = self.prepared.take() {
+                self.let_go(old);
+            }
             self.prepared = Some(self.prepare(area, T::FORMAT, size_of::<T>())?);
         }
         let prepared = self.prepared.as_ref().ok_or("no filter")?;
@@ -224,6 +254,57 @@ impl Denoiser {
         let noisy = buffer(count * size_of::<Slim>())?;
         let clean = buffer(count * size)?;
         self.check()?;
+        self.furnish(area, format, noisy, clean)
+    }
+
+    /// Makes room for one more picture that stays on the card all the way.
+    pub(crate) fn place(&mut self, gpu: &Gpu, area: (usize, usize)) -> Result<Place, String> {
+        let count = area.0 * area.1;
+        let halves = (count * size_of::<[u16; 3]>()).next_multiple_of(4);
+        let noisy = gpu.share("noisy", (count * size_of::<Slim>()) as u64)?;
+        let clean = gpu.share("clean", halves as u64)?;
+        let opened = [
+            self.open_shared(noisy.file, noisy.size)?,
+            self.open_shared(clean.file, clean.size)?,
+        ];
+        let ready = self.furnish(area, HALF3, opened[0], opened[1])?;
+        self.places.push(ready);
+        Ok(Place {
+            noisy: noisy.buffer,
+            clean: clean.buffer,
+            number: self.places.len() - 1,
+        })
+    }
+
+    fn open_shared(&self, file: OwnedFd, size: usize) -> Result<Handle, String> {
+        type Open = unsafe extern "C" fn(Handle, c_int, c_int, usize) -> Handle;
+        let open: Symbol<Open> = self.function(c"oidnNewSharedBufferFromFD")?;
+        // SAFETY: the signature is that of `oidn.h` version 2, and the file, which the library
+        // takes over, stands for `size` bytes of the card.
+        let buffer = unsafe { open(self.device, OPAQUE_FILE, file.into_raw_fd(), size) };
+        self.check()?;
+        Ok(buffer)
+    }
+
+    /// Cleans what lies in a place; the card must be done with writing there.
+    pub(crate) fn clean_in(&self, place: &Place) -> Result<(), String> {
+        let run: Symbol<unsafe extern "C" fn(Handle)> = self.function(c"oidnExecuteFilterAsync")?;
+        for filter in &self.places[place.number].filters {
+            // SAFETY: the signature is that of `oidn.h` version 2, and the filter is alive.
+            unsafe { run(*filter) };
+        }
+        self.on(c"oidnSyncDevice", self.device)?;
+        self.check()
+    }
+
+    /// The filters that go from one buffer of the library to another.
+    fn furnish(
+        &self,
+        area: (usize, usize),
+        format: c_int,
+        noisy: Handle,
+        clean: Handle,
+    ) -> Result<Prepared, String> {
         let half = |name, place| Image {
             name,
             buffer: noisy,
@@ -318,22 +399,25 @@ impl Denoiser {
         Ok(filter)
     }
 
-    fn release(&mut self) {
-        if let Some(old) = self.prepared.take() {
-            // A library that has made these can also let them go.
-            for filter in old.filters {
-                let _ = self.on(c"oidnReleaseFilter", filter);
-            }
-            for buffer in [old.noisy, old.clean] {
-                let _ = self.on(c"oidnReleaseBuffer", buffer);
-            }
+    fn let_go(&self, old: Prepared) {
+        // A library that has made these can also let them go.
+        for filter in old.filters {
+            let _ = self.on(c"oidnReleaseFilter", filter);
+        }
+        for buffer in [old.noisy, old.clean] {
+            let _ = self.on(c"oidnReleaseBuffer", buffer);
         }
     }
 }
 
 impl Drop for Denoiser {
     fn drop(&mut self) {
-        self.release();
+        for old in std::mem::take(&mut self.places)
+            .into_iter()
+            .chain(self.prepared.take())
+        {
+            self.let_go(old);
+        }
         if !self.device.is_null() {
             // A library without this function has never made a device.
             let _ = self.on(c"oidnReleaseDevice", self.device);

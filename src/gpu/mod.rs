@@ -3,6 +3,7 @@ mod denoise;
 mod develop;
 mod finish;
 mod reel;
+mod shared;
 
 use std::ops::Range;
 use std::sync::mpsc::Receiver;
@@ -16,11 +17,11 @@ use crate::assets::TexImage;
 use crate::effects::Lying;
 use crate::mesh::{Mesh, Triangles};
 use crate::renderer::Camera;
-use crate::shot::Light;
+use crate::shot;
 
 pub use denoise::{Care, Denoiser, Device, Guides};
 pub use develop::{Rgb, develop, filtered};
-pub use finish::Finisher;
+pub use finish::{Finisher, Light};
 pub use reel::{Reel, moments};
 
 /// Radius of the sun on the sky, wider than the real one for softer edges of shadows.
@@ -58,7 +59,8 @@ struct Params {
     row: u32,
     frame: u32,
     flashes: u32,
-    pad: [u32; 2],
+    looks: u32,
+    samples: u32,
 }
 
 /// Sums over the samples of one pixel, as the shader leaves them.
@@ -67,7 +69,7 @@ struct Params {
 pub struct Pixel {
     /// Scattered light without the colour of the surface, and the distance.
     pub lit: [f32; 4],
-    /// Sky, haze and lamps.
+    /// Sky, haze and lamps, and how many rays the colour and the normal are summed over.
     pub plain: [f32; 4],
     /// Colour of the surface, and how many samples met one.
     pub albedo: [f32; 4],
@@ -94,6 +96,9 @@ pub struct Traced {
 pub struct Quality {
     pub samples: u32,
     pub bounces: u32,
+    /// More rays for each sample that only look at colours and normals, which steadies them for
+    /// the neural filter.
+    pub looks: u32,
 }
 
 impl Quality {
@@ -101,10 +106,12 @@ impl Quality {
     pub const DRAFT: Self = Self {
         samples: 8,
         bounces: 2,
+        looks: 0,
     };
     pub const FINAL: Self = Self {
         samples: 256,
         bounces: 5,
+        looks: 0,
     };
 }
 
@@ -120,7 +127,7 @@ pub struct Moment {
 pub struct View {
     /// The place of the world that the meshes count from.
     pub origin: [f64; 3],
-    pub light: Light,
+    pub light: shot::Light,
     /// Each frame scatters its rays in its own way.
     pub frame: u32,
 }
@@ -431,7 +438,7 @@ impl Gpu {
         let moments = shares
             .filter(|(samples, _)| !samples.is_empty())
             .map(|(samples, moment)| {
-                let ready = self.prepare(still, moment, &view, quality.bounces, &pixels)?;
+                let ready = self.prepare(still, moment, &view, quality, &pixels)?;
                 Ok((samples, ready))
             })
             .collect::<Result<_, String>>()?;
@@ -443,7 +450,7 @@ impl Gpu {
         still: &Still,
         moment: &Moment,
         view: &View,
-        bounces: u32,
+        quality: Quality,
         pixels: &wgpu::Buffer,
     ) -> Result<Gathering, String> {
         let nothing = nothing();
@@ -466,7 +473,9 @@ impl Gpu {
             .collect();
 
         let mut params = params(moment.camera, view.origin, view.light);
-        params.bounces = bounces;
+        params.bounces = quality.bounces;
+        params.looks = quality.looks;
+        params.samples = quality.samples;
         params.lamps = lamps.len() as u32;
         params.flashes = flashes as u32;
         params.frame = view.frame;
@@ -525,14 +534,29 @@ impl Gpu {
     /// The light that reaches each pixel, summed over the samples that the moments share.
     /// It is still on its way when this returns; [`Self::receive`] waits for it.
     pub fn trace(&self, frame: Raised, slim: bool) -> Result<Traced, String> {
+        let pixels = self.light_up(frame)?;
+        Ok(if slim {
+            self.send(&self.slimmed(&pixels))
+        } else {
+            self.send(&pixels)
+        })
+    }
+
+    /// Leaves a [`Slim`] for each pixel in a buffer on the card, once the submission is done.
+    fn trace_into(
+        &self,
+        frame: Raised,
+        slim: &wgpu::Buffer,
+    ) -> Result<Option<wgpu::SubmissionIndex>, String> {
+        let pixels = self.light_up(frame)?;
+        Ok(self.slim(&pixels, slim))
+    }
+
+    fn light_up(&self, frame: Raised) -> Result<wgpu::Buffer, String> {
         for (samples, moment) in frame.moments {
             self.gather(moment, samples)?;
         }
-        Ok(if slim {
-            self.send(&self.slimmed(&frame.pixels))
-        } else {
-            self.send(&frame.pixels)
-        })
+        Ok(frame.pixels)
     }
 
     /// Adds the light of some samples, all taken at one moment, to the pixels.
@@ -586,8 +610,16 @@ impl Gpu {
     }
 
     fn wait(&self) -> Result<(), String> {
+        self.wait_for(None)
+    }
+
+    /// Waits for one submission, or for everything the card has been told to do.
+    fn wait_for(&self, sent: Option<wgpu::SubmissionIndex>) -> Result<(), String> {
         self.device
-            .poll(wgpu::PollType::wait_indefinitely())
+            .poll(wgpu::PollType::Wait {
+                submission_index: sent,
+                timeout: None,
+            })
             .map(|_| ())
             .map_err(|e| format!("the video card stopped: {e}"))
     }
@@ -619,12 +651,7 @@ impl Gpu {
 
     /// Lets `look` see what the card has sent, without a copy.
     pub fn read<R>(&self, traced: Traced, look: impl FnOnce(&[u8]) -> R) -> Result<R, String> {
-        self.device
-            .poll(wgpu::PollType::Wait {
-                submission_index: traced.sent,
-                timeout: None,
-            })
-            .map_err(|e| format!("the video card stopped: {e}"))?;
+        self.wait_for(traced.sent)?;
         traced
             .mapped
             .recv()
@@ -643,9 +670,15 @@ impl Gpu {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
+        self.slim(pixels, &slim);
+        slim
+    }
+
+    fn slim(&self, pixels: &wgpu::Buffer, slim: &wgpu::Buffer) -> Option<wgpu::SubmissionIndex> {
+        let count = pixels.size() / size_of::<Pixel>() as u64;
         let group = self.group(
             &self.slimming,
-            [pixels, &slim].map(wgpu::Buffer::as_entire_binding),
+            [pixels, slim].map(wgpu::Buffer::as_entire_binding),
         );
         let mut encoder = self.device.create_command_encoder(&Default::default());
         {
@@ -654,8 +687,7 @@ impl Gpu {
             pass.set_bind_group(0, &group, &[]);
             pass.dispatch_workgroups(count.div_ceil(SLIM_GROUP) as u32, 1, 1);
         }
-        self.queue.submit([encoder.finish()]);
-        slim
+        self.queue.submit([encoder.finish()])
     }
 }
 
@@ -749,7 +781,7 @@ fn mix(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t.clamp(0.0, 1.0))
 }
 
-fn params(camera: Camera, origin: [f64; 3], light: Light) -> Params {
+fn params(camera: Camera, origin: [f64; 3], light: shot::Light) -> Params {
     let (_, basis) = camera.basis_echo();
     let scaled = |v: [f64; 3], by: f64| {
         let [x, y, z] = v.map(|c| (c * by) as f32);
@@ -784,6 +816,7 @@ fn params(camera: Camera, origin: [f64; 3], light: Light) -> Params {
         row: 0,
         frame: 0,
         flashes: 0,
-        pad: [0; 2],
+        looks: 0,
+        samples: 0,
     }
 }

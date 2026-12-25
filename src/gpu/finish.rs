@@ -38,6 +38,13 @@ struct Step {
     groups: [u32; 2],
 }
 
+/// The light of a frame as halves, three to a pixel.
+pub enum Light<'a> {
+    Halves(&'a [[u16; 3]]),
+    /// Already on the card, in a buffer that ends on a whole pair of halves.
+    Placed(&'a wgpu::Buffer),
+}
+
 /// Turns the light of frames of one size into the planes of a video.
 pub struct Finisher {
     params: Params,
@@ -165,23 +172,22 @@ impl Finisher {
 
     /// The planes of a frame of NV12 on their way from the card, see [`Gpu::read`]; `stops`
     /// brightens or darkens the frame.
-    pub fn finish(&mut self, gpu: &Gpu, light: &[[u16; 3]], stops: f32) -> Traced {
+    pub fn finish(&mut self, gpu: &Gpu, light: Light, stops: f32) -> Traced {
         self.work(gpu, light, stops);
         gpu.send(&self.planes)
     }
 
-    fn work(&mut self, gpu: &Gpu, light: &[[u16; 3]], stops: f32) {
+    fn work(&mut self, gpu: &Gpu, light: Light, stops: f32) {
         self.params.exposure = EXPOSURE * stops.exp2();
         gpu.queue
             .write_buffer(&self.uniform, 0, bytemuck::bytes_of(&self.params));
-        let bytes: &[u8] = bytemuck::cast_slice(light);
-        let whole = bytes.len() / 4 * 4;
-        gpu.queue.write_buffer(&self.light, 0, &bytes[..whole]);
-        if let Some(&[a, b]) = bytes[whole..].first_chunk() {
-            gpu.queue
-                .write_buffer(&self.light, whole as u64, &[a, b, 0, 0]);
-        }
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        match light {
+            Light::Halves(light) => self.upload(gpu, bytemuck::cast_slice(light)),
+            Light::Placed(light) => {
+                encoder.copy_buffer_to_buffer(light, 0, &self.light, 0, self.light.size());
+            }
+        }
         {
             let mut pass = encoder.begin_compute_pass(&Default::default());
             for step in &self.steps {
@@ -191,6 +197,15 @@ impl Finisher {
             }
         }
         gpu.queue.submit([encoder.finish()]);
+    }
+
+    fn upload(&self, gpu: &Gpu, light: &[u8]) {
+        let whole = light.len() / 4 * 4;
+        gpu.queue.write_buffer(&self.light, 0, &light[..whole]);
+        if let Some(&[a, b]) = light[whole..].first_chunk() {
+            gpu.queue
+                .write_buffer(&self.light, whole as u64, &[a, b, 0, 0]);
+        }
     }
 }
 
@@ -226,7 +241,7 @@ mod tests {
         let (halves, floats) = noise(width, height);
         let out = [width as u32 + 3, height as u32 + 1];
         let mut finisher = Finisher::new(&gpu, [width as u32, height as u32], out).unwrap();
-        finisher.work(&gpu, &halves, 0.28);
+        finisher.work(&gpu, Light::Halves(&halves), 0.28);
         let toned: Vec<[f32; 4]> = gpu.receive(gpu.send(&finisher.toned)).unwrap();
         let expected = develop(floats, width, 0.28);
         let got = toned
@@ -244,7 +259,7 @@ mod tests {
         };
         let (bits, value) = half(6);
         let mut finisher = Finisher::new(&gpu, [64, 36], [96, 54]).unwrap();
-        let planes = finisher.finish(&gpu, &vec![[bits; 3]; 64 * 36], 0.0);
+        let planes = finisher.finish(&gpu, Light::Halves(&vec![[bits; 3]; 64 * 36]), 0.0);
         let planes: Vec<u8> = gpu.receive(planes).unwrap();
         let shade = develop(vec![[value; 3]; 16], 4, 0.0)[0];
         let luma = (16.0 + 219.0 * f32::from(shade) / 255.0).round() as u8;

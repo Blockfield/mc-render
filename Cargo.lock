@@ -473,9 +473,11 @@ checksum = "fc04a4c58212d57930a24bf47d3fa87485264a3a054e9c10e042eb373573ad3c"
 name = "mc-render"
 version = "0.15.1"
 dependencies = [
+ "ash",
  "base64",
  "bytemuck",
  "flate2",
+ "libc",
  "libloading",
  "mimalloc",
  "png",

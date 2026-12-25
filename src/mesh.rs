@@ -97,6 +97,45 @@ impl Mesh {
         self.lamps.extend_from_slice(&other.lamps);
     }
 
+    /// Makes place for the triangles of other meshes.
+    pub(crate) fn reserve<'a>(&mut self, others: impl Iterator<Item = &'a Self>) {
+        let [mut solid, mut pierced] = [0; 2];
+        for other in others {
+            solid += other.solid.corners.len();
+            pierced += other.pierced.corners.len();
+        }
+        for (part, more) in [(&mut self.solid, solid), (&mut self.pierced, pierced)] {
+            part.corners.reserve(more);
+            part.surfaces.reserve(more);
+        }
+    }
+
+    /// Adds another mesh moved by `shift`.
+    pub(crate) fn extend_moved(&mut self, other: &Self, shift: Point) {
+        let moved = |point: Point| std::array::from_fn(|i| point[i] + shift[i]);
+        for (part, more) in [
+            (&mut self.solid, &other.solid),
+            (&mut self.pierced, &other.pierced),
+        ] {
+            let corners = more.corners.iter().map(|corners| corners.map(moved));
+            part.corners.extend(corners);
+            part.surfaces.extend_from_slice(&more.surfaces);
+        }
+        self.lamps.extend(other.lamps.iter().map(|lamp| Lamp {
+            center: moved(lamp.center),
+            ..*lamp
+        }));
+    }
+
+    /// Gives every texture the number that `ids` lists for its old one.
+    pub(crate) fn renumber(&mut self, ids: &[u32]) {
+        for part in [&mut self.solid, &mut self.pierced] {
+            for surface in &mut part.surfaces {
+                surface.texture = ids[surface.texture as usize];
+            }
+        }
+    }
+
     /// Adds a polygon of three or four corners that turn around `normal`.
     pub fn polygon(
         &mut self,
@@ -136,7 +175,7 @@ impl Mesh {
 }
 
 /// Textures by identity, in the order the triangles number them.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Textures {
     pub list: Vec<Arc<TexImage>>,
     known: FxHashMap<usize, u32>,

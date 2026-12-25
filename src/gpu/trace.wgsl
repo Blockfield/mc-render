@@ -23,6 +23,9 @@ struct Params {
     frame: u32,
     // Lights of this frame alone; they come before the lamps of the world.
     flashes: u32,
+    // Rays that only look what stands before a pixel, for every sample; and samples of the whole frame.
+    looks: u32,
+    samples: u32,
 }
 
 struct Surface {
@@ -41,7 +44,8 @@ struct Lamp { center: vec4f, color: vec4f }
 struct Pixel {
     // Light that surfaces scatter, divided by their colour, and the first distance.
     lit: vec4f,
-    // Light that needs no filter: sky, haze and lamps seen directly.
+    // Light that needs no filter: sky, haze and lamps seen directly; then how many rays
+    // albedo and normal are summed over.
     plain: vec4f,
     albedo: vec4f,
     normal: vec4f,
@@ -118,9 +122,11 @@ fn scrambled(value: u32, by: u32) -> u32 {
 }
 
 // Two numbers that the samples of one pixel share out evenly; `choice` tells decisions apart.
-fn spread(choice: u32) -> vec2f {
+fn spread(choice: u32) -> vec2f { return spread_at(params.sample, choice); }
+
+fn spread_at(sample: u32, choice: u32) -> vec2f {
     let key = mixed(vec3u(own, choice, 7u));
-    var index = scrambled(params.sample, key);
+    var index = scrambled(sample, key);
     let first = reverseBits(index);
     var second = 0u;
     for (var v = 0x80000000u; index != 0u; index >>= 1u) {
@@ -328,17 +334,63 @@ fn haze(origin: vec3f, dir: vec3f, t: f32) -> vec4f {
     return vec4f(light * thick * reach * exp(-thick * s), exp(-mean * reach));
 }
 
+// A ray through a pixel, one of those that all samples share out evenly.
+fn through_pixel(id: vec2u, sample: u32) -> vec3f {
+    let u = spread_at(sample, 0u);
+    let jitter = 0.5 + PIXEL_BLUR * sqrt(-2.0 * log(1.0 - u.x)) * vec2f(cos(2.0 * PI * u.y), sin(2.0 * PI * u.y));
+    let ndc = (vec2f(id) + jitter) / vec2f(params.size) * 2.0 - 1.0;
+    return normalize(params.forward.xyz + ndc.x * params.right.xyz - ndc.y * params.up.xyz);
+}
+
+fn ripples(n: vec3f, p: vec3f) -> vec3f {
+    let ripple = 0.03 * vec3f(sin(p.x * 3.1 + p.z * 1.7), 0.0, cos(p.z * 2.7 - p.x * 1.3));
+    return normalize(n + ripple * abs(n.y));
+}
+
+struct Look { albedo: vec3f, normal: vec3f }
+
+// Colour and normal of what a pixel shows, found the way the first bounces of a path find them.
+fn look(eye: vec3f, along: vec3f) -> Look {
+    var origin = eye;
+    var dir = along;
+    var through = vec3f(1.0);
+    for (var bounce = 0u; bounce <= params.bounces; bounce++) {
+        let hit = trace(origin, dir, FAR, false);
+        if !hit.found { break; }
+        let s = surface_at(hit.surface);
+        let geometric = vec3f(s.nx, s.ny, s.nz);
+        var n = select(geometric, -geometric, dot(geometric, dir) > 0.0);
+        if (s.flags & BALL) != 0u { n = ball_normal(s, on_ball(s, hit.bary)); }
+        let albedo = decode(texel(s, hit.bary).rgb) * vec3f(s.tr, s.tg, s.tb);
+        let p = origin + dir * hit.t + n * 0.0008;
+        if (s.flags & WATER) != 0u {
+            let wave = ripples(n, p);
+            if random() < fresnel(-dot(dir, wave), 0.02) {
+                dir = reflect(dir, wave);
+                dir.y = select(dir.y, abs(dir.y), n.y > 0.5);
+                origin = p;
+            } else {
+                through *= mix(vec3f(1.0), albedo, 0.75);
+                origin = p - n * 0.0016;
+            }
+        } else if (s.flags & GLASS) != 0u && random() < fresnel(-dot(dir, n), 0.04) {
+            dir = reflect(dir, n);
+            origin = p;
+        } else {
+            return Look(through * max(albedo, vec3f(0.01)), n);
+        }
+    }
+    return Look(vec3f(0.0), vec3f(0.0));
+}
+
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) place: vec3u) {
     let id = vec2u(place.x, place.y + params.row);
     if any(id >= params.size) { return; }
     let at = id.y * params.size.x + id.x;
     seed(id);
-    let u = spread(0u);
-    let jitter = 0.5 + PIXEL_BLUR * sqrt(-2.0 * log(1.0 - u.x)) * vec2f(cos(2.0 * PI * u.y), sin(2.0 * PI * u.y));
-    let ndc = (vec2f(id) + jitter) / vec2f(params.size) * 2.0 - 1.0;
     var origin = params.eye.xyz;
-    var dir = normalize(params.forward.xyz + ndc.x * params.right.xyz - ndc.y * params.up.xyz);
+    var dir = through_pixel(id, params.sample);
 
     var out = Pixel(vec4f(0.0), vec4f(0.0), vec4f(0.0), vec4f(0.0), vec4f(0.0));
     var light = vec3f(0.0);
@@ -372,8 +424,7 @@ fn main(@builtin(global_invocation_id) place: vec3u) {
         let p = origin + dir * hit.t + n * 0.0008;
 
         if (s.flags & WATER) != 0u {
-            let ripple = 0.03 * vec3f(sin(p.x * 3.1 + p.z * 1.7), 0.0, cos(p.z * 2.7 - p.x * 1.3));
-            let wave = normalize(n + ripple * abs(n.y));
+            let wave = ripples(n, p);
             if random() < fresnel(-dot(dir, wave), 0.02) {
                 dir = reflect(dir, wave);
                 dir.y = select(dir.y, abs(dir.y), n.y > 0.5);
@@ -473,9 +524,15 @@ fn main(@builtin(global_invocation_id) place: vec3u) {
     }
     light = min(light, vec3f(24.0));
     out.lit = vec4f(light * clear, out.lit.w);
+    pixels[at].exact += vec4f(out.plain.rgb + out.lit.rgb * out.albedo.rgb, 1.0);
+    for (var more = 1u; more <= params.looks; more++) {
+        let seen = look(params.eye.xyz, through_pixel(id, params.samples * more + params.sample));
+        out.albedo += vec4f(seen.albedo, 0.0);
+        out.normal += vec4f(seen.normal, 0.0);
+    }
+    out.plain.w = f32(1u + params.looks);
     pixels[at].lit += out.lit;
     pixels[at].plain += out.plain;
     pixels[at].albedo += out.albedo;
     pixels[at].normal += out.normal;
-    pixels[at].exact += vec4f(out.plain.rgb + out.lit.rgb * out.albedo.rgb, 1.0);
 }

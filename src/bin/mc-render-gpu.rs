@@ -18,14 +18,15 @@ Usage: mc-render-gpu --shot <shot.json> --out <out.png|webp> [--assets <render-a
                      [--draft | --samples <1..65536>] [--frame <N>]
                      [--bounces <0..16>] [--denoiser <libOpenImageDenoise.so>]
                      [--denoiser-device auto|cuda|cpu] [--denoiser-quality fast|balanced|high]
-                     [--guides cleaned|noisy]
+                     [--guides cleaned|noisy|traced] [--looks <1..64>]
        mc-render-gpu --shot <shot.json> --out <folder> --frames <from>..<to> ...
                      a clip; frames already in the folder are left as they are
        mc-render-gpu --queue <shot>,<shot>... --out <folder> --encoder <program>
-                     --denoiser <libOpenImageDenoise.so> [--video <width>x<height>] ...
+                     --denoiser <libOpenImageDenoise.so> [--video <width>x<height>]
+                     [--world <folder>] ...
                      a video of each shot as soon as its file is there, .json or packed .zst;
                      the encoder is started as `<program> <name> <width> <height> <frames> <file>`
-                     and reads frames of NV12
+                     and reads frames of NV12; the world is read while the first shot is on its way
        mc-render-gpu --shot <shot.json> --barrels
                      where the gun of every actor ends and points, as JSON
        mc-render-gpu --check    is there a video card that can trace rays
@@ -42,11 +43,13 @@ struct Options {
     denoiser: Option<PathBuf>,
     device: Option<Device>,
     care: Option<Care>,
-    noisy_guides: bool,
+    guides: Option<Guides>,
+    looks: Option<u32>,
     bounces: Option<u32>,
     queue: Vec<PathBuf>,
     encoder: Option<PathBuf>,
     video: Option<[u32; 2]>,
+    world: Option<PathBuf>,
     draft: bool,
     check: bool,
     barrels: bool,
@@ -89,11 +92,16 @@ fn parse(args: &[String]) -> Result<Options, String> {
                 });
             }
             "--guides" => {
-                options.noisy_guides = match value()?.as_str() {
-                    "cleaned" => false,
-                    "noisy" => true,
-                    _ => return Err("--guides is cleaned or noisy".to_owned()),
-                }
+                options.guides = Some(match value()?.as_str() {
+                    "cleaned" => Guides::Cleaned,
+                    "noisy" => Guides::Noisy,
+                    "traced" => Guides::Traced,
+                    _ => return Err("--guides is cleaned, noisy or traced".to_owned()),
+                });
+            }
+            "--looks" => {
+                let count = value()?.parse().ok().filter(|n| (1..=64).contains(n));
+                options.looks = Some(count.ok_or("--looks must be 1..64")?);
             }
             "--bounces" => {
                 let count = value()?.parse().ok().filter(|n| *n <= 16);
@@ -106,6 +114,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
                 let sides = sides.and_then(|(w, h)| Some([w.parse().ok()?, h.parse().ok()?]));
                 options.video = Some(sides.ok_or("--video must be <width>x<height>")?);
             }
+            "--world" => options.world = Some(value()?.into()),
             "--draft" => options.draft = true,
             "--check" => options.check = true,
             "--barrels" => options.barrels = true,
@@ -117,6 +126,8 @@ fn parse(args: &[String]) -> Result<Options, String> {
 
 /// Frames that wait for the next stage, so that the card always has work.
 const WAITING: usize = 2;
+/// Rays that look at colours and normals for every sample, when those are not cleaned.
+const LOOKS: u32 = 3;
 /// Threads that finish and pack pictures.
 const WRITERS: usize = 4;
 /// How long a queue waits for its next shot.
@@ -129,7 +140,12 @@ impl Options {
         } else {
             Quality::FINAL
         };
+        let looks = match (self.guides, &self.denoiser) {
+            (Some(Guides::Traced), Some(_)) => self.looks.unwrap_or(LOOKS),
+            _ => 0,
+        };
         Quality {
+            looks,
             samples: self.samples.unwrap_or(usual.samples),
             bounces: self.bounces.unwrap_or(usual.bounces),
         }
@@ -139,11 +155,7 @@ impl Options {
         let Some(library) = &self.denoiser else {
             return Ok(None);
         };
-        let guides = if self.noisy_guides {
-            Guides::Noisy
-        } else {
-            Guides::Cleaned
-        };
+        let guides = self.guides.unwrap_or(Guides::Cleaned);
         let device = self.device.unwrap_or(Device::Fastest);
         let usual = if self.draft { Care::Fast } else { Care::High };
         let care = self.care.unwrap_or(usual);
@@ -280,6 +292,7 @@ fn queue(out: &Path, options: &Options) -> Result<(), String> {
         encoder: options.encoder.clone().ok_or("--queue needs --encoder")?,
         size: options.video,
         assets: options.assets.clone(),
+        world: options.world.clone(),
         quality: options.quality(),
     };
     let denoiser = options.open_denoiser()?.ok_or("--queue needs --denoiser")?;

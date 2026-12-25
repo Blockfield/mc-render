@@ -5,13 +5,13 @@ use std::sync::Arc;
 use rayon::prelude::*;
 use serde::Deserialize;
 
-use crate::assets::{AssetPack, CloudPattern, TexImage, Texel};
+use crate::assets::{CloudPattern, TexImage, Texel};
 use crate::effects::{Effects, Lying, Prop};
+use crate::ground::{Around, Ground};
 use crate::math::Affine3x4;
 use crate::mesh::{Finish, LEAF, Mesh, Point, Textures};
 use crate::person::{Cast, HeldModel, PersonTile};
-use crate::renderer::{Camera, raster};
-use crate::world::load_world;
+use crate::renderer::Camera;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -152,7 +152,7 @@ pub struct Stage {
     standing: Vec<(usize, Mesh)>,
     pub lying: Lying,
     cast: Cast,
-    props: Vec<HeldModel>,
+    props: Vec<Arc<HeldModel>>,
     effect_images: Vec<Arc<TexImage>>,
 }
 
@@ -235,38 +235,25 @@ impl Shot {
 
 impl Stage {
     pub fn load(shot: &Shot, assets: Option<&Path>) -> Result<Self, String> {
-        let pack = assets.map(AssetPack::open).transpose()?;
-        let mut world = load_world(&shot.world, pack.as_ref())?;
-        let taken: Vec<_> = shot
-            .broken
-            .iter()
-            .map(|broken| (broken.from, world.take_blocks(&broken.blocks)))
-            .collect();
+        Self::on(&mut Ground::new(assets)?, shot, assets)
+    }
+
+    /// The same on ground that other shots have stood on, which is then ready at once.
+    pub fn on(ground: &mut Ground, shot: &Shot, assets: Option<&Path>) -> Result<Self, String> {
         let eye = shot.camera_at(0);
         let origin = [eye.x, eye.y, eye.z].map(f64::floor);
-        let mut terrain = Mesh::default();
-        let mut images = Textures::default();
-        raster::terrain(&world, eye, shot.radius, origin, &mut terrain, &mut images);
-        let standing = taken
-            .into_iter()
-            .map(|(from, blocks)| {
-                let mut mesh = Mesh::default();
-                world.keep_only(&blocks);
-                raster::terrain(&world, eye, shot.radius, origin, &mut mesh, &mut images);
-                (from, mesh)
-            })
-            .collect();
+        let Around {
+            terrain,
+            standing,
+            mut images,
+        } = ground.around(shot, eye, origin)?;
         let mut clouds = Mesh::default();
-        if let Some(pattern) = pack.as_ref().and_then(|pack| pack.clouds.as_ref()) {
+        if let Some(pattern) = ground.clouds() {
             add_clouds(pattern, origin, &mut clouds, &mut images);
         }
         let tiles: Vec<&PersonTile> = shot.actors.iter().map(|actor| &actor.person).collect();
         let cast = Cast::load(&tiles, assets)?;
-        let props: Vec<HeldModel> = shot
-            .props
-            .iter()
-            .map(|prop| HeldModel::load(&prop.model, assets))
-            .collect::<Result<_, _>>()?;
+        let props = HeldModel::load_all(shot.props.iter().map(|prop| &prop.model), assets)?;
         let effect_images = shot.effects.load()?;
         cast.register(&mut images);
         props.iter().for_each(|prop| prop.register(&mut images));
@@ -430,8 +417,9 @@ mod tests {
         assert_eq!(taken.len(), 1);
         let standing = |world: &WorldScene| [0, 1, 2].map(|x| world.block_id_at(x, 0, 0) != 0);
         assert_eq!(standing(&world), [true, false, true]);
-        world.keep_only(&taken);
-        assert_eq!(standing(&world), [false, true, false]);
+        assert_eq!(world.alone(&taken, standing), [false, true, false]);
+        world.put_blocks(&taken);
+        assert_eq!(standing(&world), [true; 3]);
 
         let shot = Shot::parse(
             br#"{"world": "w", "camera": {"x": 0, "y": 0, "z": 0},

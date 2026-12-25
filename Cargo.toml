@@ -16,11 +16,13 @@ path = "src/bin/mc-render-gpu.rs"
 required-features = ["gpu"]
 
 [features]
-gpu = ["dep:bytemuck", "dep:libloading", "dep:pollster", "dep:wgpu"]
+gpu = ["dep:ash", "dep:bytemuck", "dep:libc", "dep:libloading", "dep:pollster", "dep:wgpu"]
 
 [dependencies]
+ash = { version = "0.38", default-features = false, features = ["std"], optional = true }
 base64 = "0.22"
 bytemuck = { version = "1", features = ["derive"], optional = true }
+libc = { version = "0.2", optional = true }
 libloading = { version = "0.8", optional = true }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 mimalloc = { version = "0.1", default-features = false }

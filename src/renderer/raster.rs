@@ -2376,49 +2376,114 @@ fn panorama_pixels(cam: Camera, mut draw: impl FnMut(Camera) -> Vec<Rgb>) -> Vec
     pixels
 }
 
-/// Every face of the terrain and its displays within `radius` blocks of `eye`, moved so that
-/// `origin` is at zero.
+/// Chunks that come within `radius` blocks of `eye`, in the order their faces are listed.
 #[cfg(feature = "gpu")]
-pub(crate) fn terrain(
-    scene: &WorldScene,
-    eye: Camera,
-    radius: f64,
-    origin: [f64; 3],
-    into: &mut crate::mesh::Mesh,
-    images: &mut crate::mesh::Textures,
-) {
-    let near = |cx: i32, cz: i32| {
+pub(crate) fn chunks_near(scene: &WorldScene, eye: Camera, radius: f64) -> Vec<(i32, i32)> {
+    let near = |&(cx, cz): &(i32, i32)| {
         let gap = |v: f64, c: i32| {
             let low = f64::from(c * 16);
             (low - v).max(v - low - 16.).max(0.)
         };
         gap(eye.x, cx).hypot(gap(eye.z, cz)) <= radius
     };
-    let mut cache = Cache::default();
-    let mut builder = Builder {
-        world: scene,
-        lut: minecraft_lightmap(),
-        textures: &mut cache.textures,
-        prebaked: &mut cache.prebaked,
-        faces: Vec::new(),
-    };
-    let mut keys: Vec<_> = scene.chunks.keys().copied().collect();
-    keys.retain(|&(cx, cz)| near(cx, cz));
+    let mut keys: Vec<_> = scene.chunks.keys().copied().filter(near).collect();
     keys.sort_unstable();
-    let mut lit = rustc_hash::FxHashSet::default();
-    for (cx, cz) in keys {
-        let chunk = &scene.chunks[&(cx, cz)];
-        for &sy in chunk.sections.keys() {
-            builder.section(&mut cache.padded, &mut cache.replaced, cx, sy, cz);
-        }
-        for shown in chunk.displays.iter().filter(|shown| !shown.is_beam()) {
+    keys
+}
+
+/// Chunks that one thread cuts into triangles at a time.
+#[cfg(feature = "gpu")]
+const CHUNKS_AT_ONCE: usize = 32;
+
+/// The blocks of every chunk as triangles that count from the corner of that chunk.
+#[cfg(feature = "gpu")]
+pub(crate) fn blocks(
+    scene: &WorldScene,
+    keys: &[(i32, i32)],
+    images: &mut crate::mesh::Textures,
+) -> Vec<crate::mesh::Mesh> {
+    let groups: Vec<_> = keys
+        .par_chunks(CHUNKS_AT_ONCE)
+        .map(|keys| {
+            let mut cache = Cache::default();
+            let mut images = crate::mesh::Textures::default();
+            let mut builder = Builder::new(scene, &mut cache.textures, &mut cache.prebaked);
+            let cut = |&(cx, cz): &(i32, i32)| {
+                for &sy in scene.chunks[&(cx, cz)].sections.keys() {
+                    builder.section(&mut cache.padded, &mut cache.replaced, cx, sy, cz);
+                }
+                let mut mesh = crate::mesh::Mesh::default();
+                let corner = [f64::from(cx * 16), 0., f64::from(cz * 16)];
+                builder.settle(corner, &mut mesh, &mut images);
+                mesh
+            };
+            let meshes: Vec<_> = keys.iter().map(cut).collect();
+            (meshes, images)
+        })
+        .collect();
+    let mut found = Vec::with_capacity(keys.len());
+    for (meshes, own) in groups {
+        let ids: Vec<u32> = own.list.iter().map(|image| images.id(image)).collect();
+        found.extend(meshes.into_iter().map(|mut mesh| {
+            mesh.renumber(&ids);
+            mesh
+        }));
+    }
+    found
+}
+
+/// The displays of these chunks that are seen from `eye` within `radius`, moved so that `origin`
+/// is at zero.
+#[cfg(feature = "gpu")]
+pub(crate) fn displays(
+    scene: &WorldScene,
+    keys: &[(i32, i32)],
+    (eye, radius): (Camera, f64),
+    origin: [f64; 3],
+    into: &mut crate::mesh::Mesh,
+    images: &mut crate::mesh::Textures,
+) {
+    let mut cache = Cache::default();
+    let mut builder = Builder::new(scene, &mut cache.textures, &mut cache.prebaked);
+    for &(cx, cz) in keys {
+        let shown = scene.chunks[&(cx, cz)].displays.iter();
+        for shown in shown.filter(|shown| !shown.is_beam()) {
             let corner = [shown.bounds.min_x, shown.bounds.min_z].map(|v| v.floor() as i32);
             if corner.map(floor_div16) == [cx, cz] {
                 builder.display(shown, eye, radius);
             }
         }
-        for face in builder.faces.drain(..) {
-            let image = &builder.textures.list[face.tex as usize];
+        builder.settle(origin, into, images);
+    }
+}
+
+#[cfg(feature = "gpu")]
+impl<'a> Builder<'a> {
+    fn new(
+        world: &'a WorldScene,
+        textures: &'a mut Textures,
+        prebaked: &'a mut FxHashMap<usize, PrebakedModel>,
+    ) -> Self {
+        Self {
+            world,
+            lut: minecraft_lightmap(),
+            textures,
+            prebaked,
+            faces: Vec::new(),
+        }
+    }
+
+    /// Turns the faces found so far into triangles that count from `origin`.
+    fn settle(
+        &mut self,
+        origin: [f64; 3],
+        into: &mut crate::mesh::Mesh,
+        images: &mut crate::mesh::Textures,
+    ) {
+        let scene = self.world;
+        let mut lit = rustc_hash::FxHashSet::default();
+        for face in self.faces.drain(..) {
+            let image = &self.textures.list[face.tex as usize];
             let def = &scene.defs
                 [scene.block_id_at(face.block[0], face.block[1], face.block[2]) as usize];
             let [x, y, z] = face.block;

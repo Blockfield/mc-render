@@ -7,7 +7,7 @@ use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use serde::Deserialize;
 
-use crate::assets::{AssetPack, decode_png};
+use crate::assets::{AssetPack, TexImage, decode_png};
 use crate::bedrock::{BedrockBone, BedrockModel, BedrockPose};
 use crate::cloth::Wind;
 use crate::depth::{DepthMode, GameDepth};
@@ -28,7 +28,6 @@ use crate::renderer::Camera;
 use crate::tacz::GunState;
 #[cfg(feature = "gpu")]
 use crate::{
-    assets::TexImage,
     bedrock::BedrockQuad,
     mesh::{Finish, GLOWS, Mesh, Textures},
 };
@@ -619,6 +618,7 @@ struct Models<'a> {
     game_order: bool,
     held: Vec<(&'a Held, Arc<HeldModel>)>,
     worn: FxHashMap<&'a [PathBuf; 2], Arc<Wearable>>,
+    skins: FxHashMap<&'a Path, Arc<TexImage>>,
 }
 
 impl<'a> Models<'a> {
@@ -628,7 +628,26 @@ impl<'a> Models<'a> {
             game_order,
             held: Vec::new(),
             worn: FxHashMap::default(),
+            skins: FxHashMap::default(),
         }
+    }
+
+    fn skin(&mut self, file: &'a Path) -> Result<Arc<TexImage>, String> {
+        if let Some(skin) = self.skins.get(file) {
+            return Ok(skin.clone());
+        }
+        let skin = load_player_skin(file)?;
+        self.skins.insert(file, skin.clone());
+        Ok(skin)
+    }
+
+    fn hold(&mut self, held: &'a Held) -> Result<Arc<HeldModel>, String> {
+        if let Some((_, model)) = self.held.iter().find(|(known, _)| *known == held) {
+            return Ok(model.clone());
+        }
+        let model = Arc::new(HeldModel::load(held, self.vanilla)?);
+        self.held.push((held, model.clone()));
+        Ok(model)
     }
 
     fn dress(
@@ -644,19 +663,13 @@ impl<'a> Models<'a> {
                 self.worn.insert(files, Arc::new(model));
             }
         }
-        let held = match &tile.held {
-            None => None,
-            Some(held) => match self.held.iter().find(|(known, _)| *known == held) {
-                Some((_, model)) => Some(model.clone()),
-                None => {
-                    let model = Arc::new(HeldModel::load(held, self.vanilla)?);
-                    self.held.push((held, model.clone()));
-                    Some(model)
-                }
-            },
-        };
+        let held = tile.held.as_ref().map(|held| self.hold(held)).transpose()?;
         let assets = PlayerRenderAssets::from_appearance(&CharacterAppearance {
-            skin: tile.skin.as_deref().map(load_player_skin).transpose()?,
+            skin: tile
+                .skin
+                .as_deref()
+                .map(|skin| self.skin(skin))
+                .transpose()?,
             slim: tile.slim,
             wearables: tile
                 .wearables
@@ -685,19 +698,32 @@ pub(crate) struct Cast {
 }
 
 #[cfg(feature = "gpu")]
+impl HeldModel {
+    /// The models of a list, those that are the same loaded once.
+    pub(crate) fn load_all<'a>(
+        list: impl Iterator<Item = &'a Held>,
+        vanilla: Option<&'a Path>,
+    ) -> Result<Vec<Arc<Self>>, String> {
+        let mut models = Models::new(vanilla, false);
+        list.map(|held| models.hold(held)).collect()
+    }
+}
+
+#[cfg(feature = "gpu")]
 impl Cast {
     pub(crate) fn load(tiles: &[&PersonTile], vanilla: Option<&Path>) -> Result<Self, String> {
         let mut models = Models::new(vanilla, false);
-        let people = tiles
-            .iter()
-            .map(|tile| {
-                if tile.frames.is_empty() {
-                    return Err("a person needs at least one frame".to_owned());
-                }
-                let (assets, held) = models.dress(tile)?;
-                Ok((assets, held, tile.poses()))
-            })
-            .collect::<Result<_, _>>()?;
+        let mut dressed = Vec::with_capacity(tiles.len());
+        for tile in tiles {
+            if tile.frames.is_empty() {
+                return Err("a person needs at least one frame".to_owned());
+            }
+            dressed.push((*tile, models.dress(tile)?));
+        }
+        let people = dressed
+            .into_par_iter()
+            .map(|(tile, (assets, held))| (assets, held, tile.poses()))
+            .collect();
         Ok(Self { people })
     }
 

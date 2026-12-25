@@ -10,6 +10,8 @@ pub mod effects;
 pub mod flicker;
 #[cfg(feature = "gpu")]
 pub mod gpu;
+#[cfg(feature = "gpu")]
+pub mod ground;
 pub mod math;
 #[cfg(feature = "gpu")]
 pub mod mesh;

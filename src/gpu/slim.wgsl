@@ -18,6 +18,7 @@ fn main(@builtin(global_invocation_id) place: vec3u) {
     let pixel = pixels[at];
     let share = 1.0 / pixel.exact.w;
     slim[at * 3u] = halves(pixel.exact.rgb * share);
-    slim[at * 3u + 1u] = halves(pixel.albedo.rgb * share);
-    slim[at * 3u + 2u] = halves(pixel.normal.rgb * share);
+    let looks = 1.0 / pixel.plain.w;
+    slim[at * 3u + 1u] = halves(pixel.albedo.rgb * looks);
+    slim[at * 3u + 2u] = halves(pixel.normal.rgb * looks);
 }
