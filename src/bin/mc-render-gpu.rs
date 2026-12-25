@@ -3,9 +3,10 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::mpsc::sync_channel;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use mc_render::gpu::{Denoiser, Gpu, Moment, Pixel, Quality, Rgb, View, develop, filtered};
+use mc_render::gpu::{Denoiser, Gpu, Moment, Quality, Rgb, Traced, View, develop, filtered};
 use mc_render::preview::write_image_output;
 use mc_render::shot::{Shot, Stage};
 
@@ -59,17 +60,24 @@ fn parse(args: &[String]) -> Result<Options, String> {
     Ok(options)
 }
 
-/// Traced frames that wait for the processor, so that the card never does.
+/// Frames that wait for the next stage, so that the card always has work.
 const WAITING: usize = 2;
+/// Threads that finish and pack pictures.
+const WRITERS: usize = 4;
 
-type Clean = Box<dyn Fn(&[Pixel], usize) -> Result<Vec<Rgb>, String> + Send>;
+/// Turns the pixels of a frame into light without noise.
+enum Cleaner {
+    Neural(Denoiser),
+    Simple,
+}
 
-fn cleaner(library: Option<&Path>) -> Result<Clean, String> {
-    let Some(path) = library else {
-        return Ok(Box::new(|pixels, width| Ok(filtered(pixels, width))));
-    };
-    let denoiser = Denoiser::open(path)?;
-    Ok(Box::new(move |pixels, width| denoiser.clean(pixels, width)))
+impl Cleaner {
+    fn clean(&mut self, gpu: &Gpu, traced: Traced, width: usize) -> Result<Vec<Rgb>, String> {
+        match self {
+            Self::Neural(denoiser) => denoiser.clean(&gpu.receive(traced)?, width),
+            Self::Simple => Ok(filtered(&gpu.receive(traced)?, width)),
+        }
+    }
 }
 
 /// The frames to draw with their files; a clip leaves out those that are already there.
@@ -97,7 +105,11 @@ fn draw(shot: &Path, out: &Path, options: &Options) -> Result<(), String> {
     let bytes = std::fs::read(shot).map_err(|e| format!("read {}: {e}", shot.display()))?;
     let shot = Shot::parse(&bytes)?;
     let frames = wanted(out, options)?;
-    let clean = cleaner(options.denoiser.as_deref())?;
+    let mut cleaner = match &options.denoiser {
+        Some(library) => Cleaner::Neural(Denoiser::open(library, options.draft)?),
+        None => Cleaner::Simple,
+    };
+    let slim = matches!(cleaner, Cleaner::Neural(_));
     let mut stage = Stage::load(&shot, options.assets.as_deref())?;
     let gpu = Gpu::open()?;
     let mut still = gpu.keep(&stage.terrain, &stage.clouds);
@@ -115,46 +127,64 @@ fn draw(shot: &Path, out: &Path, options: &Options) -> Result<(), String> {
     let start = Instant::now();
     let count = frames.len();
     let (width, height) = (shot.camera.width, shot.camera.height);
-    let (send_traced, noisy) = sync_channel::<(PathBuf, Vec<Pixel>)>(WAITING);
+    let (send_posed, posed) = sync_channel(WAITING);
+    let (send_traced, noisy) = sync_channel::<(PathBuf, Traced)>(WAITING);
     let (send_clean, cleaned) = sync_channel::<(PathBuf, Vec<Rgb>)>(WAITING);
+    let (gpu, shot) = (&gpu, &shot);
+    let cleaned = Arc::new(Mutex::new(cleaned));
     std::thread::scope(|scope| {
-        let cleaning = scope.spawn(move || {
-            for (file, pixels) in noisy {
-                let light = clean(&pixels, width as usize)?;
+        scope.spawn(move || {
+            for (frame, file) in frames {
+                let first = frame * shot.shutter.moments;
+                let moments: Vec<Moment> = (first..first + shot.shutter.moments)
+                    .map(|moment| Moment {
+                        camera: shot.camera_at(moment),
+                        moving: stage.moving(shot, moment),
+                    })
+                    .collect();
+                let view = View {
+                    origin: stage.origin,
+                    light: shot.light,
+                    frame: frame as u32,
+                };
+                let images = stage.images.list.clone();
+                if send_posed.send((file, moments, view, images)).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut workers = vec![scope.spawn(move || {
+            for (file, traced) in noisy {
+                let light = cleaner.clean(gpu, traced, width as usize)?;
                 if send_clean.send((file, light)).is_err() {
                     break;
                 }
             }
             Ok::<(), String>(())
-        });
-        let writing = scope.spawn(move || {
-            for (file, light) in cleaned {
-                let picture = develop(light, width as usize, shot.light.exposure);
-                write(&file, (width, height), &picture)?;
-            }
-            Ok::<(), String>(())
-        });
-        for (frame, file) in frames {
-            let view = View {
-                origin: stage.origin,
-                light: shot.light,
-                frame: frame as u32,
-            };
-            let first = frame * shot.shutter.moments;
-            let moments: Vec<Moment> = (first..first + shot.shutter.moments)
-                .map(|moment| Moment {
-                    camera: shot.camera_at(moment),
-                    moving: stage.moving(&shot, moment),
-                })
-                .collect();
-            let pixels = gpu.trace(&mut still, &moments, &stage.images.list, view, quality)?;
-            if send_traced.send((file, pixels)).is_err() {
+        })];
+        for _ in 0..WRITERS {
+            let cleaned = Arc::clone(&cleaned);
+            workers.push(scope.spawn(move || {
+                loop {
+                    let next = cleaned.lock().map_err(|e| e.to_string())?.recv();
+                    let Ok((file, light)) = next else {
+                        return Ok(());
+                    };
+                    let picture = develop(light, width as usize, shot.light.exposure);
+                    write(&file, (width, height), &picture)?;
+                }
+            }));
+        }
+        drop(cleaned);
+        for (file, moments, view, images) in posed {
+            let traced = gpu.trace(&mut still, &moments, &images, view, quality, slim)?;
+            if send_traced.send((file, traced)).is_err() {
                 break;
             }
         }
         drop(send_traced);
-        for part in [cleaning, writing] {
-            part.join().map_err(|_| "a worker failed".to_owned())??;
+        for worker in workers {
+            worker.join().map_err(|_| "a worker failed".to_owned())??;
         }
         Ok::<(), String>(())
     })?;

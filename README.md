@@ -185,7 +185,7 @@ A prop is placed by x, y, z, yaw, pitch and roll. Sprites face the camera and sc
 
 `"shutter": { "open": 0.5, "moments": 8 }` smears what moves: a frame is put together from that many moments, spread over the part of the frame that the shutter stays open. People, props and effects then list every moment, eight for each frame here.
 
-`--denoiser <libOpenImageDenoise.so>` cleans noise with [Open Image Denoise](https://www.openimagedenoise.org) 2 instead of the filter built in, which keeps more detail.
+`--denoiser <libOpenImageDenoise.so>` cleans noise with [Open Image Denoise](https://www.openimagedenoise.org) 2 instead of the filter built in, which keeps more detail. With `--draft` it works in its fast mode.
 
 Not drawn yet: the second magazine of a reload, tints of display entities, and light from invisible `minecraft:light` blocks.
 

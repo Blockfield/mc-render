@@ -4,6 +4,7 @@ mod develop;
 
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use bytemuck::{Pod, Zeroable};
@@ -70,6 +71,19 @@ pub struct Pixel {
     pub exact: [f32; 4],
 }
 
+/// Light, colour and normal of a pixel as half floats, each with an empty fourth number.
+pub type Slim = [u16; 12];
+
+/// Pixels that one group of the slimming shader takes.
+const SLIM_GROUP: u64 = 256;
+
+/// A frame on its way from the card.
+pub struct Traced {
+    out: wgpu::Buffer,
+    sent: Option<wgpu::SubmissionIndex>,
+    mapped: Receiver<Result<(), wgpu::BufferAsyncError>>,
+}
+
 /// How much work goes into a picture.
 #[derive(Debug, Clone, Copy)]
 pub struct Quality {
@@ -115,6 +129,7 @@ pub struct Gpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
     pipeline: wgpu::ComputePipeline,
+    slimming: wgpu::ComputePipeline,
     /// Whether the desktop is likely drawn by this very card.
     shared: bool,
     pub name: String,
@@ -163,22 +178,25 @@ impl Gpu {
             ..Default::default()
         }))
         .map_err(|e| format!("open the video card: {e}"))?;
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("trace"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("trace.wgsl").into()),
-        });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("trace"),
-            layout: None,
-            module: &module,
-            entry_point: Some("main"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            cache: None,
-        });
+        let pipeline = |label, code: &str| {
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(label),
+                source: wgpu::ShaderSource::Wgsl(code.into()),
+            });
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(label),
+                layout: None,
+                module: &module,
+                entry_point: Some("main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                cache: None,
+            })
+        };
         Ok(Self {
+            pipeline: pipeline("trace", include_str!("trace.wgsl")),
+            slimming: pipeline("slim", include_str!("slim.wgsl")),
             device,
             queue,
-            pipeline,
             shared: adapter.get_info().device_type != wgpu::DeviceType::DiscreteGpu,
             name: adapter.get_info().name,
         })
@@ -297,6 +315,7 @@ impl Gpu {
     }
 
     /// One frame: the light that reaches each pixel, summed over the samples that its moments share.
+    /// It is still on its way when this returns; [`Self::receive`] waits for it.
     pub fn trace(
         &self,
         still: &mut Still,
@@ -304,7 +323,8 @@ impl Gpu {
         images: &[Arc<TexImage>],
         view: View,
         quality: Quality,
-    ) -> Result<Vec<Pixel>, String> {
+        slim: bool,
+    ) -> Result<Traced, String> {
         if still.image_count != images.len() {
             (still.images, still.texels) = self.textures(images);
             still.image_count = images.len();
@@ -327,7 +347,11 @@ impl Gpu {
                 self.gather(still, moment, &view, quality.bounces, samples, &pixels)?;
             }
         }
-        self.read(&pixels, bytes)
+        Ok(if slim {
+            self.send(&self.slimmed(&pixels))
+        } else {
+            self.send(&pixels)
+        })
     }
 
     /// Adds the light of some samples, all taken at one moment, to `pixels`.
@@ -455,28 +479,71 @@ impl Gpu {
             .map_err(|e| format!("the video card stopped: {e}"))
     }
 
-    fn read(&self, from: &wgpu::Buffer, bytes: u64) -> Result<Vec<Pixel>, String> {
+    /// Sends a buffer to the processor without waiting for it.
+    fn send(&self, from: &wgpu::Buffer) -> Traced {
         let out = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("out"),
-            size: bytes,
+            size: from.size(),
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        encoder.copy_buffer_to_buffer(from, 0, &out, 0, bytes);
-        self.queue.submit([encoder.finish()]);
+        encoder.copy_buffer_to_buffer(from, 0, &out, 0, from.size());
+        let sent = self.queue.submit([encoder.finish()]);
         let (done, mapped) = std::sync::mpsc::channel();
         out.map_async(wgpu::MapMode::Read, .., move |result| {
-            // The receiver lives until the message comes.
+            // The receiver is gone when nobody wants the frame any more.
             let _ = done.send(result);
         });
-        self.wait()?;
-        mapped
+        Traced { out, sent, mapped }
+    }
+
+    /// The pixels of a frame, as soon as the card is done with it: [`Slim`] or [`Pixel`], as asked
+    /// of [`Self::trace`].
+    pub fn receive<T: Pod>(&self, traced: Traced) -> Result<Vec<T>, String> {
+        self.device
+            .poll(wgpu::PollType::Wait {
+                submission_index: traced.sent,
+                timeout: None,
+            })
+            .map_err(|e| format!("the video card stopped: {e}"))?;
+        traced
+            .mapped
             .recv()
             .map_err(|e| e.to_string())?
             .map_err(|e| format!("read the picture back: {e}"))?;
-        let view = out.get_mapped_range(..).map_err(|e| e.to_string())?;
+        let view = traced.out.get_mapped_range(..).map_err(|e| e.to_string())?;
         Ok(bytemuck::cast_slice(&view).to_vec())
+    }
+
+    /// The part of the pixels that the neural filter reads.
+    fn slimmed(&self, pixels: &wgpu::Buffer) -> wgpu::Buffer {
+        let count = pixels.size() / size_of::<Pixel>() as u64;
+        let slim = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("slim"),
+            size: count * size_of::<Slim>() as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let entries = [pixels, &slim].map(wgpu::Buffer::as_entire_binding);
+        let entries: Vec<_> = (0..)
+            .zip(entries)
+            .map(|(binding, resource)| wgpu::BindGroupEntry { binding, resource })
+            .collect();
+        let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &self.slimming.get_bind_group_layout(0),
+            entries: &entries,
+        });
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&self.slimming);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(count.div_ceil(SLIM_GROUP) as u32, 1, 1);
+        }
+        self.queue.submit([encoder.finish()]);
+        slim
     }
 }
 
