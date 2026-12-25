@@ -16,6 +16,8 @@ pub struct Effects {
     /// Pictures that sprites and chunks name by number.
     pub textures: Vec<PathBuf>,
     pub frames: Vec<EffectFrame>,
+    /// What comes at some moment and lies there until the end.
+    pub stays: Vec<Stay>,
 }
 
 /// What hangs in the air in one moment; places are in blocks of the world.
@@ -62,6 +64,14 @@ pub struct Chunk {
     pub piece: [f32; 3],
 }
 
+/// A box that lies still from the moment numbered `from`, such as a stain.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Stay {
+    pub from: usize,
+    pub chunk: Chunk,
+}
+
 /// A light that burns for a moment.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -92,12 +102,13 @@ const CORNERS: [[f32; 2]; 4] = [[-1., -1.], [1., -1.], [1., 1.], [-1., 1.]];
 
 impl Effects {
     pub(crate) fn load(&self) -> Result<Vec<Arc<TexImage>>, String> {
-        for frame in &self.frames {
+        let in_frames = self.frames.iter().flat_map(|frame| {
             let sprites = frame.sprites.iter().map(|s| s.texture);
-            let mut used = sprites.chain(frame.chunks.iter().map(|c| c.texture));
-            if let Some(texture) = used.find(|t| *t >= self.textures.len()) {
-                return Err(format!("effects have no texture {texture}"));
-            }
+            sprites.chain(frame.chunks.iter().map(|c| c.texture))
+        });
+        let mut used = in_frames.chain(self.stays.iter().map(|stay| stay.chunk.texture));
+        if let Some(texture) = used.find(|t| *t >= self.textures.len()) {
+            return Err(format!("effects have no texture {texture}"));
         }
         self.textures
             .iter()
@@ -109,6 +120,21 @@ impl Effects {
                     .ok_or_else(|| format!("invalid PNG texture: {}", path.display()))
             })
             .collect()
+    }
+
+    /// Adds what lies still by `moment`.
+    pub(crate) fn add_stays(
+        &self,
+        moment: usize,
+        textures: &[Arc<TexImage>],
+        origin: [f64; 3],
+        into: &mut Mesh,
+        images: &mut Textures,
+    ) {
+        for stay in self.stays.iter().filter(|stay| stay.from <= moment) {
+            let image = &textures[stay.chunk.texture];
+            stay.chunk.add(origin, (images.id(image), image), into);
+        }
     }
 }
 
@@ -277,5 +303,26 @@ mod tests {
                 assert!((out - 1.0).abs() < 1e-5);
             }
         }
+    }
+
+    #[test]
+    fn what_stays_is_there_from_its_moment_on() {
+        let effects: Effects = serde_json::from_str(
+            r#"{"stays": [{"from": 2, "chunk": {"texture": 0, "at": [0, 0, 0], "size": [1, 1, 1], "piece": [0, 0, 1]}}]}"#,
+        )
+        .unwrap();
+        let faces = |moment| {
+            let mut mesh = Mesh::default();
+            let mut images = Textures::default();
+            effects.add_stays(
+                moment,
+                &[Arc::new(white())],
+                [0.0; 3],
+                &mut mesh,
+                &mut images,
+            );
+            mesh.solid.corners.len()
+        };
+        assert_eq!([1, 2, 5].map(faces), [0, 12, 12]);
     }
 }

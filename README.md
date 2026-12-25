@@ -181,7 +181,7 @@ mc-render-gpu --shot shot.json --assets render-assets.zip --out still.png --draf
 }
 ```
 
-A prop is placed by x, y, z, yaw, pitch and roll. Sprites face the camera and scatter light like small clouds; `along` lays one along a direction, as a spark. Chunks are boxes cut out of a texture, and flashes light the scene for one frame.
+A prop is placed by x, y, z, yaw, pitch and roll. Sprites face the camera and scatter light like small clouds; `along` lays one along a direction, as a spark. Chunks are boxes cut out of a texture, and flashes light the scene for one frame. A chunk that lies still, such as a stain, is named once in `stays` next to `frames`: `{ "from": 12, "chunk": { … } }` keeps it from the thirteenth entry of `frames` to the end.
 
 `"shutter": { "open": 0.5, "moments": 8 }` smears what moves: a frame is put together from that many moments, spread over the part of the frame that the shutter stays open. People, props and effects then list every moment, eight for each frame here.
 

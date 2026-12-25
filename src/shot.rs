@@ -254,6 +254,13 @@ impl Stage {
             let images = &mut self.images;
             effects.add(&self.effect_images, self.origin, &view, &mut mesh, images);
         }
+        shot.effects.add_stays(
+            moment,
+            &self.effect_images,
+            self.origin,
+            &mut mesh,
+            &mut self.images,
+        );
         mesh
     }
 }
