@@ -83,6 +83,8 @@ impl GunState {
     }
 
     /// Applies TaCZ `BedrockGunModel` bone visibility and placeholder-cube skip rules onto `pose`.
+    ///
+    /// The `mount` of a scope drawn on its own is a part of the scope, not the rail of a gun.
     pub fn apply_visibility(
         &self,
         model: &BedrockModel,
@@ -95,6 +97,7 @@ impl GunState {
         pose.in_magazine.resize(model.bones.len(), None);
 
         let mut hidden_by_rule = vec![false; model.bones.len()];
+        let is_scope = model.bones.iter().any(|bone| bone.name == "scope_view");
 
         for (i, bone) in model.bones.iter().enumerate() {
             let name = bone.name.as_str();
@@ -131,7 +134,7 @@ impl GunState {
                 "mag_extended_3" => self.extended_mag_level == 3,
                 "sight" | "carry" => !self.has_scope,
                 "sight_folded" => self.has_scope,
-                "mount" => self.has_scope && self.show_mount,
+                "mount" => is_scope || (self.has_scope && self.show_mount),
                 "handguard_default" => !self.has_grip && !self.has_laser,
                 "handguard_tactical" => self.has_grip || self.has_laser,
                 "muzzle_default" => !self.has_muzzle || self.show_muzzle,

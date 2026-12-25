@@ -249,3 +249,30 @@ fn a_display_file_names_the_view_and_the_field_of_view_of_every_zoom_step() {
     assert_eq!(plain.laser, red);
     assert!(AttachmentDisplay::parse(b"{").is_err());
 }
+
+#[test]
+fn a_scope_drawn_on_its_own_keeps_the_mount_that_a_bare_gun_hides() {
+    let bench = Bench::new();
+    let rail = || bone("mount", [0.0; 3], [-3.0, 0.0, -3.0], [6.0, 6.0, 6.0], 0);
+    let alone = |name: &str, bones: &[Value]| {
+        bench.write(name, &geometry(bones));
+        let at = |name: &str| bench.dir.join(name).display().to_string();
+        let size = SIZE.to_string();
+        let done = Command::new(env!("CARGO_BIN_EXE_mc-render"))
+            .args(["preview-weapon", "--geo", &at(name)])
+            .args(["--texture", &at("paint.png"), "--view", "left"])
+            .args(["--width", &size, "--height", &size, "--ssaa", "1"])
+            .args(["--transparent", "--out", &at("alone.png")])
+            .output()
+            .unwrap();
+        assert!(done.status.success(), "{done:?}");
+        let png = std::fs::read(bench.dir.join("alone.png")).unwrap();
+        let pixels = decode_png(&png).unwrap().pix;
+        Shot(pixels.iter().map(|p| [p.r, p.g, p.b, p.a]).collect()).painted(BODY)
+    };
+    let foot = bone("foot", [0.0; 3], [-1.0, -2.0, -1.0], [2.0, 1.0, 2.0], 1);
+    let scope = [point("scope_view", [0.0, 3.0, 12.0]), foot.clone(), rail()];
+    let gun = [point("iron_view", [0.0, 6.0, 20.0]), foot, rail()];
+    assert!(alone("lone_scope.json", &scope) > 100);
+    assert_eq!(alone("bare_gun.json", &gun), 0);
+}
