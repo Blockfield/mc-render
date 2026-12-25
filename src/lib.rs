@@ -8,6 +8,7 @@ pub mod depth;
 pub mod flicker;
 pub mod math;
 pub mod nbt;
+pub mod optics;
 pub mod person;
 pub mod player;
 pub mod preview;

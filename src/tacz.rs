@@ -11,6 +11,7 @@ use crate::bedrock::{
     BedrockAnimationSet, BedrockClip, BedrockModel, BedrockPose, BedrockPoseOverrides, BoneSample,
     bedrock_euler_quat, quat_mul, quat_slerp,
 };
+use crate::optics::AttachmentDisplay;
 use crate::player::{
     PlayerAnimFrame, PlayerAnimationSet, PlayerBoneSample, PlayerPose, VanillaStance,
     evaluate_player_pose_from_frame,
@@ -47,7 +48,7 @@ impl Default for GunState {
             has_bullet_in_barrel: false,
             extended_mag_level: 0,
             has_scope: false,
-            show_mount: false,
+            show_mount: true,
             has_grip: false,
             has_laser: false,
             has_muzzle: false,
@@ -58,17 +59,21 @@ impl Default for GunState {
 }
 
 impl GunState {
-    /// Updates attachment slot flags based on mounted attachment target names.
-    pub fn apply_attachment_targets(&mut self, targets: &[&str]) {
-        for &target in targets {
-            match target {
-                "scope_pos" => self.has_scope = true,
-                "grip_pos" => self.has_grip = true,
-                "laser_pos" => self.has_laser = true,
-                "muzzle_pos" => self.has_muzzle = true,
-                "stock_pos" => self.has_stock = true,
-                _ => {}
+    /// Takes an attachment into account that is worn on the bone `target`.
+    pub fn wear(&mut self, target: &str, display: Option<&AttachmentDisplay>) {
+        match target {
+            "scope_pos" => {
+                self.has_scope = true;
+                self.show_mount = display.is_none_or(|display| display.show_mount);
             }
+            "grip_pos" => self.has_grip = true,
+            "laser_pos" => self.has_laser = true,
+            "muzzle_pos" => {
+                self.has_muzzle = true;
+                self.show_muzzle = display.is_some_and(|display| display.show_muzzle);
+            }
+            "stock_pos" => self.has_stock = true,
+            _ => {}
         }
     }
 

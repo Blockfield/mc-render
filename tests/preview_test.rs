@@ -573,13 +573,12 @@ fn bedrock_animation_interpolation_attachments_filmstrip_and_raw_frames() {
     let assembly = WeaponAssembly {
         model,
         texture: gun_tex,
-        attachments: vec![WeaponAttachment {
-            target: "muzzle_pos".to_owned(),
-            anchor: att_model.mount_anchor("muzzle_pos"),
-            model: att_model,
-            texture: att_tex,
-            scale: 1.0,
-        }],
+        attachments: vec![WeaponAttachment::new(
+            "muzzle_pos".to_owned(),
+            att_model,
+            att_tex,
+            1.0,
+        )],
     };
 
     let (sw, sh, sheet_rgba, is_rgba) =
@@ -2250,13 +2249,12 @@ fn vehicle_overrides_emissives_camera_bone_scope_ads_passengers_floor_scale_ref_
     let asm = WeaponAssembly {
         model: model.clone(),
         texture: Arc::clone(&dark_tex),
-        attachments: vec![WeaponAttachment {
-            target: "scope_mount".to_owned(),
-            model: scope_model,
-            texture: Arc::clone(&dark_tex),
-            scale: 1.0,
-            anchor: [0.0, 0.0, 0.0],
-        }],
+        attachments: vec![WeaponAttachment::new(
+            "scope_mount".to_owned(),
+            scope_model,
+            Arc::clone(&dark_tex),
+            1.0,
+        )],
     };
 
     let cfg = WeaponRenderConfig::default();
