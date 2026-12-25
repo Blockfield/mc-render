@@ -191,6 +191,14 @@ fn a_sight_draws_its_mark_for_the_shooter_alone() {
 }
 
 #[test]
+fn a_view_the_scope_lacks_is_its_first_one() {
+    let bench = Bench::new();
+    let display = json!({"scope": true, "show_mount": false, "views": [2], "views_fov": [40.0]});
+    let aimed = bench.shot("ads", "scope_pos", "scope.json", &display);
+    assert!(is(aimed.middle(), MARK), "{:?}", aimed.middle());
+}
+
+#[test]
 fn an_attachment_shows_and_hides_parts_of_the_gun() {
     let bench = Bench::new();
     let seen = |target, display: Value, paint| {

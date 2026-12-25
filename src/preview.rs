@@ -698,7 +698,7 @@ impl WeaponAssembly {
                 .display
                 .as_ref()
                 .map_or_else(|| "scope_view".to_owned(), |d| d.view_bone(att.zoom));
-            for candidate in [view.as_str(), "iron_view"] {
+            for candidate in [view.as_str(), "scope_view", "iron_view"] {
                 if let Some(basis) = att.model.camera_basis_for_target(
                     &att_pose,
                     candidate,
