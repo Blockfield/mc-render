@@ -6,7 +6,7 @@ use rayon::prelude::*;
 use serde::Deserialize;
 
 use crate::assets::{CloudPattern, TexImage, Texel};
-use crate::effects::{Effects, Lying, Prop};
+use crate::effects::{Effects, Lying, Picture, Prop};
 use crate::ground::{Around, Ground};
 use crate::math::Affine3x4;
 use crate::mesh::{Finish, LEAF, Mesh, Point, Textures};
@@ -154,7 +154,7 @@ pub struct Stage {
     pub lying: Lying,
     cast: Cast,
     props: Vec<Arc<HeldModel>>,
-    effect_images: Vec<Arc<TexImage>>,
+    effect_images: Vec<Picture>,
 }
 
 impl Shot {
@@ -267,8 +267,8 @@ impl Stage {
         let effect_images = shot.effects.load()?;
         cast.register(&mut images);
         props.iter().for_each(|prop| prop.register(&mut images));
-        for image in &effect_images {
-            images.id(image);
+        for picture in &effect_images {
+            images.id(&picture.image);
         }
         Ok(Self {
             origin,

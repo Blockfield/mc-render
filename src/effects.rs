@@ -103,8 +103,65 @@ const FACES: [[Point; 3]; 6] = [
 ];
 const CORNERS: [[f32; 2]; 4] = [[-1., -1.], [1., -1.], [1., 1.], [-1., 1.]];
 
+/// A picture of an effect with the part of it that is not empty.
+pub(crate) struct Picture {
+    pub image: Arc<TexImage>,
+    /// Corners of a convex shape around every texel that can be seen; a sprite spans -1 to 1, up along the second axis.
+    outline: Vec<[f32; 2]>,
+}
+
+impl Picture {
+    fn new(image: Arc<TexImage>) -> Self {
+        let outline = outline(&image);
+        Self { image, outline }
+    }
+}
+
+/// Ways out from the middle of a sprite that its outline is cut across.
+const CUTS: [[f32; 2]; 8] = [
+    [1., 0.],
+    [1., 1.],
+    [0., 1.],
+    [-1., 1.],
+    [-1., 0.],
+    [-1., -1.],
+    [0., -1.],
+    [1., -1.],
+];
+
+fn outline(image: &TexImage) -> Vec<[f32; 2]> {
+    let size = [image.w, image.h].map(|side| side as f32);
+    let mut reach = [f32::MIN; CUTS.len()];
+    for (at, _) in image.pix.iter().enumerate().filter(|(_, t)| t.a > 0) {
+        let texel = [at % image.w, at / image.w].map(|place| place as f32);
+        for [right, down] in [[0., 0.], [1., 0.], [0., 1.], [1., 1.]] {
+            let x = 2.0 * (texel[0] + right) / size[0] - 1.0;
+            let y = 1.0 - 2.0 * (texel[1] + down) / size[1];
+            for (far, [a, b]) in reach.iter_mut().zip(CUTS) {
+                *far = far.max(a * x + b * y);
+            }
+        }
+    }
+    let mut shape = CORNERS.to_vec();
+    for (far, [a, b]) in reach.into_iter().zip(CUTS) {
+        let over = |[x, y]: [f32; 2]| a * x + b * y - far;
+        let sides = shape.iter().zip(shape.iter().cycle().skip(1));
+        shape = sides
+            .flat_map(|(&from, &to)| {
+                let (start, end) = (over(from), over(to));
+                let crossing = (start * end < 0.0).then(|| {
+                    let part = start / (start - end);
+                    [0, 1].map(|i| from[i] + (to[i] - from[i]) * part)
+                });
+                (start <= 0.0).then_some(from).into_iter().chain(crossing)
+            })
+            .collect();
+    }
+    shape
+}
+
 impl Effects {
-    pub(crate) fn load(&self) -> Result<Vec<Arc<TexImage>>, String> {
+    pub(crate) fn load(&self) -> Result<Vec<Picture>, String> {
         let in_frames = self.frames.iter().flat_map(|frame| {
             let sprites = frame.sprites.iter().map(|s| s.texture);
             sprites.chain(frame.chunks.iter().map(|c| c.texture))
@@ -119,24 +176,19 @@ impl Effects {
                 let bytes =
                     std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
                 decode_png(&bytes)
-                    .map(Arc::new)
+                    .map(|image| Picture::new(Arc::new(image)))
                     .ok_or_else(|| format!("invalid PNG texture: {}", path.display()))
             })
             .collect()
     }
 
     /// Everything that comes to lie still, in the order it comes.
-    pub(crate) fn lying(
-        &self,
-        textures: &[Arc<TexImage>],
-        origin: [f64; 3],
-        images: &Textures,
-    ) -> Lying {
+    pub(crate) fn lying(&self, textures: &[Picture], origin: [f64; 3], images: &Textures) -> Lying {
         let mut stays: Vec<&Stay> = self.stays.iter().collect();
         stays.sort_by_key(|stay| stay.from);
         let mut lying = Lying::default();
         for stay in stays {
-            let image = &textures[stay.chunk.texture];
+            let image = &textures[stay.chunk.texture].image;
             let image = (images.number(image), &**image);
             stay.chunk.add(origin, image, &mut lying.mesh);
             let Mesh { solid, pierced, .. } = &lying.mesh;
@@ -168,18 +220,18 @@ impl Lying {
 impl EffectFrame {
     pub(crate) fn add(
         &self,
-        textures: &[Arc<TexImage>],
+        textures: &[Picture],
         origin: [f64; 3],
         view: &CameraBasisEcho,
         into: &mut Mesh,
         images: &Textures,
     ) {
         for sprite in &self.sprites {
-            let image = &textures[sprite.texture];
-            sprite.add(origin, view, (images.number(image), image), into);
+            let picture = &textures[sprite.texture];
+            sprite.add(origin, view, (images.number(&picture.image), picture), into);
         }
         for chunk in &self.chunks {
-            let image = &textures[chunk.texture];
+            let image = &textures[chunk.texture].image;
             chunk.add(origin, (images.number(image), image), into);
         }
         into.lamps.extend(self.flashes.iter().map(|flash| Lamp {
@@ -194,7 +246,7 @@ impl Sprite {
         &self,
         origin: [f64; 3],
         view: &CameraBasisEcho,
-        image: (u32, &TexImage),
+        (number, picture): (u32, &Picture),
         into: &mut Mesh,
     ) {
         let toward: [f64; 3] = std::array::from_fn(|i| view.eye[i] - self.at[i]);
@@ -208,22 +260,24 @@ impl Sprite {
             }
         };
         let (across, up) = (unit(across), unit(up));
-        let corners = CORNERS.map(|[u, v]| {
+        let place = |&[u, v]: &[f32; 2]| {
             std::array::from_fn(|i| {
                 let side = across[i] * self.size[0] * f64::from(u);
                 let height = up[i] * self.size[1] * f64::from(v);
                 (self.at[i] - origin[i] + side + height) as f32
             })
-        });
+        };
+        let corners: Vec<Point> = picture.outline.iter().map(place).collect();
         let finish = Finish {
             flags: self.along.map_or_else(|| ball(self.turn), |_| PUFF),
             tint: self.color.map(|c| c.powf(2.2)),
             emission: self.glow,
             gloss: self.opacity,
         };
-        let uvs = CORNERS.map(|[u, v]| [(u + 1.0) / 2.0, (1.0 - v) / 2.0]);
+        let on_picture = |&[u, v]: &[f32; 2]| [(u + 1.0) / 2.0, (1.0 - v) / 2.0];
+        let uvs: Vec<[f32; 2]> = picture.outline.iter().map(on_picture).collect();
         let normal = cross(across, up).map(|v| v as f32);
-        into.polygon(&corners, &uvs, normal, image, finish);
+        into.polygon(&corners, &uvs, normal, (number, &picture.image), finish);
     }
 }
 
@@ -289,11 +343,19 @@ mod tests {
     use crate::renderer::Camera;
 
     fn white() -> TexImage {
+        picture(1, &[255])
+    }
+
+    fn picture(side: usize, alphas: &[u8]) -> TexImage {
+        let texel = |&a: &u8| crate::assets::Texel {
+            a,
+            ..Default::default()
+        };
         TexImage {
-            w: 1,
-            h: 1,
-            pix: vec![crate::assets::Texel::default()],
-            has_transparent: false,
+            w: side,
+            h: side,
+            pix: alphas.iter().map(texel).collect(),
+            has_transparent: alphas.contains(&0),
             has_translucent: false,
             mips: Default::default(),
         }
@@ -308,11 +370,29 @@ mod tests {
         )
         .unwrap();
         let mut mesh = Mesh::default();
-        sprite.add([0.0; 3], &camera.basis_echo().1, (0, &white()), &mut mesh);
+        let picture = Picture::new(Arc::new(white()));
+        sprite.add([0.0; 3], &camera.basis_echo().1, (0, &picture), &mut mesh);
         let points: Vec<Point> = mesh.pierced.corners.iter().flatten().copied().collect();
         let widest = |i: usize| points.iter().map(|p| p[i]).fold(0.0, f32::max);
         assert!((widest(0) - 1.0).abs() < 1e-3 && (widest(1) - 2.0).abs() < 1e-3);
         assert!(points.iter().all(|p| (p[2] - 5.0).abs() < 1e-2));
+    }
+
+    #[test]
+    fn an_outline_leaves_out_empty_texels_and_no_others() {
+        assert_eq!(outline(&white()).len(), 4);
+        assert!(outline(&picture(1, &[0])).is_empty());
+        let mut alphas = [0; 16];
+        alphas[4..8].fill(9);
+        let band = outline(&picture(4, &alphas));
+        let ends = |axis: usize| {
+            let along = band.iter().map(|corner| corner[axis]);
+            [
+                along.clone().fold(f32::MAX, f32::min),
+                along.fold(f32::MIN, f32::max),
+            ]
+        };
+        assert_eq!([ends(0), ends(1)], [[-1.0, 1.0], [0.0, 0.5]]);
     }
 
     #[test]
@@ -343,7 +423,7 @@ mod tests {
         let image = Arc::new(white());
         let mut images = Textures::default();
         images.id(&image);
-        let lying = effects.lying(&[image], [0.0; 3], &images);
+        let lying = effects.lying(&[Picture::new(image)], [0.0; 3], &images);
         assert_eq!([1, 2, 3, 4, 9].map(|m| lying.by(m)[0]), [0, 12, 12, 24, 24]);
         assert!(
             lying.mesh.solid.corners[..12]
