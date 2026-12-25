@@ -185,7 +185,9 @@ A prop is placed by x, y, z, yaw, pitch and roll. Sprites face the camera and sc
 
 `"shutter": { "open": 0.5, "moments": 8 }` smears what moves: a frame is put together from that many moments, spread over the part of the frame that the shutter stays open. People, props and effects then list every moment, eight for each frame here.
 
-`--denoiser <libOpenImageDenoise.so>` cleans noise with [Open Image Denoise](https://www.openimagedenoise.org) 2 instead of the filter built in, which keeps more detail. With `--draft` it works in its fast mode.
+`--denoiser <libOpenImageDenoise.so>` cleans noise with [Open Image Denoise](https://www.openimagedenoise.org) 2 instead of the filter built in, which keeps more detail. With `--draft` it works in its fast mode, and `--denoiser-quality` sets any other. It runs on the video card when the library has a part for it, which `--denoiser-device` can demand or forbid. Colours and normals are cleaned before the light; `--guides noisy` leaves that out, which takes about a third of the time and blurs a little more.
+
+`--queue a.json,b.zst --encoder <program> --out <folder>` draws many clips with one card and one denoiser, each as soon as its file is there. A `.zst` is a shot whose sprites and chunks are columns of whole numbers, as `src/packed.rs` describes. Frames never become pictures on the disk: the card develops them, brings them to the size of `--video` and turns them into NV12, and the program, started as `<program> <name> <width> <height> <frames> <file>`, reads them from its input. The output says `clip <name>` for every finished one and what each stage took.
 
 `--barrels` prints where the gun of every actor ends and points in each frame, as if they stood at zero and faced north, so that shots can start at the muzzle.
 

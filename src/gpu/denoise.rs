@@ -34,9 +34,16 @@ const ON_HOST: c_int = 1;
 const FLOAT3: c_int = 3;
 /// `OIDN_FORMAT_HALF3`.
 const HALF3: c_int = 259;
-/// `OIDN_QUALITY_FAST` and `OIDN_QUALITY_HIGH`.
-const QUICK: c_int = 4;
-const BEST: c_int = 6;
+
+/// How much care the filter takes; the numbers are those of `OIDNQuality`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub enum Care {
+    Fast = 4,
+    Balanced = 5,
+    High = 6,
+}
+
 /// Colours that the library can write.
 pub trait Written: Copy {
     #[doc(hidden)]
@@ -77,7 +84,7 @@ pub struct Denoiser {
     library: Library,
     device: Handle,
     storage: c_int,
-    quality: c_int,
+    care: Care,
     guides: Guides,
     prepared: Option<Prepared>,
 }
@@ -87,15 +94,15 @@ pub struct Denoiser {
 unsafe impl Send for Denoiser {}
 
 impl Denoiser {
-    /// `path` is `libOpenImageDenoise.so` of version 2; `quick` trades care for speed.
-    pub fn open(path: &Path, on: Device, guides: Guides, quick: bool) -> Result<Self, String> {
+    /// `path` is `libOpenImageDenoise.so` of version 2.
+    pub fn open(path: &Path, on: Device, guides: Guides, care: Care) -> Result<Self, String> {
         // SAFETY: the library is the one the user names, and loading it runs only its own setup.
         let library = unsafe { Library::new(path) }.map_err(|e| format!("denoiser: {e}"))?;
         let mut denoiser = Self {
             library,
             device: std::ptr::null_mut(),
             storage: ON_HOST,
-            quality: if quick { QUICK } else { BEST },
+            care,
             guides,
             prepared: None,
         };
@@ -303,7 +310,7 @@ impl Denoiser {
             for name in switches {
                 set_bool(filter, name.as_ptr(), true);
             }
-            set_int(filter, c"quality".as_ptr(), self.quality);
+            set_int(filter, c"quality".as_ptr(), self.care as c_int);
             filter
         };
         self.on(c"oidnCommitFilter", filter)?;

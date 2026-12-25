@@ -18,7 +18,7 @@ use crate::mesh::{Mesh, Triangles};
 use crate::renderer::Camera;
 use crate::shot::Light;
 
-pub use denoise::{Denoiser, Device, Guides};
+pub use denoise::{Care, Denoiser, Device, Guides};
 pub use develop::{Rgb, develop, filtered};
 pub use finish::Finisher;
 pub use reel::{Reel, moments};

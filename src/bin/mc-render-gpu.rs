@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use mc_render::gpu::{
-    Denoiser, Device, Gpu, Guides, Quality, Reel, Rgb, Traced, View, develop, filtered, moments,
+    Care, Denoiser, Device, Gpu, Guides, Quality, Reel, Rgb, Traced, View, develop, filtered,
+    moments,
 };
 use mc_render::preview::write_image_output;
 use mc_render::shot::{Shot, Stage, barrels};
@@ -16,7 +17,8 @@ const USAGE: &str = "\
 Usage: mc-render-gpu --shot <shot.json> --out <out.png|webp> [--assets <render-assets.zip>]
                      [--draft | --samples <1..65536>] [--frame <N>]
                      [--bounces <0..16>] [--denoiser <libOpenImageDenoise.so>]
-                     [--denoiser-device auto|cuda|cpu] [--guides cleaned|noisy]
+                     [--denoiser-device auto|cuda|cpu] [--denoiser-quality fast|balanced|high]
+                     [--guides cleaned|noisy]
        mc-render-gpu --shot <shot.json> --out <folder> --frames <from>..<to> ...
                      a clip; frames already in the folder are left as they are
        mc-render-gpu --queue <shot>,<shot>... --out <folder> --encoder <program>
@@ -39,6 +41,7 @@ struct Options {
     frames: Option<Range<usize>>,
     denoiser: Option<PathBuf>,
     device: Option<Device>,
+    care: Option<Care>,
     noisy_guides: bool,
     bounces: Option<u32>,
     queue: Vec<PathBuf>,
@@ -75,6 +78,14 @@ fn parse(args: &[String]) -> Result<Options, String> {
                     "cuda" => Device::Cuda,
                     "cpu" => Device::Processor,
                     _ => return Err("--denoiser-device is auto, cuda or cpu".to_owned()),
+                });
+            }
+            "--denoiser-quality" => {
+                options.care = Some(match value()?.as_str() {
+                    "fast" => Care::Fast,
+                    "balanced" => Care::Balanced,
+                    "high" => Care::High,
+                    _ => return Err("--denoiser-quality is fast, balanced or high".to_owned()),
                 });
             }
             "--guides" => {
@@ -134,7 +145,9 @@ impl Options {
             Guides::Cleaned
         };
         let device = self.device.unwrap_or(Device::Fastest);
-        let denoiser = Denoiser::open(library, device, guides, self.draft)?;
+        let usual = if self.draft { Care::Fast } else { Care::High };
+        let care = self.care.unwrap_or(usual);
+        let denoiser = Denoiser::open(library, device, guides, care)?;
         eprintln!("noise is cleaned on {}", denoiser.runs_on());
         Ok(Some(denoiser))
     }
