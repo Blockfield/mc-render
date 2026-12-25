@@ -285,15 +285,18 @@ struct Hit {
 fn stops(surface: u32, bary: vec2f, shadow: bool) -> bool {
     let s = surface_at(surface);
     if (s.flags & WATER) != 0u { return !shadow || random() < 0.35; }
+    // Fire casts no shadow. Most rays go through a thin puff wherever they meet it, so its picture is looked at last.
+    if (s.flags & PUFF) != 0u {
+        var thick = s.gloss;
+        if shadow { thick *= PUFF_SHADE * (1.0 - min(s.emission, 1.0)); }
+        let u = layer_draw(surface);
+        if u >= thick { return false; }
+        thick *= texel(s, bary).a;
+        if (s.flags & BALL) != 0u { thick *= min(1.5 * on_ball(s, bary).z, 1.0); }
+        return u < thick;
+    }
     let alpha = texel(s, bary).a;
     if (s.flags & GLASS) != 0u { return layer_draw(surface) < alpha; }
-    // Fire casts no shadow.
-    if (s.flags & PUFF) != 0u {
-        var thick = alpha * s.gloss;
-        if (s.flags & BALL) != 0u { thick *= min(1.5 * on_ball(s, bary).z, 1.0); }
-        if shadow { thick *= PUFF_SHADE * (1.0 - min(s.emission, 1.0)); }
-        return layer_draw(surface) < thick;
-    }
     return alpha > 0.5;
 }
 
