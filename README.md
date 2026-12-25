@@ -187,6 +187,8 @@ A prop is placed by x, y, z, yaw, pitch and roll. Sprites face the camera and sc
 
 `--denoiser <libOpenImageDenoise.so>` cleans noise with [Open Image Denoise](https://www.openimagedenoise.org) 2 instead of the filter built in, which keeps more detail. With `--draft` it works in its fast mode.
 
+`--barrels` prints where the gun of every actor ends and points in each frame, as if they stood at zero and faced north, so that shots can start at the muzzle.
+
 Not drawn yet: the second magazine of a reload, tints of display entities, and light from invisible `minecraft:light` blocks.
 
 ## License

@@ -258,6 +258,16 @@ impl Stage {
     }
 }
 
+/// For every actor, where their gun ends and points in each frame, as if they stood at zero and
+/// faced north; empty for those without a gun.
+pub fn barrels(shot: &Shot, assets: Option<&Path>) -> Result<Vec<Vec<[[f64; 3]; 2]>>, String> {
+    let tiles: Vec<&PersonTile> = shot.actors.iter().map(|actor| &actor.person).collect();
+    let cast = Cast::load(&tiles, assets)?;
+    Ok((0..tiles.len())
+        .map(|index| cast.barrels(index).unwrap_or_default())
+        .collect())
+}
+
 fn add_clouds(pattern: &CloudPattern, origin: [f64; 3], into: &mut Mesh, images: &mut Textures) {
     let white = Arc::new(TexImage {
         w: 1,

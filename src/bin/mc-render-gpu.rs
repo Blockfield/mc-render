@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use mc_render::gpu::{Denoiser, Gpu, Moment, Quality, Rgb, Traced, View, develop, filtered};
 use mc_render::preview::write_image_output;
-use mc_render::shot::{Shot, Stage};
+use mc_render::shot::{Shot, Stage, barrels};
 
 const USAGE: &str = "\
 Usage: mc-render-gpu --shot <shot.json> --out <out.png|webp> [--assets <render-assets.zip>]
@@ -16,6 +16,8 @@ Usage: mc-render-gpu --shot <shot.json> --out <out.png|webp> [--assets <render-a
                      [--denoiser <libOpenImageDenoise.so>]
        mc-render-gpu --shot <shot.json> --out <folder> --frames <from>..<to> ...
                      a clip; frames already in the folder are left as they are
+       mc-render-gpu --shot <shot.json> --barrels
+                     where the gun of every actor ends and points, as JSON
        mc-render-gpu --check    is there a video card that can trace rays
        mc-render-gpu --version";
 
@@ -30,6 +32,7 @@ struct Options {
     denoiser: Option<PathBuf>,
     draft: bool,
     check: bool,
+    barrels: bool,
 }
 
 fn parse(args: &[String]) -> Result<Options, String> {
@@ -54,6 +57,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--denoiser" => options.denoiser = Some(value()?.into()),
             "--draft" => options.draft = true,
             "--check" => options.check = true,
+            "--barrels" => options.barrels = true,
             other => return Err(format!("unknown flag {other:?}\n{USAGE}")),
         }
     }
@@ -202,6 +206,12 @@ fn run() -> Result<(), String> {
     let options = parse(&args)?;
     if options.check {
         println!("{} traces rays", Gpu::open()?.name);
+        return Ok(());
+    }
+    if let (Some(shot), true) = (&options.shot, options.barrels) {
+        let bytes = std::fs::read(shot).map_err(|e| format!("read {}: {e}", shot.display()))?;
+        let found = barrels(&Shot::parse(&bytes)?, options.assets.as_deref())?;
+        println!("{}", serde_json::json!(found));
         return Ok(());
     }
     match (&options.shot, &options.out) {

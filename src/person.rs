@@ -11,6 +11,8 @@ use crate::assets::{AssetPack, decode_png};
 use crate::bedrock::{BedrockBone, BedrockModel, BedrockPose};
 use crate::cloth::Wind;
 use crate::depth::{DepthMode, GameDepth};
+#[cfg(feature = "gpu")]
+use crate::math::Vec3;
 use crate::math::{Aabb, Affine3x4};
 use crate::player::{
     PlayerPose, PosedPart, VanillaStance, Wearable, body_root, hand_matrix, load_player_skin,
@@ -697,6 +699,28 @@ impl Cast {
             })
             .collect::<Result<_, _>>()?;
         Ok(Self { people })
+    }
+
+    /// Where the gun of person `index` ends in every frame, and where it points; none without a gun.
+    pub(crate) fn barrels(&self, index: usize) -> Option<Vec<[[f64; 3]; 2]>> {
+        let (_, held, poses) = &self.people[index];
+        let held = held.as_deref()?;
+        let HeldModel::Gun(gun, _) = held else {
+            return None;
+        };
+        let &bone = gun.model.bone_index.get("muzzle_flash")?;
+        let [x, y, z] = gun.model.bones[bone].pivot;
+        let ends = poses.iter().map(|posed| {
+            let (root, bones) = &held.placed(posed)[0];
+            let matrix = root.mul(&bones.world_mats[bone]);
+            let (dx, dy, dz) = matrix.apply_dir(0.0, 0.0, -1.0);
+            let ahead = Vec3::new(dx, dy, dz).normalized();
+            [
+                matrix.apply_point(x, y, z).into(),
+                [ahead.x, ahead.y, ahead.z],
+            ]
+        });
+        Some(ends.collect())
     }
 
     /// Adds person `index` as posed in `frame`, with the feet at `place`.
