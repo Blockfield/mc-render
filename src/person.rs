@@ -723,6 +723,26 @@ impl Cast {
         Some(ends.collect())
     }
 
+    /// How far person `index` has moved in `frame` from where the shot puts them.
+    pub(crate) fn shift(&self, index: usize, frame: usize) -> [f64; 3] {
+        let (_, _, poses) = &self.people[index];
+        let [x, y, z, ..] = poses[frame % poses.len()].frame.body;
+        [x, y, z]
+    }
+
+    /// Numbers the images that [`Self::add`] draws with.
+    pub(crate) fn register(&self, images: &mut Textures) {
+        for (assets, held, _) in &self.people {
+            images.id(&assets.skin);
+            for worn in &assets.wearables {
+                images.id(&worn.texture);
+            }
+            if let Some(held) = held {
+                held.register(images);
+            }
+        }
+    }
+
     /// Adds person `index` as posed in `frame`, with the feet at `place`.
     pub(crate) fn add(
         &self,
@@ -730,7 +750,7 @@ impl Cast {
         frame: usize,
         place: &Affine3x4,
         into: &mut Mesh,
-        images: &mut Textures,
+        images: &Textures,
     ) {
         let (assets, held, poses) = &self.people[index];
         let posed = &poses[frame % poses.len()];
@@ -754,13 +774,27 @@ impl Cast {
 
 #[cfg(feature = "gpu")]
 impl HeldModel {
+    /// Numbers the images that [`Self::add`] draws with.
+    pub(crate) fn register(&self, images: &mut Textures) {
+        match self {
+            Self::Gun(gun, _) => {
+                images.id(&gun.texture);
+            }
+            Self::Item(item) => {
+                for batch in &item.batches {
+                    images.id(&batch.texture);
+                }
+            }
+        }
+    }
+
     /// Adds the model as `placed`, all of it moved by `place`.
     pub(crate) fn add(
         &self,
         placed: &[Placed],
         place: &Affine3x4,
         into: &mut Mesh,
-        images: &mut Textures,
+        images: &Textures,
     ) {
         for (root, bones) in placed {
             let root = place.mul(root);
@@ -798,9 +832,9 @@ fn add_quads(
     image: &Arc<TexImage>,
     finish: Finish,
     into: &mut Mesh,
-    images: &mut Textures,
+    images: &Textures,
 ) {
-    let id = images.id(image);
+    let id = images.number(image);
     for quad in quads {
         add_quad(quad, world, (id, image), finish, into);
     }

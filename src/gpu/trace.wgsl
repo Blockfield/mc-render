@@ -228,6 +228,8 @@ fn stops(surface: u32, bary: vec2f, shadow: bool) -> bool {
 }
 
 fn trace(origin: vec3f, dir: vec3f, far: f32, shadow: bool) -> Hit {
+    // Also catches what is not a number, which no query may start with.
+    if !(dot(dir, dir) > 0.5 && dot(origin, origin) < 1e12) { return Hit(false, far, 0u, vec2f(0.0)); }
     var query: ray_query;
     let flags = select(0u, 4u, shadow);
     rayQueryInitialize(&query, world, RayDesc(flags, select(0xffu, 1u, shadow), 0.0002, far, origin, dir));

@@ -2,10 +2,11 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use rayon::prelude::*;
 use serde::Deserialize;
 
 use crate::assets::{AssetPack, CloudPattern, TexImage, Texel};
-use crate::effects::{Effects, Prop};
+use crate::effects::{Effects, Lying, Prop};
 use crate::math::Affine3x4;
 use crate::mesh::{Finish, LEAF, Mesh, Point, Textures};
 use crate::person::{Cast, HeldModel, PersonTile};
@@ -118,6 +119,9 @@ fn default_radius() -> f64 {
     160.0
 }
 
+/// Shots hide people by moving them down here, where no ray gets.
+const UNDER_THE_WORLD: f64 = -128.0;
+
 /// Vanilla people face north, which is yaw 180.
 const FACING: f64 = 180.0;
 
@@ -133,6 +137,7 @@ pub struct Stage {
     /// Clouds of the game; they cast no shadow, so a shot never darkens by surprise.
     pub clouds: Mesh,
     pub images: Textures,
+    pub lying: Lying,
     cast: Cast,
     props: Vec<HeldModel>,
     effect_images: Vec<Arc<TexImage>>,
@@ -140,9 +145,13 @@ pub struct Stage {
 
 impl Shot {
     pub fn parse(bytes: &[u8]) -> Result<Self, String> {
-        let mut shot: Self =
-            serde_json::from_slice(bytes).map_err(|e| format!("invalid shot: {e}"))?;
-        shot.camera = shot.camera.normalized();
+        let shot: Self = serde_json::from_slice(bytes).map_err(|e| format!("invalid shot: {e}"))?;
+        shot.checked()
+    }
+
+    pub(crate) fn checked(mut self) -> Result<Self, String> {
+        self.camera = self.camera.normalized();
+        let shot = self;
         if shot.shutter.moments == 0 || !(0.0..=1.0).contains(&shot.shutter.open) {
             return Err("invalid shot: the shutter needs moments and opens for 0 to 1".to_owned());
         }
@@ -150,6 +159,13 @@ impl Shot {
             return Err("invalid shot: flight goes back in time".to_owned());
         }
         Ok(shot)
+    }
+
+    /// How many frames the lists of people and effects last for.
+    pub fn frames(&self) -> usize {
+        let people = self.actors.iter().map(|actor| actor.person.frames.len());
+        let moments = people.fold(self.effects.frames.len(), usize::max);
+        (moments / self.shutter.moments).max(1)
     }
 
     /// The camera at a moment: a cubic curve through the keys of the flight.
@@ -218,49 +234,66 @@ impl Stage {
             add_clouds(pattern, origin, &mut clouds, &mut images);
         }
         let tiles: Vec<&PersonTile> = shot.actors.iter().map(|actor| &actor.person).collect();
+        let cast = Cast::load(&tiles, assets)?;
+        let props: Vec<HeldModel> = shot
+            .props
+            .iter()
+            .map(|prop| HeldModel::load(&prop.model, assets))
+            .collect::<Result<_, _>>()?;
+        let effect_images = shot.effects.load()?;
+        cast.register(&mut images);
+        props.iter().for_each(|prop| prop.register(&mut images));
+        for image in &effect_images {
+            images.id(image);
+        }
         Ok(Self {
             origin,
             terrain,
             clouds,
+            lying: shot.effects.lying(&effect_images, origin, &images),
             images,
-            cast: Cast::load(&tiles, assets)?,
-            props: shot
-                .props
-                .iter()
-                .map(|prop| HeldModel::load(&prop.model, assets))
-                .collect::<Result<_, _>>()?,
-            effect_images: shot.effects.load()?,
+            cast,
+            props,
+            effect_images,
         })
     }
 
-    /// Everybody as they stand at `moment`, and what flies around them.
-    pub fn moving(&mut self, shot: &Shot, moment: usize) -> Mesh {
-        let mut mesh = Mesh::default();
-        for (index, actor) in shot.actors.iter().enumerate() {
+    /// Everybody as they stand at `moment`, and what flies around them, in pieces.
+    ///
+    /// What came to lie still is not among them, see [`Self::lying`].
+    pub fn moving(&self, shot: &Shot, moment: usize) -> Vec<Mesh> {
+        let people = shot.actors.par_iter().enumerate();
+        let person = |(index, actor): (usize, &Actor)| {
+            let height = actor.at[1] + self.cast.shift(index, moment)[1];
+            if height < UNDER_THE_WORLD {
+                return None;
+            }
             let [x, y, z] = std::array::from_fn(|i| actor.at[i] - self.origin[i]);
             let turn = (FACING - actor.yaw).to_radians();
             let place = Affine3x4::translation(x, y, z)
                 .mul(&Affine3x4::from_axis_angle(0.0, 1.0, 0.0, turn));
+            let mut mesh = Mesh::default();
             self.cast
-                .add(index, moment, &place, &mut mesh, &mut self.images);
-        }
+                .add(index, moment, &place, &mut mesh, &self.images);
+            Some(mesh)
+        };
+        let mut pieces: Vec<Mesh> = people.filter_map(person).collect();
+        pieces.push(self.flying(shot, moment));
+        pieces
+    }
+
+    fn flying(&self, shot: &Shot, moment: usize) -> Mesh {
+        let mut mesh = Mesh::default();
         for (prop, model) in shot.props.iter().zip(&self.props) {
             if let Some(place) = prop.place(moment, self.origin) {
-                model.add(&model.at_rest(), &place, &mut mesh, &mut self.images);
+                model.add(&model.at_rest(), &place, &mut mesh, &self.images);
             }
         }
         if let Some(effects) = shot.effects.frames.get(moment) {
             let view = shot.camera_at(moment).basis_echo().1;
-            let images = &mut self.images;
+            let images = &self.images;
             effects.add(&self.effect_images, self.origin, &view, &mut mesh, images);
         }
-        shot.effects.add_stays(
-            moment,
-            &self.effect_images,
-            self.origin,
-            &mut mesh,
-            &mut self.images,
-        );
         mesh
     }
 }

@@ -11,7 +11,9 @@ const PASSES: usize = 5;
 /// From this many samples on, the filter leaves the picture alone.
 const CLEAN_SAMPLES: f32 = 512.0;
 const GLOW_SHARE: f32 = 0.06;
-const EXPOSURE: f32 = 0.55;
+pub(super) const EXPOSURE: f32 = 0.55;
+/// Radii of the glow, in blocks of 4 pixels of a picture 1080 pixels high.
+pub(super) const GLOW_RADII: [usize; 3] = [2, 6, 18];
 const SATURATION: f32 = 1.28;
 
 /// One pixel as the filter compares it with its neighbours.
@@ -122,6 +124,11 @@ pub fn filtered(pixels: &[Pixel], width: usize) -> Vec<Rgb> {
         .collect()
 }
 
+/// One of [`GLOW_RADII`] in a picture of another height.
+pub(super) fn glow_reach(radius: usize, height: usize) -> usize {
+    radius * height.max(270) / 1080 + 1
+}
+
 /// Bright places spill over their neighbours, as in a lens.
 fn add_glow(light: &mut [Rgb], width: usize) {
     let height = light.len() / width;
@@ -144,8 +151,8 @@ fn add_glow(light: &mut [Rgb], width: usize) {
         })
         .collect();
     let mut spill = vec![[0.0; 3]; w * h];
-    for radius in [2, 6, 18] {
-        small = blurred(&small, w, h, radius * height.max(270) / 1080 + 1);
+    for radius in GLOW_RADII {
+        small = blurred(&small, w, h, glow_reach(radius, height));
         for (s, v) in spill.iter_mut().zip(&small) {
             for (s, v) in s.iter_mut().zip(v) {
                 *s += v / 3.0;

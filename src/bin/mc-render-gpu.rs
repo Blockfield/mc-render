@@ -4,18 +4,26 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use mc_render::gpu::{Denoiser, Gpu, Moment, Quality, Rgb, Traced, View, develop, filtered};
+use mc_render::gpu::{
+    Denoiser, Device, Gpu, Guides, Quality, Reel, Rgb, Traced, View, develop, filtered, moments,
+};
 use mc_render::preview::write_image_output;
 use mc_render::shot::{Shot, Stage, barrels};
 
 const USAGE: &str = "\
 Usage: mc-render-gpu --shot <shot.json> --out <out.png|webp> [--assets <render-assets.zip>]
                      [--draft | --samples <1..65536>] [--frame <N>]
-                     [--denoiser <libOpenImageDenoise.so>]
+                     [--bounces <0..16>] [--denoiser <libOpenImageDenoise.so>]
+                     [--denoiser-device auto|cuda|cpu] [--guides cleaned|noisy]
        mc-render-gpu --shot <shot.json> --out <folder> --frames <from>..<to> ...
                      a clip; frames already in the folder are left as they are
+       mc-render-gpu --queue <shot>,<shot>... --out <folder> --encoder <program>
+                     --denoiser <libOpenImageDenoise.so> [--video <width>x<height>] ...
+                     a video of each shot as soon as its file is there, .json or packed .zst;
+                     the encoder is started as `<program> <name> <width> <height> <frames> <file>`
+                     and reads frames of NV12
        mc-render-gpu --shot <shot.json> --barrels
                      where the gun of every actor ends and points, as JSON
        mc-render-gpu --check    is there a video card that can trace rays
@@ -30,6 +38,12 @@ struct Options {
     frame: usize,
     frames: Option<Range<usize>>,
     denoiser: Option<PathBuf>,
+    device: Option<Device>,
+    noisy_guides: bool,
+    bounces: Option<u32>,
+    queue: Vec<PathBuf>,
+    encoder: Option<PathBuf>,
+    video: Option<[u32; 2]>,
     draft: bool,
     check: bool,
     barrels: bool,
@@ -55,6 +69,32 @@ fn parse(args: &[String]) -> Result<Options, String> {
                 options.frames = Some(ends.ok_or("--frames must be <from>..<to>")?);
             }
             "--denoiser" => options.denoiser = Some(value()?.into()),
+            "--denoiser-device" => {
+                options.device = Some(match value()?.as_str() {
+                    "auto" => Device::Fastest,
+                    "cuda" => Device::Cuda,
+                    "cpu" => Device::Processor,
+                    _ => return Err("--denoiser-device is auto, cuda or cpu".to_owned()),
+                });
+            }
+            "--guides" => {
+                options.noisy_guides = match value()?.as_str() {
+                    "cleaned" => false,
+                    "noisy" => true,
+                    _ => return Err("--guides is cleaned or noisy".to_owned()),
+                }
+            }
+            "--bounces" => {
+                let count = value()?.parse().ok().filter(|n| *n <= 16);
+                options.bounces = Some(count.ok_or("--bounces must be 0..16")?);
+            }
+            "--queue" => options.queue = value()?.split(',').map(PathBuf::from).collect(),
+            "--encoder" => options.encoder = Some(value()?.into()),
+            "--video" => {
+                let sides = value()?.split_once('x');
+                let sides = sides.and_then(|(w, h)| Some([w.parse().ok()?, h.parse().ok()?]));
+                options.video = Some(sides.ok_or("--video must be <width>x<height>")?);
+            }
             "--draft" => options.draft = true,
             "--check" => options.check = true,
             "--barrels" => options.barrels = true,
@@ -68,6 +108,37 @@ fn parse(args: &[String]) -> Result<Options, String> {
 const WAITING: usize = 2;
 /// Threads that finish and pack pictures.
 const WRITERS: usize = 4;
+/// How long a queue waits for its next shot.
+const PATIENCE: Duration = Duration::from_secs(600);
+
+impl Options {
+    fn quality(&self) -> Quality {
+        let usual = if self.draft {
+            Quality::DRAFT
+        } else {
+            Quality::FINAL
+        };
+        Quality {
+            samples: self.samples.unwrap_or(usual.samples),
+            bounces: self.bounces.unwrap_or(usual.bounces),
+        }
+    }
+
+    fn open_denoiser(&self) -> Result<Option<Denoiser>, String> {
+        let Some(library) = &self.denoiser else {
+            return Ok(None);
+        };
+        let guides = if self.noisy_guides {
+            Guides::Noisy
+        } else {
+            Guides::Cleaned
+        };
+        let device = self.device.unwrap_or(Device::Fastest);
+        let denoiser = Denoiser::open(library, device, guides, self.draft)?;
+        eprintln!("noise is cleaned on {}", denoiser.runs_on());
+        Ok(Some(denoiser))
+    }
+}
 
 /// Turns the pixels of a frame into light without noise.
 enum Cleaner {
@@ -78,7 +149,7 @@ enum Cleaner {
 impl Cleaner {
     fn clean(&mut self, gpu: &Gpu, traced: Traced, width: usize) -> Result<Vec<Rgb>, String> {
         match self {
-            Self::Neural(denoiser) => denoiser.clean(&gpu.receive(traced)?, width),
+            Self::Neural(denoiser) => gpu.read(traced, |pixels| denoiser.clean(pixels, width))?,
             Self::Simple => Ok(filtered(&gpu.receive(traced)?, width)),
         }
     }
@@ -109,50 +180,38 @@ fn draw(shot: &Path, out: &Path, options: &Options) -> Result<(), String> {
     let bytes = std::fs::read(shot).map_err(|e| format!("read {}: {e}", shot.display()))?;
     let shot = Shot::parse(&bytes)?;
     let frames = wanted(out, options)?;
-    let mut cleaner = match &options.denoiser {
-        Some(library) => Cleaner::Neural(Denoiser::open(library, options.draft)?),
-        None => Cleaner::Simple,
-    };
+    let mut cleaner = options
+        .open_denoiser()?
+        .map_or(Cleaner::Simple, Cleaner::Neural);
     let slim = matches!(cleaner, Cleaner::Neural(_));
-    let mut stage = Stage::load(&shot, options.assets.as_deref())?;
+    let stage = Stage::load(&shot, options.assets.as_deref())?;
     let gpu = Gpu::open()?;
-    let mut still = gpu.keep(&stage.terrain, &stage.clouds);
+    let images = &stage.images.list;
+    let still = gpu.keep(&stage.terrain, &stage.clouds, &stage.lying, images);
     eprintln!(
         "{} ready in {:.2} s",
         gpu.name,
         start.elapsed().as_secs_f64()
     );
-    let mut quality = if options.draft {
-        Quality::DRAFT
-    } else {
-        Quality::FINAL
-    };
-    quality.samples = options.samples.unwrap_or(quality.samples);
+    let quality = options.quality();
     let start = Instant::now();
     let count = frames.len();
     let (width, height) = (shot.camera.width, shot.camera.height);
     let (send_posed, posed) = sync_channel(WAITING);
     let (send_traced, noisy) = sync_channel::<(PathBuf, Traced)>(WAITING);
     let (send_clean, cleaned) = sync_channel::<(PathBuf, Vec<Rgb>)>(WAITING);
-    let (gpu, shot) = (&gpu, &shot);
+    let (gpu, shot, stage) = (&gpu, &shot, &stage);
     let cleaned = Arc::new(Mutex::new(cleaned));
     std::thread::scope(|scope| {
         scope.spawn(move || {
             for (frame, file) in frames {
-                let first = frame * shot.shutter.moments;
-                let moments: Vec<Moment> = (first..first + shot.shutter.moments)
-                    .map(|moment| Moment {
-                        camera: shot.camera_at(moment),
-                        moving: stage.moving(shot, moment),
-                    })
-                    .collect();
                 let view = View {
                     origin: stage.origin,
                     light: shot.light,
                     frame: frame as u32,
                 };
-                let images = stage.images.list.clone();
-                if send_posed.send((file, moments, view, images)).is_err() {
+                let moments = moments(shot, stage, frame);
+                if send_posed.send((file, moments, view)).is_err() {
                     break;
                 }
             }
@@ -180,8 +239,9 @@ fn draw(shot: &Path, out: &Path, options: &Options) -> Result<(), String> {
             }));
         }
         drop(cleaned);
-        for (file, moments, view, images) in posed {
-            let traced = gpu.trace(&mut still, &moments, &images, view, quality, slim)?;
+        for (file, moments, view) in posed {
+            let raised = gpu.raise(&still, &moments, view, quality)?;
+            let traced = gpu.trace(raised, slim)?;
             if send_traced.send((file, traced)).is_err() {
                 break;
             }
@@ -195,6 +255,28 @@ fn draw(shot: &Path, out: &Path, options: &Options) -> Result<(), String> {
     let spent = start.elapsed().as_secs_f64();
     eprintln!("{count} frames in {spent:.2} s");
     Ok(())
+}
+
+/// Draws a video of every shot in the queue.
+fn queue(out: &Path, options: &Options) -> Result<(), String> {
+    let start = Instant::now();
+    let reel = Reel {
+        shots: options.queue.clone(),
+        patience: PATIENCE,
+        out: out.to_owned(),
+        encoder: options.encoder.clone().ok_or("--queue needs --encoder")?,
+        size: options.video,
+        assets: options.assets.clone(),
+        quality: options.quality(),
+    };
+    let denoiser = options.open_denoiser()?.ok_or("--queue needs --denoiser")?;
+    let gpu = Gpu::open()?;
+    eprintln!(
+        "{} open in {:.2} s",
+        gpu.name,
+        start.elapsed().as_secs_f64()
+    );
+    reel.draw(&gpu, denoiser)
 }
 
 fn run() -> Result<(), String> {
@@ -213,6 +295,9 @@ fn run() -> Result<(), String> {
         let found = barrels(&Shot::parse(&bytes)?, options.assets.as_deref())?;
         println!("{}", serde_json::json!(found));
         return Ok(());
+    }
+    if let (false, Some(out)) = (options.queue.is_empty(), &options.out) {
+        return queue(out, &options);
     }
     match (&options.shot, &options.out) {
         (Some(shot), Some(out)) => draw(shot, out, &options),

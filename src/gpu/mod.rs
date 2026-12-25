@@ -1,22 +1,27 @@
 //! Traces light through a [`Stage`](crate::shot::Stage) on a video card with ray queries.
 mod denoise;
 mod develop;
+mod finish;
+mod reel;
 
 use std::ops::Range;
-use std::sync::Arc;
 use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::{BufferInitDescriptor, DeviceExt};
 
 use crate::assets::TexImage;
-use crate::mesh::{Mesh, Surface, Triangles};
+use crate::effects::Lying;
+use crate::mesh::{Mesh, Triangles};
 use crate::renderer::Camera;
 use crate::shot::Light;
 
-pub use denoise::Denoiser;
+pub use denoise::{Denoiser, Device, Guides};
 pub use develop::{Rgb, develop, filtered};
+pub use finish::Finisher;
+pub use reel::{Reel, moments};
 
 /// Radius of the sun on the sky, wider than the real one for softer edges of shadows.
 const SUN_RADIUS_DEGREES: f32 = 0.8;
@@ -106,7 +111,9 @@ impl Quality {
 /// What stands before the camera while a part of a frame gathers light.
 pub struct Moment {
     pub camera: Camera,
-    pub moving: Mesh,
+    pub moving: Vec<Mesh>,
+    /// How many triangles of [`Lying`] are there, see [`Lying::by`].
+    pub lying: [usize; 2],
 }
 
 /// What all moments of a frame share.
@@ -119,10 +126,36 @@ pub struct View {
 }
 
 /// Triangles on the card.
+#[derive(Clone)]
 struct Built {
     blas: wgpu::Blas,
     /// How many of the surfaces have no holes; the rest follow them.
     solid: u32,
+}
+
+/// Corners of triangles on the card, those without holes and those with them.
+struct Corners {
+    buffers: [wgpu::Buffer; 2],
+    counts: [u32; 2],
+}
+
+/// Triangles without holes and those with them, each in several pieces.
+type Pieces<'a> = [Vec<&'a Triangles>; 2];
+
+/// How many states of what lies still are kept; frames in work differ by a few at most.
+const LYING_KEPT: usize = 8;
+
+/// A frame whose triangles are on the card, ready to be traced.
+pub struct Raised {
+    pixels: wgpu::Buffer,
+    moments: Vec<(Range<u32>, Gathering)>,
+}
+
+/// One moment of a [`Raised`] frame.
+struct Gathering {
+    params: Params,
+    uniform: wgpu::Buffer,
+    group: wgpu::BindGroup,
 }
 
 pub struct Gpu {
@@ -141,11 +174,12 @@ pub struct Still {
     clouds: Built,
     lamps: Vec<[f32; 8]>,
     surfaces: wgpu::Buffer,
-    /// Numbers of the first surfaces of the clouds and of a frame.
-    after: [u32; 2],
+    /// Numbers of the first surfaces of the clouds, of what lies still and of a frame.
+    after: [u32; 3],
+    lying: Corners,
+    lying_built: Mutex<Vec<([usize; 2], Built)>>,
     images: wgpu::Buffer,
     texels: wgpu::Buffer,
-    image_count: usize,
 }
 
 impl Gpu {
@@ -179,10 +213,16 @@ impl Gpu {
         }))
         .map_err(|e| format!("open the video card: {e}"))?;
         let pipeline = |label, code: &str| {
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            let source = wgpu::ShaderModuleDescriptor {
                 label: Some(label),
                 source: wgpu::ShaderSource::Wgsl(code.into()),
-            });
+            };
+            // SAFETY: the shaders are ours. They index buffers by numbers made here for those very
+            // buffers, their loops count to a limit or end with the ray, a query is asked only in
+            // the order its rules allow, and `trace` lets no ray through that is not a number.
+            let module = unsafe {
+                device.create_shader_module_trusted(source, wgpu::ShaderRuntimeChecks::unchecked())
+            };
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(label),
                 layout: None,
@@ -212,29 +252,53 @@ impl Gpu {
         })
     }
 
-    fn build(&self, mesh: &Mesh) -> (Built, Vec<Surface>) {
-        let nothing = Triangles {
-            corners: vec![[[0.0; 3]; 3]],
-            surfaces: vec![Zeroable::zeroed()],
-        };
-        let or_nothing = |part: &'_ Triangles| {
-            if part.corners.is_empty() {
-                nothing.clone()
-            } else {
-                part.clone()
-            }
-        };
-        let parts = [or_nothing(&mesh.solid), or_nothing(&mesh.pierced)];
+    /// A buffer of several parts one after another.
+    fn filled(&self, label: &str, usage: wgpu::BufferUsages, parts: &[&[u8]]) -> wgpu::Buffer {
+        let size: usize = parts.iter().map(|part| part.len()).sum();
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: size as u64,
+            usage,
+            mapped_at_creation: true,
+        });
+        let mut view = buffer
+            .get_mapped_range_mut(..)
+            .expect("a new buffer is mapped");
+        let mut at = 0;
+        for part in parts {
+            view.slice(at..at + part.len()).copy_from_slice(part);
+            at += part.len();
+        }
+        drop(view);
+        buffer.unmap();
+        buffer
+    }
+
+    fn corners(&self, pieces: &Pieces) -> Corners {
+        Corners {
+            buffers: pieces.each_ref().map(|part| {
+                let parts: Vec<&[u8]> = part
+                    .iter()
+                    .map(|piece| bytemuck::cast_slice(&piece.corners))
+                    .collect();
+                self.filled("corners", wgpu::BufferUsages::BLAS_INPUT, &parts)
+            }),
+            counts: pieces.each_ref().map(|part| count(part)),
+        }
+    }
+
+    /// Sorts the first `counts` triangles for rays, and the parts of `world` after them.
+    fn build(&self, corners: &Corners, counts: [u32; 2], world: Option<&mut World>) -> Built {
         let flags = [
             wgpu::AccelerationStructureGeometryFlags::OPAQUE,
             wgpu::AccelerationStructureGeometryFlags::NO_DUPLICATE_ANY_HIT_INVOCATION,
         ];
-        let sizes: Vec<_> = parts
+        let sizes: Vec<_> = counts
             .iter()
             .zip(flags)
-            .map(|(part, flags)| wgpu::BlasTriangleGeometrySizeDescriptor {
+            .map(|(count, flags)| wgpu::BlasTriangleGeometrySizeDescriptor {
                 vertex_format: wgpu::VertexFormat::Float32x3,
-                vertex_count: part.corners.len() as u32 * 3,
+                vertex_count: count * 3,
                 index_format: None,
                 index_count: None,
                 flags,
@@ -250,17 +314,10 @@ impl Gpu {
                 descriptors: sizes.clone(),
             },
         );
-        let buffers = parts.each_ref().map(|part| {
-            self.device.create_buffer_init(&BufferInitDescriptor {
-                label: Some("corners"),
-                contents: bytemuck::cast_slice(&part.corners),
-                usage: wgpu::BufferUsages::BLAS_INPUT,
-            })
-        });
         let geometry =
             sizes
                 .iter()
-                .zip(&buffers)
+                .zip(&corners.buffers)
                 .map(|(size, corners)| wgpu::BlasTriangleGeometry {
                     size,
                     vertex_buffer: corners,
@@ -275,161 +332,217 @@ impl Gpu {
             blas: &blas,
             geometry: wgpu::BlasGeometries::TriangleGeometries(geometry.collect()),
         };
-        let mut encoder = self.device.create_command_encoder(&Default::default());
-        encoder.build_acceleration_structures([&entry], []);
-        self.queue.submit([encoder.finish()]);
-        drop(entry);
-        let [solid, pierced] = parts;
         let built = Built {
-            blas,
-            solid: solid.surfaces.len() as u32,
+            blas: blas.clone(),
+            solid: counts[0],
         };
-        (built, [solid.surfaces, pierced.surfaces].concat())
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        if let Some(world) = world {
+            world.put(&built, SHADES);
+            encoder.build_acceleration_structures([&entry], [&world.tlas]);
+        } else {
+            encoder.build_acceleration_structures([&entry], []);
+        }
+        self.queue.submit([encoder.finish()]);
+        built
     }
 
-    pub fn keep(&self, terrain: &Mesh, clouds: &Mesh) -> Still {
-        let lamps = lamps(terrain);
-        let (terrain, mut surfaces) = self.build(terrain);
-        let (clouds, more) = self.build(clouds);
-        let first = surfaces.len();
-        surfaces.extend(more);
-        let (images, texels) = self.textures(&[]);
+    /// Puts on the card what a clip needs from its first frame to its last.
+    pub fn keep(
+        &self,
+        terrain: &Mesh,
+        clouds: &Mesh,
+        lying: &Lying,
+        images: &[Arc<TexImage>],
+    ) -> Still {
+        let nothing = nothing();
+        let raise = |pieces: &Pieces| {
+            let corners = self.corners(pieces);
+            self.build(&corners, corners.counts, None)
+        };
+        let ground = pieces(std::slice::from_ref(terrain), &nothing);
+        let sky = pieces(std::slice::from_ref(clouds), &nothing);
+        let still = [
+            vec![&nothing, &lying.mesh.solid],
+            vec![&nothing, &lying.mesh.pierced],
+        ];
+        let mut after = [0; 3];
+        let mut surfaces: Vec<&[u8]> = Vec::new();
+        let mut total = 0;
+        for (first, part) in after.iter_mut().zip([&ground, &sky, &still]) {
+            total += part.iter().map(|part| count(part)).sum::<u32>();
+            *first = total;
+            surfaces.extend(part.iter().flatten().map(|piece| as_bytes(piece)));
+        }
+        let (table, texels) = pack(images);
         Still {
-            terrain,
-            clouds,
-            surfaces: self.storage("surfaces", bytemuck::cast_slice(&surfaces)),
-            after: [first as u32, surfaces.len() as u32],
-            images,
-            texels,
-            image_count: 0,
-            lamps,
+            terrain: raise(&ground),
+            clouds: raise(&sky),
+            lamps: lamps(std::slice::from_ref(terrain)),
+            surfaces: self.filled("surfaces", wgpu::BufferUsages::STORAGE, &surfaces),
+            after,
+            lying: self.corners(&still),
+            lying_built: Mutex::default(),
+            images: self.storage("images", bytemuck::cast_slice(&table)),
+            texels: self.storage("texels", bytemuck::cast_slice(&texels)),
         }
     }
 
-    fn textures(&self, images: &[Arc<TexImage>]) -> (wgpu::Buffer, wgpu::Buffer) {
-        let (table, texels) = pack(images);
-        (
-            self.storage("images", bytemuck::cast_slice(&table)),
-            self.storage("texels", bytemuck::cast_slice(&texels)),
-        )
+    /// What lies still in one state, from one moment to the next mostly the same.
+    fn lying(&self, still: &Still, counts: [usize; 2]) -> Result<Built, String> {
+        let mut known = still.lying_built.lock().map_err(|e| e.to_string())?;
+        if let Some((_, built)) = known.iter().find(|(of, _)| *of == counts) {
+            return Ok(built.clone());
+        }
+        let built = Built {
+            solid: still.lying.counts[0],
+            ..self.build(&still.lying, counts.map(|n| n as u32 + 1), None)
+        };
+        if known.len() == LYING_KEPT {
+            known.remove(0);
+        }
+        known.push((counts, built.clone()));
+        Ok(built)
     }
 
-    /// One frame: the light that reaches each pixel, summed over the samples that its moments share.
-    /// It is still on its way when this returns; [`Self::receive`] waits for it.
-    pub fn trace(
+    /// Puts the triangles of a frame on the card; several frames may be raised at once.
+    pub fn raise(
         &self,
-        still: &mut Still,
+        still: &Still,
         moments: &[Moment],
-        images: &[Arc<TexImage>],
         view: View,
         quality: Quality,
-        slim: bool,
-    ) -> Result<Traced, String> {
-        if still.image_count != images.len() {
-            (still.images, still.texels) = self.textures(images);
-            still.image_count = images.len();
-        }
+    ) -> Result<Raised, String> {
         let camera = moments.first().ok_or("a frame without moments")?.camera;
         let count = u64::from(camera.width) * u64::from(camera.height);
-        let bytes = count * size_of::<Pixel>() as u64;
         let pixels = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("pixels"),
-            size: bytes,
+            size: count * size_of::<Pixel>() as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
         let share = |moment: usize| {
             (u64::from(quality.samples) * moment as u64 / moments.len() as u64) as u32
         };
-        for (i, moment) in moments.iter().enumerate() {
-            let samples = share(i)..share(i + 1);
-            if !samples.is_empty() {
-                self.gather(still, moment, &view, quality.bounces, samples, &pixels)?;
-            }
-        }
-        Ok(if slim {
-            self.send(&self.slimmed(&pixels))
-        } else {
-            self.send(&pixels)
-        })
+        let shares = moments
+            .iter()
+            .enumerate()
+            .map(|(i, moment)| (share(i)..share(i + 1), moment));
+        let moments = shares
+            .filter(|(samples, _)| !samples.is_empty())
+            .map(|(samples, moment)| {
+                let ready = self.prepare(still, moment, &view, quality.bounces, &pixels)?;
+                Ok((samples, ready))
+            })
+            .collect::<Result<_, String>>()?;
+        Ok(Raised { pixels, moments })
     }
 
-    /// Adds the light of some samples, all taken at one moment, to `pixels`.
-    fn gather(
+    fn prepare(
         &self,
         still: &Still,
         moment: &Moment,
         view: &View,
         bounces: u32,
-        samples: Range<u32>,
         pixels: &wgpu::Buffer,
-    ) -> Result<(), String> {
+    ) -> Result<Gathering, String> {
+        let nothing = nothing();
+        let pieces = pieces(&moment.moving, &nothing);
         let mut lamps = lamps(&moment.moving);
         let flashes = lamps.len();
         lamps.extend(&still.lamps);
-        let (moving, surfaces) = self.build(&moment.moving);
-        let mut world = self.device.create_tlas(&wgpu::CreateTlasDescriptor {
-            label: None,
-            max_instances: 3,
-            flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
-            update_mode: wgpu::AccelerationStructureUpdateMode::Build,
-        });
-        let [clouds_first, moving_first] = still.after;
-        let parts = [
-            (&still.terrain, SHADES, 0),
-            (&still.clouds, SEEN_ONLY, clouds_first),
-            (&moving, SHADES, moving_first),
-        ];
-        let mut bases = Vec::new();
-        for (i, (built, mask, first)) in parts.into_iter().enumerate() {
-            let mut instance = wgpu::TlasInstance::from_blas_untransformed(&built.blas);
-            instance.custom_data = i as u32;
-            instance.mask = mask;
-            world[i] = Some(instance);
-            bases.extend([first, first + built.solid]);
-        }
-        let mut encoder = self.device.create_command_encoder(&Default::default());
-        encoder.build_acceleration_structures([], [&world]);
-        self.queue.submit([encoder.finish()]);
 
-        let camera = moment.camera;
-        let mut params = params(camera, view.origin, view.light);
+        let [clouds, lying, moving] = still.after;
+        let mut world = World::new(&self.device);
+        world.put(&still.terrain, SHADES);
+        world.put(&still.clouds, SEEN_ONLY);
+        world.put(&self.lying(still, moment.lying)?, SHADES);
+        let corners = self.corners(&pieces);
+        self.build(&corners, corners.counts, Some(&mut world));
+        let bases: Vec<u32> = [0, clouds, lying, moving]
+            .into_iter()
+            .zip(&world.solid)
+            .flat_map(|(first, solid)| [first, first + solid])
+            .collect();
+
+        let mut params = params(moment.camera, view.origin, view.light);
         params.bounces = bounces;
         params.lamps = lamps.len() as u32;
         params.flashes = flashes as u32;
         params.frame = view.frame;
-
         let uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("params"),
             size: size_of::<Params>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let surfaces = self.storage("moving", bytemuck::cast_slice(&surfaces));
+        let surfaces: Vec<&[u8]> = pieces
+            .iter()
+            .flatten()
+            .map(|piece| as_bytes(piece))
+            .collect();
+        let surfaces = self.filled("moving", wgpu::BufferUsages::STORAGE, &surfaces);
         let lamps = self.storage("lamps", bytemuck::cast_slice(&lamps));
         let bases = self.storage("bases", bytemuck::cast_slice(&bases));
-        let bound = [
-            uniform.as_entire_binding(),
-            world.as_binding(),
-            still.surfaces.as_entire_binding(),
-            still.images.as_entire_binding(),
-            still.texels.as_entire_binding(),
-            lamps.as_entire_binding(),
-            bases.as_entire_binding(),
-            pixels.as_entire_binding(),
-            surfaces.as_entire_binding(),
-        ];
+        let group = self.group(
+            &self.pipeline,
+            [
+                uniform.as_entire_binding(),
+                world.tlas.as_binding(),
+                still.surfaces.as_entire_binding(),
+                still.images.as_entire_binding(),
+                still.texels.as_entire_binding(),
+                lamps.as_entire_binding(),
+                bases.as_entire_binding(),
+                pixels.as_entire_binding(),
+                surfaces.as_entire_binding(),
+            ],
+        );
+        Ok(Gathering {
+            params,
+            uniform,
+            group,
+        })
+    }
+
+    /// Binds resources in the order the shader numbers them.
+    fn group<const N: usize>(
+        &self,
+        pipeline: &wgpu::ComputePipeline,
+        bound: [wgpu::BindingResource; N],
+    ) -> wgpu::BindGroup {
         let entries: Vec<_> = (0..)
             .zip(bound)
             .map(|(binding, resource)| wgpu::BindGroupEntry { binding, resource })
             .collect();
-        let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
-            layout: &self.pipeline.get_bind_group_layout(0),
+            layout: &pipeline.get_bind_group_layout(0),
             entries: &entries,
-        });
-        let columns = camera.width.div_ceil(GROUP);
-        let rows = camera.height.div_ceil(GROUP);
+        })
+    }
+
+    /// The light that reaches each pixel, summed over the samples that the moments share.
+    /// It is still on its way when this returns; [`Self::receive`] waits for it.
+    pub fn trace(&self, frame: Raised, slim: bool) -> Result<Traced, String> {
+        for (samples, moment) in frame.moments {
+            self.gather(moment, samples)?;
+        }
+        Ok(if slim {
+            self.send(&self.slimmed(&frame.pixels))
+        } else {
+            self.send(&frame.pixels)
+        })
+    }
+
+    /// Adds the light of some samples, all taken at one moment, to the pixels.
+    fn gather(&self, moment: Gathering, samples: Range<u32>) -> Result<(), String> {
+        let Gathering {
+            mut params,
+            uniform,
+            group,
+        } = moment;
+        let [columns, rows] = params.size.map(|side| side.div_ceil(GROUP));
         let pass = |params: &Params, rows: u32| {
             self.queue
                 .write_buffer(&uniform, 0, bytemuck::bytes_of(params));
@@ -501,6 +614,11 @@ impl Gpu {
     /// The pixels of a frame, as soon as the card is done with it: [`Slim`] or [`Pixel`], as asked
     /// of [`Self::trace`].
     pub fn receive<T: Pod>(&self, traced: Traced) -> Result<Vec<T>, String> {
+        self.read(traced, |bytes| bytemuck::cast_slice(bytes).to_vec())
+    }
+
+    /// Lets `look` see what the card has sent, without a copy.
+    pub fn read<R>(&self, traced: Traced, look: impl FnOnce(&[u8]) -> R) -> Result<R, String> {
         self.device
             .poll(wgpu::PollType::Wait {
                 submission_index: traced.sent,
@@ -513,7 +631,7 @@ impl Gpu {
             .map_err(|e| e.to_string())?
             .map_err(|e| format!("read the picture back: {e}"))?;
         let view = traced.out.get_mapped_range(..).map_err(|e| e.to_string())?;
-        Ok(bytemuck::cast_slice(&view).to_vec())
+        Ok(look(&view))
     }
 
     /// The part of the pixels that the neural filter reads.
@@ -525,16 +643,10 @@ impl Gpu {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
-        let entries = [pixels, &slim].map(wgpu::Buffer::as_entire_binding);
-        let entries: Vec<_> = (0..)
-            .zip(entries)
-            .map(|(binding, resource)| wgpu::BindGroupEntry { binding, resource })
-            .collect();
-        let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &self.slimming.get_bind_group_layout(0),
-            entries: &entries,
-        });
+        let group = self.group(
+            &self.slimming,
+            [pixels, &slim].map(wgpu::Buffer::as_entire_binding),
+        );
         let mut encoder = self.device.create_command_encoder(&Default::default());
         {
             let mut pass = encoder.begin_compute_pass(&Default::default());
@@ -547,9 +659,74 @@ impl Gpu {
     }
 }
 
-fn lamps(mesh: &Mesh) -> Vec<[f32; 8]> {
-    mesh.lamps
+/// The parts of the scene that rays meet, with how many solid triangles each has.
+struct World {
+    tlas: wgpu::Tlas,
+    solid: Vec<u32>,
+}
+
+impl World {
+    /// Terrain, clouds, what lies still and what moves.
+    const PARTS: u32 = 4;
+
+    fn new(device: &wgpu::Device) -> Self {
+        let tlas = device.create_tlas(&wgpu::CreateTlasDescriptor {
+            label: None,
+            max_instances: Self::PARTS,
+            flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
+            update_mode: wgpu::AccelerationStructureUpdateMode::Build,
+        });
+        Self {
+            tlas,
+            solid: Vec::new(),
+        }
+    }
+
+    fn put(&mut self, part: &Built, mask: u8) {
+        let place = self.solid.len();
+        let mut instance = wgpu::TlasInstance::from_blas_untransformed(&part.blas);
+        instance.custom_data = place as u32;
+        instance.mask = mask;
+        self.tlas[place] = Some(instance);
+        self.solid.push(part.solid);
+    }
+}
+
+/// A triangle that no ray meets, since neither geometry nor bindings can be empty.
+fn nothing() -> Triangles {
+    Triangles {
+        corners: vec![[[0.0; 3]; 3]],
+        surfaces: vec![Zeroable::zeroed()],
+    }
+}
+
+fn pieces<'a>(meshes: &'a [Mesh], nothing: &'a Triangles) -> Pieces<'a> {
+    let part = |of: fn(&Mesh) -> &Triangles| {
+        let mut found: Vec<&Triangles> = meshes
+            .iter()
+            .map(of)
+            .filter(|part| !part.corners.is_empty())
+            .collect();
+        if found.is_empty() {
+            found.push(nothing);
+        }
+        found
+    };
+    [part(|mesh| &mesh.solid), part(|mesh| &mesh.pierced)]
+}
+
+fn count(part: &[&Triangles]) -> u32 {
+    part.iter().map(|piece| piece.corners.len() as u32).sum()
+}
+
+fn as_bytes(piece: &Triangles) -> &[u8] {
+    bytemuck::cast_slice(&piece.surfaces)
+}
+
+fn lamps(meshes: &[Mesh]) -> Vec<[f32; 8]> {
+    meshes
         .iter()
+        .flat_map(|mesh| &mesh.lamps)
         .map(|lamp| {
             let ([x, y, z], [r, g, b]) = (lamp.center, lamp.color);
             [x, y, z, 0.0, r, g, b, 0.0]

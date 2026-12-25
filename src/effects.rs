@@ -7,6 +7,7 @@ use serde::Deserialize;
 use crate::assets::{TexImage, decode_png};
 use crate::math::Affine3x4;
 use crate::mesh::{Finish, Lamp, Mesh, PUFF, Point, Textures, ball};
+use crate::packed;
 use crate::person::Held;
 use crate::renderer::CameraBasisEcho;
 
@@ -24,7 +25,9 @@ pub struct Effects {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct EffectFrame {
+    #[serde(deserialize_with = "packed::list_or_zero")]
     pub sprites: Vec<Sprite>,
+    #[serde(deserialize_with = "packed::list_or_zero")]
     pub chunks: Vec<Chunk>,
     pub flashes: Vec<Flash>,
 }
@@ -122,19 +125,43 @@ impl Effects {
             .collect()
     }
 
-    /// Adds what lies still by `moment`.
-    pub(crate) fn add_stays(
+    /// Everything that comes to lie still, in the order it comes.
+    pub(crate) fn lying(
         &self,
-        moment: usize,
         textures: &[Arc<TexImage>],
         origin: [f64; 3],
-        into: &mut Mesh,
-        images: &mut Textures,
-    ) {
-        for stay in self.stays.iter().filter(|stay| stay.from <= moment) {
+        images: &Textures,
+    ) -> Lying {
+        let mut stays: Vec<&Stay> = self.stays.iter().collect();
+        stays.sort_by_key(|stay| stay.from);
+        let mut lying = Lying::default();
+        for stay in stays {
             let image = &textures[stay.chunk.texture];
-            stay.chunk.add(origin, (images.id(image), image), into);
+            let image = (images.number(image), &**image);
+            stay.chunk.add(origin, image, &mut lying.mesh);
+            let Mesh { solid, pierced, .. } = &lying.mesh;
+            let ends = [solid, pierced].map(|part| part.corners.len());
+            lying.ends.push((stay.from, ends));
         }
+        lying
+    }
+}
+
+/// What comes to lie still during a clip: later things only add triangles to the end.
+#[derive(Debug, Default)]
+pub struct Lying {
+    pub mesh: Mesh,
+    /// The moment each thing comes at, and how many solid and pierced triangles there are with it.
+    ends: Vec<(usize, [usize; 2])>,
+}
+
+impl Lying {
+    /// How many solid and pierced triangles lie there at `moment`.
+    pub fn by(&self, moment: usize) -> [usize; 2] {
+        let count = self.ends.partition_point(|(from, _)| *from <= moment);
+        count
+            .checked_sub(1)
+            .map_or([0; 2], |last| self.ends[last].1)
     }
 }
 
@@ -145,15 +172,15 @@ impl EffectFrame {
         origin: [f64; 3],
         view: &CameraBasisEcho,
         into: &mut Mesh,
-        images: &mut Textures,
+        images: &Textures,
     ) {
         for sprite in &self.sprites {
             let image = &textures[sprite.texture];
-            sprite.add(origin, view, (images.id(image), image), into);
+            sprite.add(origin, view, (images.number(image), image), into);
         }
         for chunk in &self.chunks {
             let image = &textures[chunk.texture];
-            chunk.add(origin, (images.id(image), image), into);
+            chunk.add(origin, (images.number(image), image), into);
         }
         into.lamps.extend(self.flashes.iter().map(|flash| Lamp {
             center: std::array::from_fn(|i| (flash.at[i] - origin[i]) as f32),
@@ -308,21 +335,21 @@ mod tests {
     #[test]
     fn what_stays_is_there_from_its_moment_on() {
         let effects: Effects = serde_json::from_str(
-            r#"{"stays": [{"from": 2, "chunk": {"texture": 0, "at": [0, 0, 0], "size": [1, 1, 1], "piece": [0, 0, 1]}}]}"#,
+            r#"{"stays": [
+                {"from": 4, "chunk": {"texture": 0, "at": [9, 0, 0], "size": [1, 1, 1], "piece": [0, 0, 1]}},
+                {"from": 2, "chunk": {"texture": 0, "at": [0, 0, 0], "size": [1, 1, 1], "piece": [0, 0, 1]}}]}"#,
         )
         .unwrap();
-        let faces = |moment| {
-            let mut mesh = Mesh::default();
-            let mut images = Textures::default();
-            effects.add_stays(
-                moment,
-                &[Arc::new(white())],
-                [0.0; 3],
-                &mut mesh,
-                &mut images,
-            );
-            mesh.solid.corners.len()
-        };
-        assert_eq!([1, 2, 5].map(faces), [0, 12, 12]);
+        let image = Arc::new(white());
+        let mut images = Textures::default();
+        images.id(&image);
+        let lying = effects.lying(&[image], [0.0; 3], &images);
+        assert_eq!([1, 2, 3, 4, 9].map(|m| lying.by(m)[0]), [0, 12, 12, 24, 24]);
+        assert!(
+            lying.mesh.solid.corners[..12]
+                .iter()
+                .flatten()
+                .all(|p| p[0] < 1.0)
+        );
     }
 }

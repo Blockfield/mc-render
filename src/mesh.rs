@@ -139,6 +139,11 @@ impl Textures {
                 (self.list.len() - 1) as u32
             })
     }
+
+    /// The number of an image that [`Self::id`] has already seen.
+    pub fn number(&self, image: &Arc<TexImage>) -> u32 {
+        self.known[&(Arc::as_ptr(image) as usize)]
+    }
 }
 
 /// The colour a glowing block throws around: the mean of its brighter texels.
