@@ -14,7 +14,7 @@ use rayon::prelude::*;
 use super::baked::Baked;
 use super::denoise::Place;
 use super::raster::{Painter, Scenery};
-use super::{Denoiser, Finisher, Gpu, Light, Moment, Quality, Raised, Still, Traced, View};
+use super::{Denoiser, Finisher, Gpu, Grade, Light, Moment, Quality, Raised, Still, Traced, View};
 use crate::ground::Ground;
 use crate::shot::{Shot, Stage};
 
@@ -371,18 +371,18 @@ impl Reel {
                         .1
                 }
             };
-            let stops = shot.light.exposure;
+            let grade = Grade::of(shot, job.frame);
             let picture = spent.on(Work::Finish, || match light {
                 Clean::Halves(light) => Picture {
-                    planes: finisher.finish(gpu, Light::Halves(&light), stops),
+                    planes: finisher.finish(gpu, Light::Halves(&light), grade),
                     slot: None,
                 },
                 Clean::Placed(slot) => Picture {
-                    planes: finisher.finish(gpu, Light::Placed(&slot.place().clean), stops),
+                    planes: finisher.finish(gpu, Light::Placed(&slot.place().clean), grade),
                     slot: Some(slot),
                 },
                 Clean::Painted(light) => Picture {
-                    planes: finisher.finish(gpu, Light::Placed(&light), stops),
+                    planes: finisher.finish(gpu, Light::Placed(&light), grade),
                     slot: None,
                 },
             });

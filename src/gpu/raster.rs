@@ -7,8 +7,8 @@ use super::{
     Corners, Gpu, Moment, Params, SEEN, SHADES, Still, View, World, as_bytes, lamps, nothing,
     params, pieces, some,
 };
-use crate::mesh::{GLASS, Mesh, PUFF, Point, Triangles, WATER};
-use crate::shot::Shot;
+use crate::mesh::{GLASS, Mesh, PUFF, Point, Triangles, WATER, cross, dot};
+use crate::shot::{Shaders, Shot};
 
 const COLOUR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -88,13 +88,21 @@ pub struct Painter {
     /// Triangles without holes and with them, near and far.
     shades: [[wgpu::RenderPipeline; 2]; 2],
     shades_layout: wgpu::BindGroupLayout,
+    /// Finds how dark corners are from what is in front.
+    cornering: wgpu::ComputePipeline,
     /// Finds what is in front, so that only that is lit.
     front: wgpu::RenderPipeline,
-    solid: wgpu::RenderPipeline,
-    pierced: wgpu::RenderPipeline,
+    usual: Lit,
+    /// The same with the effects of [`Shaders`].
+    dressed: Lit,
+    nearer: wgpu::Sampler,
+}
+
+/// Draws the light of faces without holes and with them, of what is seen through, and of the sky.
+struct Lit {
+    faces: [wgpu::RenderPipeline; 2],
     blended: wgpu::RenderPipeline,
     sky: wgpu::RenderPipeline,
-    nearer: wgpu::Sampler,
 }
 
 /// What a clip keeps from frame to frame: probes, shadows of what stands still, and its glass and water.
@@ -154,7 +162,7 @@ impl Painter {
         let module = unsafe {
             device.create_shader_module_trusted(source, wgpu::ShaderRuntimeChecks::unchecked())
         };
-        let [baking, packing] = ["bake", "pack"].map(|name| {
+        let [baking, packing, cornering] = ["bake", "pack", "corner"].map(|name| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(name),
                 layout: None,
@@ -185,7 +193,7 @@ impl Painter {
             uniform(12),
         ];
         let mut all = common.to_vec();
-        all.push(storage(6, wgpu::ShaderStages::FRAGMENT));
+        all.extend([6, 21].map(|binding| storage(binding, wgpu::ShaderStages::FRAGMENT)));
         all.push(wgpu::BindGroupLayoutEntry {
             binding: 1,
             visibility: wgpu::ShaderStages::FRAGMENT,
@@ -225,6 +233,7 @@ impl Painter {
                 blend: way.blend.then_some(wgpu::BlendState::ALPHA_BLENDING),
                 write_mask: wgpu::ColorWrites::ALL,
             })];
+            let effects = [("EFFECTS", f64::from(u8::from(way.effects)))];
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(way.vertex),
                 layout: Some(&of),
@@ -254,7 +263,10 @@ impl Painter {
                 fragment: way.fragment.map(|name| wgpu::FragmentState {
                     module: &module,
                     entry_point: Some(name),
-                    compilation_options: Default::default(),
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants: &effects,
+                        ..Default::default()
+                    },
                     targets: if way.shadow { &[] } else { &target },
                 }),
                 multiview_mask: None,
@@ -271,6 +283,38 @@ impl Painter {
             blend: false,
             writes: true,
             covers: false,
+            effects: true,
+        };
+        let lit = |effects| {
+            let usual = Way { effects, ..usual };
+            Lit {
+                faces: [
+                    pipeline(Way {
+                        writes: false,
+                        ..usual
+                    }),
+                    pipeline(Way {
+                        fragment: Some("pierced"),
+                        covers: true,
+                        ..usual
+                    }),
+                ],
+                blended: pipeline(Way {
+                    vertex: "floats",
+                    fragment: Some("blended"),
+                    buffers: numbered,
+                    blend: true,
+                    writes: false,
+                    ..usual
+                }),
+                sky: pipeline(Way {
+                    vertex: "everywhere",
+                    fragment: Some("open_sky"),
+                    buffers: &[],
+                    writes: false,
+                    ..usual
+                }),
+            }
         };
         let shades = ["shades_near", "shades_far"].map(|vertex| {
             [None, Some("cut")].map(|fragment| {
@@ -287,30 +331,8 @@ impl Painter {
                 fragment: None,
                 ..usual
             }),
-            solid: pipeline(Way {
-                writes: false,
-                ..usual
-            }),
-            pierced: pipeline(Way {
-                fragment: Some("pierced"),
-                covers: true,
-                ..usual
-            }),
-            blended: pipeline(Way {
-                vertex: "floats",
-                fragment: Some("blended"),
-                buffers: numbered,
-                blend: true,
-                writes: false,
-                ..usual
-            }),
-            sky: pipeline(Way {
-                vertex: "everywhere",
-                fragment: Some("open_sky"),
-                buffers: &[],
-                writes: false,
-                ..usual
-            }),
+            usual: lit(false),
+            dressed: lit(true),
             nearer: device.create_sampler(&wgpu::SamplerDescriptor {
                 compare: Some(wgpu::CompareFunction::LessEqual),
                 mag_filter: wgpu::FilterMode::Linear,
@@ -322,6 +344,7 @@ impl Painter {
             layout,
             baking,
             packing,
+            cornering,
         }
     }
 }
@@ -336,18 +359,7 @@ struct Way<'a> {
     blend: bool,
     writes: bool,
     covers: bool,
-}
-
-fn cross(a: Point, b: Point) -> Point {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
-fn dot(a: Point, b: Point) -> f32 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+    effects: bool,
 }
 
 /// From the world to a map that looks along the light of the sun, in columns.
@@ -481,6 +493,7 @@ impl Gpu {
             lattices,
         };
         params.bounces = BOUNCES;
+        params.sun[3] = Shaders::default().soft.to_radians().cos();
         params.samples = RAYS;
         params.lamps = still.lamps.len() as u32;
         let (light, missing) = baked.find(setting, &bricks);
@@ -696,6 +709,18 @@ impl Gpu {
         let uniform = self.uniform(&params);
         let flashes = self.storage("lamps", bytemuck::cast_slice(&flashes));
         let shades = self.shades_group(painter, still, scenery, &uniform, &moving);
+        let deepens = params.contact > 0.0;
+        let pixels = if deepens {
+            u64::from(width) * u64::from(height)
+        } else {
+            1
+        };
+        let dark = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("corners"),
+            size: pixels * 8,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
         let map = |i: usize| wgpu::BindingResource::TextureView(&scenery.maps[i]);
         let group = self.bound(
             &painter.layout,
@@ -714,14 +739,15 @@ impl Gpu {
                 (14, map(1)),
                 (15, map(2)),
                 (16, wgpu::BindingResource::Sampler(&painter.nearer)),
+                (21, dark.as_entire_binding()),
             ],
         );
-        let texture = |format, samples, more| {
+        let sized = |size: [u32; 2], format, samples, more| {
             self.device.create_texture(&wgpu::TextureDescriptor {
                 label: None,
                 size: wgpu::Extent3d {
-                    width,
-                    height,
+                    width: size[0],
+                    height: size[1],
                     depth_or_array_layers: 1,
                 },
                 mip_level_count: 1,
@@ -733,10 +759,19 @@ impl Gpu {
                 texture_binding_view_dimension: None,
             })
         };
+        let texture = |format, samples, more| sized([width, height], format, samples, more);
         let none = wgpu::TextureUsages::empty();
         let seen = |texture: &wgpu::Texture| texture.create_view(&Default::default());
         let sharp = seen(&texture(COLOUR, EDGES, none));
-        let depth = seen(&texture(DEPTH, EDGES, none));
+        // A card packs depth tighter when no shader reads it, so without need they get a pixel instead.
+        let read = wgpu::TextureUsages::TEXTURE_BINDING;
+        let looked = deepens || params.lens > 0.0;
+        let depth = seen(&texture(DEPTH, EDGES, if looked { read } else { none }));
+        let depths = if looked {
+            depth.clone()
+        } else {
+            seen(&sized([1; 2], DEPTH, EDGES, read))
+        };
         let picture = texture(COLOUR, 1, wgpu::TextureUsages::TEXTURE_BINDING);
 
         let lying = moment.lying.map(|n| n as u32 + 1);
@@ -773,6 +808,20 @@ impl Gpu {
             draw(&mut pass, front, &still.lying, lying, still.after[1]);
             draw(&mut pass, front, &corners, corners.counts, base);
         }
+        if deepens {
+            let group = self.bound(
+                &painter.cornering.get_bind_group_layout(0),
+                [
+                    (0, uniform.as_entire_binding()),
+                    (19, wgpu::BindingResource::TextureView(&depth)),
+                    (20, dark.as_entire_binding()),
+                ],
+            );
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&painter.cornering);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), 1);
+        }
         {
             let resolved = seen(&picture);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -789,14 +838,18 @@ impl Gpu {
                 ..Default::default()
             });
             pass.set_bind_group(0, &group, &[]);
-            let ways = [&painter.solid, &painter.pierced];
-            draw(&mut pass, ways, ground, ground.counts, 0);
-            draw(&mut pass, ways, clouds, clouds.counts, still.after[0]);
-            draw(&mut pass, ways, &still.lying, lying, still.after[1]);
-            draw(&mut pass, ways, &corners, corners.counts, base);
-            pass.set_pipeline(&painter.sky);
+            let lit = if view.shaders == Shaders::default() {
+                &painter.usual
+            } else {
+                &painter.dressed
+            };
+            draw(&mut pass, &lit.faces, ground, ground.counts, 0);
+            draw(&mut pass, &lit.faces, clouds, clouds.counts, still.after[0]);
+            draw(&mut pass, &lit.faces, &still.lying, lying, still.after[1]);
+            draw(&mut pass, &lit.faces, &corners, corners.counts, base);
+            pass.set_pipeline(&lit.sky);
             pass.draw(0..3, 0..1);
-            pass.set_pipeline(&painter.blended);
+            pass.set_pipeline(&lit.blended);
             pass.set_vertex_buffer(0, panes_on_card.slice(..));
             pass.draw(0..panes.len() as u32 * 3, 0..1);
         }
@@ -810,8 +863,10 @@ impl Gpu {
         let group = self.bound(
             &painter.packing.get_bind_group_layout(0),
             [
+                (0, uniform.as_entire_binding()),
                 (17, wgpu::BindingResource::TextureView(&drawn)),
                 (18, light.as_entire_binding()),
+                (19, wgpu::BindingResource::TextureView(&depths)),
             ],
         );
         {
@@ -1007,6 +1062,8 @@ mod tests {
             weather: Weather::default(),
             second: 0.0,
             flash: 0.0,
+            shaders: Default::default(),
+            focus: None,
             frame: 0,
         };
         let painter = Painter::new(&gpu);

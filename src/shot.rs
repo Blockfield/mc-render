@@ -34,6 +34,11 @@ pub struct Shot {
     #[serde(default)]
     pub light: Light,
     #[serde(default)]
+    pub shaders: Shaders,
+    /// Between two of them every number goes evenly from one to the other.
+    #[serde(default)]
+    pub filters: Vec<Filters>,
+    #[serde(default)]
     pub weather: Weather,
     #[serde(default)]
     pub strikes: Vec<Strike>,
@@ -88,6 +93,112 @@ impl Default for Light {
     }
 }
 
+/// Effects on top of plain light, each of its own strength; without any the picture is as in the game.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Shaders {
+    /// How far the brighter texels of a face stand out of it.
+    pub relief: f32,
+    /// How much metal, polished stone, tiles and wood mirror what is around them.
+    pub shine: f32,
+    /// How dark it is where things meet. Traced light has it by itself.
+    pub contact: f32,
+    /// How bright the shafts are that the sun draws in the air.
+    pub shafts: f32,
+    /// Radius of the opening of the lens in blocks, which blurs what is out of focus.
+    pub lens: f32,
+    /// How bright the streaks are that a lens draws through fire and lamps.
+    pub flare: f32,
+    /// How much the exposure follows the brightness of the picture, as an eye does.
+    pub adapt: f32,
+    /// How soft shadows are: the radius of the sun in degrees.
+    pub soft: f32,
+}
+
+impl Default for Shaders {
+    fn default() -> Self {
+        Self {
+            relief: 0.0,
+            shine: 0.0,
+            contact: 0.0,
+            shafts: 0.0,
+            lens: 0.0,
+            flare: 0.0,
+            adapt: 0.0,
+            soft: 0.8,
+        }
+    }
+}
+
+/// How the light of a frame becomes colour, from a second of the clip on.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Filters {
+    pub second: f64,
+    /// Stops on top of those of the light.
+    pub exposure: f32,
+    /// From 0 to 1.
+    pub contrast: f32,
+    /// 0 is grey and 1 as usual.
+    pub saturation: f32,
+    /// From -1, cold, to 1, warm.
+    pub warmth: f32,
+    /// How far shadows go to blue and lights to yellow.
+    pub split: f32,
+    /// How much bright places spill over their neighbours; 1 as usual.
+    pub glow: f32,
+    /// How much darker the corners are.
+    pub corners: f32,
+    pub grain: f32,
+}
+
+impl Default for Filters {
+    fn default() -> Self {
+        Self::from([0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0])
+    }
+}
+
+impl From<[f32; 8]> for Filters {
+    fn from(of: [f32; 8]) -> Self {
+        let [
+            exposure,
+            contrast,
+            saturation,
+            warmth,
+            split,
+            glow,
+            corners,
+            grain,
+        ] = of;
+        Self {
+            second: 0.0,
+            exposure,
+            contrast,
+            saturation,
+            warmth,
+            split,
+            glow,
+            corners,
+            grain,
+        }
+    }
+}
+
+impl Filters {
+    fn numbers(&self) -> [f32; 8] {
+        [
+            self.exposure,
+            self.contrast,
+            self.saturation,
+            self.warmth,
+            self.split,
+            self.glow,
+            self.corners,
+            self.grain,
+        ]
+    }
+}
+
 /// How long a frame gathers light, which smears whatever moves meanwhile.
 ///
 /// People, props and effects then list every moment of every frame, one frame after another.
@@ -120,6 +231,9 @@ pub struct Key {
     pub yaw: f64,
     pub pitch: f64,
     pub fov: f64,
+    /// How many blocks ahead of the camera things are sharp, where a lens blurs the rest.
+    #[serde(default)]
+    pub focus: Option<f64>,
 }
 
 impl Key {
@@ -187,6 +301,9 @@ impl Shot {
         if !shot.flight.is_sorted_by(|a, b| a.second < b.second) {
             return Err("invalid shot: flight goes back in time".to_owned());
         }
+        if !shot.filters.is_sorted_by(|a, b| a.second <= b.second) {
+            return Err("invalid shot: filters go back in time".to_owned());
+        }
         Ok(shot)
     }
 
@@ -202,6 +319,36 @@ impl Shot {
         let Shutter { open, moments } = self.shutter;
         let part = (moment % moments) as f64 / moments as f64;
         ((moment / moments) as f64 + open * part) / self.fps
+    }
+
+    /// The filters at a second of the clip.
+    pub fn filters_at(&self, second: f64) -> Filters {
+        let next = self.filters.partition_point(|key| key.second <= second);
+        let after = self.filters.get(next);
+        let before = self.filters[..next].last().or(after);
+        let (Some(from), Some(to)) = (before, after.or(before)) else {
+            return Filters::default();
+        };
+        let span = to.second - from.second;
+        let share = if span > 0.0 {
+            ((second - from.second) / span) as f32
+        } else {
+            0.0
+        };
+        let (a, b) = (from.numbers(), to.numbers());
+        Filters::from(std::array::from_fn(|i| a[i] + (b[i] - a[i]) * share))
+    }
+
+    /// How far ahead things are sharp at a moment; none when all of them are.
+    pub fn focus_at(&self, moment: usize) -> Option<f64> {
+        let now = self.second_at(moment);
+        let next = self.flight.partition_point(|key| key.second <= now);
+        let before = self.flight.get(next.checked_sub(1)?)?;
+        let (from, Some(after)) = (before.focus?, self.flight.get(next)) else {
+            return before.focus;
+        };
+        let share = (now - before.second) / (after.second - before.second);
+        Some(from + (after.focus? - from) * share)
     }
 
     /// The camera at a moment: a cubic curve through the keys of the flight.
@@ -296,11 +443,16 @@ impl Stage {
         for picture in &effect_images {
             images.id(&picture.image);
         }
+        let mut lying = shot.effects.lying(&effect_images, origin, &images);
+        if shot.shaders.relief > 0.0 {
+            terrain.grained();
+            lying.mesh.grained();
+        }
         Ok(Self {
             origin,
             terrain,
             clouds,
-            lying: shot.effects.lying(&effect_images, origin, &images),
+            lying,
             images,
             standing,
             air,
@@ -338,6 +490,9 @@ impl Stage {
         pieces.push(self.flying(shot, moment));
         let view = shot.camera_at(moment).basis_echo().1;
         pieces.push(self.air.moving(shot.second_at(moment), &view, self.origin));
+        if shot.shaders.relief > 0.0 {
+            pieces.par_iter_mut().for_each(Mesh::grained);
+        }
         pieces
     }
 
@@ -551,6 +706,38 @@ mod tests {
         std::fs::remove_dir_all(&folder).unwrap();
         assert!((whole - 2.0).abs() < 1e-3, "{whole}");
         assert!((smaller - 1.2).abs() < 1e-3, "{smaller}");
+    }
+
+    #[test]
+    fn the_focus_follows_the_keys_of_a_flight() {
+        let shot = Shot::parse(
+            br#"{"world": "w", "fps": 10, "camera": {"x": 0, "y": 0, "z": 0}, "flight": [
+                {"second": 0, "x": 0, "y": 5, "z": 0, "yaw": 0, "pitch": 0, "fov": 60, "focus": 2},
+                {"second": 1, "x": 4, "y": 5, "z": 0, "yaw": 0, "pitch": 0, "fov": 60, "focus": 6},
+                {"second": 2, "x": 4, "y": 5, "z": 0, "yaw": 0, "pitch": 0, "fov": 60}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            [0, 5, 15].map(|at| shot.focus_at(at)),
+            [Some(2.0), Some(4.0), None]
+        );
+    }
+
+    #[test]
+    fn filters_change_evenly_from_key_to_key() {
+        let shot = Shot::parse(
+            br#"{"world": "w", "camera": {"x": 0, "y": 0, "z": 0}, "filters": [
+                {"second": 1, "saturation": 1}, {"second": 3, "saturation": 0, "grain": 1}]}"#,
+        )
+        .unwrap();
+        let at = |second| {
+            let now = shot.filters_at(second);
+            [now.saturation, now.grain]
+        };
+        assert_eq!(
+            [0.0, 2.0, 9.0].map(at),
+            [[1.0, 0.0], [0.5, 0.5], [0.0, 1.0]]
+        );
     }
 
     #[test]

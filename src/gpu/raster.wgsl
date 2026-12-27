@@ -26,15 +26,23 @@ struct Probe { sides: array<vec2u, 6> }
 @group(0) @binding(16) var nearer: sampler_comparison;
 @group(0) @binding(17) var drawn: texture_2d<f32>;
 @group(0) @binding(18) var<storage, read_write> packed: array<u32>;
+@group(0) @binding(19) var depths: texture_depth_multisampled_2d;
+// How much light around a pixel does not get into a corner, and how far ahead the pixel is.
+@group(0) @binding(20) var<storage, read_write> cornering: array<vec2f>;
+@group(0) @binding(21) var<storage, read> corners: array<vec2f>;
 
 // Probes of a lattice lie brick by brick.
 const BRICK = vec3u(16u, 8u, 16u);
 const BRICK_PROBES = 2048u;
 const TINY = 0.05;
 const TAPS = 12u;
+const TAPS_SOFT = 40u;
+// Cosine of the radius from which on the sun is wide enough to need more taps.
+const SUN_WIDE = 0.99985;
 const MIRROR_REACH = 160.0;
 // Places that a look through the haze stops at to see if the sun gets there, and how far the last one is.
 const SHAFTS = 10u;
+const SHAFTS_CLEAR = 32u;
 const SHAFT_REACH = 90.0;
 const FLASHES = 12u;
 const SIDES = array<vec3f, 6>(vec3f(1.0, 0.0, 0.0), vec3f(-1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0),
@@ -52,7 +60,7 @@ fn incoming(start: vec3f, along: vec3f, hidden: ptr<function, bool>) -> vec3f {
         let s = surface_at(hit.surface);
         let geometric = vec3f(s.nx, s.ny, s.nz);
         let behind = dot(geometric, dir) > 0.0;
-        if step == 0u && behind && s.flags == 0u && hit.t < 1.0 { *hidden = true; }
+        if step == 0u && behind && (s.flags & 0xffu) == 0u && hit.t < 1.0 { *hidden = true; }
         let n = select(geometric, -geometric, behind);
         if (s.flags & (WATER | GLASS)) != 0u {
             origin += dir * (hit.t + 0.001);
@@ -232,10 +240,13 @@ fn sunny(p: vec3f, n: vec3f, pixel: vec2f) -> f32 {
     }
     if found == 0.0 { return 1.0; }
     let soft = gaps / found * painting.texels.z * tan(acos(params.sun.w));
-    let reach = clamp(soft / painting.texels[k], 0.8, 24.0) * texel_size;
+    let wide = soft / painting.texels[k];
+    let large = EFFECTS && params.sun.w < SUN_WIDE;
+    let reach = clamp(wide, 0.8, select(24.0, 60.0, large)) * texel_size;
+    let taps = select(TAPS, TAPS_SOFT, large && wide > 24.0);
     var lit = 0.0;
-    for (var i = 0u; i < TAPS; i++) {
-        let r = sqrt((f32(i) + 0.5) / f32(TAPS)) * reach;
+    for (var i = 0u; i < taps; i++) {
+        let r = sqrt((f32(i) + 0.5) / f32(taps)) * reach;
         let a = turn + f32(i) * 2.39996;
         let spot = at.xy + r * vec2f(cos(a), sin(a));
         if near {
@@ -245,7 +256,7 @@ fn sunny(p: vec3f, n: vec3f, pixel: vec2f) -> f32 {
             lit += textureSampleCompareLevel(still_far, nearer, spot, at.z);
         }
     }
-    return lit / f32(TAPS);
+    return lit / f32(taps);
 }
 
 struct Seen {
@@ -364,10 +375,11 @@ fn flashed(p: vec3f, n: vec3f, cloud: bool) -> vec3f {
 fn sunlit(p: vec3f, pixel: vec2f) -> f32 {
     if params.haze <= 0.0 || strength(params.sun_color.rgb) < 0.5 { return 0.6; }
     let to = p - params.eye.xyz;
-    let way = to * min(1.0, SHAFT_REACH / length(to)) / f32(SHAFTS);
+    let places = select(SHAFTS, SHAFTS_CLEAR, EFFECTS && params.shafts > 0.0);
+    let way = to * min(1.0, SHAFT_REACH / length(to)) / f32(places);
     let shift = fract(52.9829189 * fract(dot(pixel, vec2f(0.06711056, 0.00583715))));
     var sum = 0.0;
-    for (var i = 0u; i < SHAFTS; i++) {
+    for (var i = 0u; i < places; i++) {
         let place = params.eye.xyz + way * (f32(i) + shift);
         let close = on_map(0u, place);
         if all(abs(close.xy - 0.5) < vec2f(0.49)) {
@@ -378,7 +390,7 @@ fn sunlit(p: vec3f, pixel: vec2f) -> f32 {
             sum += textureSampleCompareLevel(still_far, nearer, far.xy, far.z);
         }
     }
-    return sum / f32(SHAFTS);
+    return sum / f32(places);
 }
 
 fn through_air(p: vec3f, c: vec3f, sun: f32) -> vec3f {
@@ -388,6 +400,73 @@ fn through_air(p: vec3f, c: vec3f, sun: f32) -> vec3f {
     let mean = params.haze * exp(-max(params.eye.y + params.floor + to.y / far * reach * 0.5, 0.0) / HAZE_HEIGHT);
     let clear = exp(-mean * reach);
     return c * clear + hazy(to / far, 1.0 - clear, sun);
+}
+
+const CORNER_REACH = 1.1;
+const CORNER_TAPS = 16u;
+const CORNER_POWER = 2.6;
+// How many pixels a corner reaches at most, as a share of the height of the picture.
+const CORNER_WIDEST = 0.2;
+
+fn far_at(at: vec2i) -> f32 { return TINY / max(textureLoad(depths, at, 0), TINY / FAR); }
+
+fn place_at(at: vec2i, far: f32) -> vec3f {
+    let part = (vec2f(at) + 0.5) / vec2f(params.size) * 2.0 - 1.0;
+    return params.eye.xyz + far * (params.forward.xyz + part.x * params.right.xyz - part.y * params.up.xyz);
+}
+
+// The shorter way from a pixel to its neighbours on both sides, so that an edge does not bend the face.
+fn slope_at(at: vec2i, step: vec2i, p: vec3f) -> vec3f {
+    let last = vec2i(params.size) - 1;
+    let on = place_at(at + step, far_at(min(at + step, last))) - p;
+    let back = p - place_at(at - step, far_at(max(at - step, vec2i(0))));
+    return select(back, on, dot(on, on) < dot(back, back));
+}
+
+// Looks for corners in the depth of the picture. Sixteen neighbours look at sixteen sets of places.
+@compute @workgroup_size(8, 8)
+fn corner(@builtin(global_invocation_id) id: vec3u) {
+    if any(id.xy >= params.size) { return; }
+    let at = vec2i(id.xy);
+    let far = far_at(at);
+    let pixels = CORNER_REACH / far * f32(params.size.y) * 0.5 / length(params.up.xyz);
+    let share = smoothstep(2.0, 6.0, pixels);
+    var stopped = 0.0;
+    if share > 0.0 {
+        let p = place_at(at, far);
+        var n = normalize(cross(slope_at(at, vec2i(1, 0), p), slope_at(at, vec2i(0, 1), p)));
+        n = select(n, -n, dot(n, p - params.eye.xyz) > 0.0);
+        let own = (id.x % 4u) * 4u + (id.y % 4u);
+        let turn = f32(own) / 16.0 * 2.0 * PI;
+        let shift = (f32((own * 7u) % 16u) + 0.5) / 16.0;
+        let widest = min(pixels, CORNER_WIDEST * f32(params.size.y));
+        for (var i = 0u; i < CORNER_TAPS; i++) {
+            let r = (f32(i) + shift) / f32(CORNER_TAPS) * widest + 1.0;
+            let a = turn + f32(i) * 2.39996;
+            let spot = at + vec2i(round(r * vec2f(cos(a), sin(a))));
+            if any(spot < vec2i(0)) || any(spot >= vec2i(params.size)) { continue; }
+            let way = place_at(spot, far_at(spot)) - p;
+            let long = length(way);
+            let near = max(1.0 - long / CORNER_REACH, 0.0);
+            stopped += near * near * max(dot(way, n) / max(long, 0.001) - 0.08, 0.0);
+        }
+    }
+    cornering[id.y * params.size.x + id.x] = vec2f(share * stopped / f32(CORNER_TAPS), far);
+}
+
+// The mean of the sixteen sets, without those that lie on something nearer or farther.
+fn cornered(p: vec3f, pixel: vec2f) -> f32 {
+    if !EFFECTS || params.contact <= 0.0 { return 1.0; }
+    let far = dot(p - params.eye.xyz, params.forward.xyz);
+    let at = vec2i(pixel);
+    var stopped = 0.0;
+    var found = 0.0;
+    for (var i = 0; i < 16; i++) {
+        let near = clamp(at + vec2i(i % 4, i / 4) - 2, vec2i(0), vec2i(params.size) - 1);
+        let other = corners[u32(near.y) * params.size.x + u32(near.x)];
+        if abs(other.y - far) < 0.04 * far + 0.05 { stopped += other.x; found += 1.0; }
+    }
+    return 1.0 - min(params.contact * CORNER_POWER * stopped / max(found, 1.0), 0.9);
 }
 
 struct Lit { colour: vec3f, alpha: f32 }
@@ -401,14 +480,25 @@ fn painted(in: Seen, texture: vec4f) -> Lit {
     let dir = normalize(in.p - params.eye.xyz);
     let geometric = vec3f(s.nx, s.ny, s.nz);
     let n = select(geometric, -geometric, dot(geometric, dir) > 0.0);
-    let sun = sunny(in.p, n, in.at.xy);
-    let facing = dot(n, params.sun.xyz);
+    let bumpy = embossed(s, in.uv, n, in.p);
+    let sun = sunny(in.p, n, in.at.xy) * select(0.0, 1.0, dot(n, params.sun.xyz) > 0.0 || (s.flags & LEAF) != 0u);
+    let facing = dot(bumpy, params.sun.xyz);
     var direct_light = max(facing, 0.0) / PI;
     if s.gloss > 0.0 && facing > 0.0 {
-        direct_light += s.gloss * 0.35 * pow(max(dot(n, normalize(params.sun.xyz - dir)), 0.0), 24.0) * facing;
+        direct_light += s.gloss * 0.35 * pow(max(dot(bumpy, normalize(params.sun.xyz - dir)), 0.0), 24.0) * facing;
     }
     if (s.flags & LEAF) != 0u { direct_light += max(-facing, 0.0) * LEAF_THROUGH / PI; }
-    var c = albedo * (params.sun_color.rgb * direct_light * sun + ambient(in.p, n) + flashed(in.p, n, false));
+    let polish = polish_at(s, albedo, bumpy, dir);
+    let corner = cornered(in.p, in.at.xy);
+    var c = albedo * (params.sun_color.rgb * direct_light * sun + ambient(in.p, bumpy) * corner + flashed(in.p, bumpy, false));
+    if strength(polish.mirrors) > 0.004 {
+        let way = reflect(dir, bumpy);
+        var around = ambient(in.p, way) * corner;
+        let clear = smoothstep(0.45, 0.75, polish.even);
+        if clear > 0.0 && strength(polish.mirrors) > 0.02 { around = mix(around, mirrored(in.p, n, way), clear); }
+        c = c * (1.0 - polish.mirrors) + polish.mirrors * around
+            + params.sun_color.rgb * sun * glint(polish, bumpy, dir, params.sun.xyz);
+    }
     let wet = select(0.0, params.weather.x, (s.flags & (OPEN | LEAF)) == OPEN);
     if wet > 0.0 {
         // Where no puddle is, the grain of the ground breaks the picture in the film of water.
@@ -497,9 +587,42 @@ fn open_sky(in: Open) -> @location(0) vec4f {
     return vec4f(through_air(p, min(sky(dir, true), vec3f(24.0)), sunlit(p, in.at.xy)), 1.0);
 }
 
+// How many pixels a point blurs over, and how far ahead it is.
+struct Blurred { reach: f32, far: f32 }
+
+fn blur_at(at: vec2u) -> Blurred {
+    let far = far_at(vec2i(at));
+    let reach = params.lens * abs(1.0 / params.focus - 1.0 / far) * f32(params.size.y) * 0.5 / length(params.up.xyz);
+    return Blurred(min(reach, WIDEST * f32(params.size.y)), far);
+}
+
+// The widest blur as a share of the height of the picture, and how close the places it looks at are.
+const WIDEST = 0.018;
+const BLUR_STEP = 1.0;
+
+// What a lens makes of a pixel: things out of focus spill over it, but not over what is sharp before them.
 fn drawn_at(i: u32) -> vec3f {
     let size = textureDimensions(drawn);
-    return textureLoad(drawn, vec2u(i % size.x, i / size.x), 0).rgb;
+    let at = vec2u(i % size.x, i / size.x);
+    var sum = textureLoad(drawn, at, 0).rgb;
+    if params.lens <= 0.0 { return sum; }
+    let own = blur_at(at);
+    let widest = WIDEST * f32(size.y);
+    var total = 1.0;
+    var radius = BLUR_STEP;
+    var angle = 0.0;
+    while radius < widest {
+        let near = vec2f(at) + radius * vec2f(cos(angle), sin(angle)) + 0.5;
+        let place = vec2u(clamp(near, vec2f(0.0), vec2f(size) - 1.0));
+        let other = blur_at(place);
+        var reach = other.reach;
+        if other.far > own.far { reach = min(reach, own.reach * 2.0); }
+        sum += mix(sum / total, textureLoad(drawn, place, 0).rgb, smoothstep(radius - 0.5, radius + 0.5, reach));
+        total += 1.0;
+        angle += 2.39996;
+        radius += BLUR_STEP / radius;
+    }
+    return sum / total;
 }
 
 // Three halves to a pixel, one after another, two pixels at once.

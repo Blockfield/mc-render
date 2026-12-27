@@ -1,5 +1,8 @@
 enable wgpu_ray_query;
 
+// Without effects the card gets a program that has none of them.
+override EFFECTS: bool = true;
+
 struct Params {
     eye: vec4f,
     right: vec4f,
@@ -36,6 +39,16 @@ struct Params {
     // How much a lightning lights the sky now, and how much of the sky clouds cover.
     flash: f32,
     cover: f32,
+    // Radius of the opening of the lens, and how far ahead things are sharp.
+    lens: f32,
+    focus: f32,
+    // How strongly the texels of a face stand out of it.
+    relief: f32,
+    // How much smooth faces mirror, how dark it is where things meet, and how strong shafts of light are.
+    shine: f32,
+    contact: f32,
+    shafts: f32,
+    pad: vec2f,
 }
 
 struct Surface {
@@ -193,6 +206,8 @@ fn spread_at(number: u32, choice: u32) -> vec2f {
 
 const EVEN_BOUNCES = 3u;
 const CHOICES = 2u;
+// Where on the lens a ray starts.
+const OPENING = 11u;
 
 // The same for the choices of one bounce; far bounces matter too little for it.
 fn draw(bounce: u32, choice: u32) -> vec2f {
@@ -522,16 +537,87 @@ fn hazy(dir: vec3f, scatters: f32, sunny: f32) -> vec3f {
     let g = 0.6;
     let phase = (1.0 - g * g) / (4.0 * PI * pow(1.0 + g * g - 2.0 * g * mu, 1.5));
     let light = mix(params.horizon.rgb, params.zenith.rgb, 0.4) + 0.6 * params.flash * FLASH
-        + params.sun_color.rgb * phase * sunny;
+        + params.sun_color.rgb * phase * sunny * (1.0 + SHAFT_POWER * params.shafts);
     return light * scatters;
 }
 
+struct Ray { start: vec3f, dir: vec3f }
+
 // A ray through a pixel, one of those that all samples share out evenly.
-fn through_pixel(id: vec2u, number: u32) -> vec3f {
+fn through_pixel(id: vec2u, number: u32) -> Ray {
     let u = spread_at(number, 0u);
     let jitter = 0.5 + PIXEL_BLUR * sqrt(-2.0 * log(1.0 - u.x)) * vec2f(cos(2.0 * PI * u.y), sin(2.0 * PI * u.y));
     let ndc = (vec2f(id) + jitter) / vec2f(params.size) * 2.0 - 1.0;
-    return normalize(params.forward.xyz + ndc.x * params.right.xyz - ndc.y * params.up.xyz);
+    let dir = params.forward.xyz + ndc.x * params.right.xyz - ndc.y * params.up.xyz;
+    if params.lens <= 0.0 { return Ray(params.eye.xyz, normalize(dir)); }
+    let on = spread_at(number, OPENING);
+    let shift = params.lens * sqrt(on.x) * (cos(2.0 * PI * on.y) * normalize(params.right.xyz)
+        + sin(2.0 * PI * on.y) * normalize(params.up.xyz));
+    return Ray(params.eye.xyz + shift, normalize(dir * params.focus - shift));
+}
+
+const DULL = WATER | GLASS | LEAF | PUFF | BALL;
+const RELIEF_DEEP = 1.6;
+
+// How large a pixel is on a face, in texels of a block.
+fn pixel_on(p: vec3f) -> f32 {
+    return distance(p, params.eye.xyz) * 32.0 * length(params.up.xyz) / f32(params.size.y);
+}
+
+fn height_at(image: Image, at: vec2f) -> f32 {
+    let last = vec2f(f32(image.width), f32(image.height)) - 1.0;
+    let low = floor(at);
+    let part = at - low;
+    var rows = vec2f(0.0);
+    for (var y = 0u; y < 2u; y++) {
+        var pair = vec2f(0.0);
+        for (var x = 0u; x < 2u; x++) {
+            let near = vec2u(clamp(low + vec2f(f32(x), f32(y)), vec2f(0.0), last));
+            pair[x] = dot(unpack4x8unorm(texels[image.offset + near.y * image.width + near.x]).rgb, vec3f(0.3, 0.6, 0.1));
+        }
+        rows[y] = mix(pair.x, pair.y, part.x);
+    }
+    return mix(rows.x, rows.y, part.y);
+}
+
+const METAL = 0.79;
+const SHAFT_POWER = 5.0;
+
+// How smooth a face is and how much of the light it mirrors, from straight before it to along it.
+struct Polish { even: f32, metal: bool, mirrors: vec3f }
+
+fn polish_at(s: Surface, albedo: vec3f, n: vec3f, dir: vec3f) -> Polish {
+    let own = f32((s.flags >> 8u) & 127u) / 127.0;
+    if !EFFECTS || params.shine <= 0.0 || own <= 0.0 || (s.flags & DULL) != 0u { return Polish(0.0, false, vec3f(0.0)); }
+    let metal = own >= METAL;
+    let straight = select(vec3f(0.04), max(albedo, vec3f(0.35)), metal);
+    let aside = pow(1.0 - clamp(-dot(dir, n), 0.0, 1.0), 5.0);
+    return Polish(own, metal, params.shine * (straight + (max(vec3f(own), straight) - straight) * aside) * min(own * 2.0, 1.0));
+}
+
+// The sun in a smooth face, as a share of its light.
+fn glint(polish: Polish, n: vec3f, dir: vec3f, to_sun: vec3f) -> vec3f {
+    let sharp = exp2(3.0 + 7.0 * polish.even);
+    return polish.mirrors * (sharp + 8.0) / (8.0 * PI) * pow(max(dot(n, normalize(to_sun - dir)), 0.0), sharp) * max(dot(n, to_sun), 0.0);
+}
+
+// The normal of a face whose brighter texels stand out; far away, where texels are too small to tell apart, it is flat.
+fn embossed(s: Surface, uv: vec2f, n: vec3f, p: vec3f) -> vec3f {
+    if !EFFECTS || params.relief <= 0.0 || (s.flags & DULL) != 0u { return n; }
+    // How large a pixel is on the face, in texels of a block.
+    let seen = distance(p, params.eye.xyz) * 32.0 * length(params.up.xyz) / f32(params.size.y);
+    let deep = params.relief * RELIEF_DEEP * (1.0 - smoothstep(0.3, 1.0, seen));
+    if deep <= 0.0 { return n; }
+    let image = images[s.texture];
+    let at = uv * vec2f(f32(image.width), f32(image.height)) - 0.5;
+    let slope = vec2f(height_at(image, at + vec2f(0.5, 0.0)) - height_at(image, at - vec2f(0.5, 0.0)),
+        height_at(image, at + vec2f(0.0, 0.5)) - height_at(image, at - vec2f(0.0, 0.5)));
+    let geometric = vec3f(s.nx, s.ny, s.nz);
+    let turn = f32((s.flags >> 16u) & 0x7fffu) / 32768.0 * 2.0 * PI;
+    let axes = basis(geometric);
+    let rows = axes[0] * cos(turn) + axes[1] * sin(turn);
+    let columns = cross(geometric, rows) * select(1.0, -1.0, (s.flags >> 31u) != 0u);
+    return normalize(n - deep * (rows * slope.x + columns * slope.y));
 }
 
 fn ripples(n: vec3f, p: vec3f) -> vec3f {
@@ -614,7 +700,7 @@ fn look(eye: vec3f, along: vec3f) -> Look {
             dir = reflect(dir, n);
             origin = p;
         } else {
-            return Look(through * max(albedo, vec3f(0.01)), n);
+            return Look(through * max(albedo, vec3f(0.01)), embossed(s, place_on(s, hit.bary), n, p));
         }
     }
     return Look(vec3f(0.0), vec3f(0.0));
@@ -651,8 +737,9 @@ fn main(@builtin(global_invocation_id) place: vec3u) {
             next += 1u;
             starts = false;
             bounce = 0u;
-            origin = params.eye.xyz;
-            dir = through_pixel(id, sample);
+            let ray = through_pixel(id, sample);
+            origin = ray.start;
+            dir = ray.dir;
             through = vec3f(1.0);
             light = vec3f(0.0);
             plain = vec3f(0.0);
@@ -712,6 +799,7 @@ fn main(@builtin(global_invocation_id) place: vec3u) {
                 dir = reflect(dir, n);
                 origin = p;
             } else {
+                var polish = Polish(0.0, false, vec3f(0.0));
                 if seen {
                     through *= albedo;
                 } else {
@@ -726,6 +814,10 @@ fn main(@builtin(global_invocation_id) place: vec3u) {
                         if bounce == 0u { plain += glow * clear; } else { light += albedo / first_albedo * glow; }
                     }
                     first_color = through * first_albedo;
+                    if !puff {
+                        n = embossed(s, place_on(s, hit.bary), n, p);
+                        polish = polish_at(s, albedo, n, dir);
+                    }
                     first_normal = n;
                     through = albedo / first_albedo;
                 }
@@ -746,7 +838,7 @@ fn main(@builtin(global_invocation_id) place: vec3u) {
                     if s.gloss > 0.0 {
                         c += s.gloss * 0.35 * pow(max(dot(n, normalize(to_sun - dir)), 0.0), 24.0) * facing;
                     }
-                    sun.light = through * params.sun_color.rgb * c;
+                    sun.light = through * params.sun_color.rgb * (c + glint(polish, n, dir, to_sun) / max(albedo, vec3f(0.01)));
                 } else if leaf {
                     sun.start = p - n * 0.0016;
                     sun.light = through * params.sun_color.rgb * -facing * LEAF_THROUGH / PI;
@@ -764,8 +856,13 @@ fn main(@builtin(global_invocation_id) place: vec3u) {
                         && lot(bounce, SHINES) < s.gloss * 0.25 + fresnel(-dot(dir, n), 0.04) * s.gloss;
                     let passes = !puff && !shines && leaf && lot(bounce, PASSES) < LEAF_THROUGH;
                     let u = draw(bounce, 1u);
+                    let mirrors = strength(polish.mirrors);
                     if puff {
                         dir = scattered(dir, u);
+                    } else if random() < mirrors {
+                        let rough = (1.0 - polish.even) * (1.0 - polish.even);
+                        through *= polish.mirrors / mirrors / max(albedo, vec3f(0.01));
+                        dir = normalize(reflect(dir, n) + cosine(n, u) * rough);
                     } else {
                         if passes { origin = p - n * 0.0016; }
                         let blur = cosine(select(n, -n, passes), u);
@@ -785,7 +882,8 @@ fn main(@builtin(global_invocation_id) place: vec3u) {
             sum.normal += vec4f(first_normal, select(0.0, 1.0, seen));
             sum.exact += vec4f(plain + lit * first_color, 1.0);
             for (var more = 1u; more <= params.looks; more++) {
-                let other = look(params.eye.xyz, through_pixel(id, params.samples * more + sample));
+                let ray = through_pixel(id, params.samples * more + sample);
+                let other = look(ray.start, ray.dir);
                 sum.albedo += vec4f(other.albedo, 0.0);
                 sum.normal += vec4f(other.normal, 0.0);
             }

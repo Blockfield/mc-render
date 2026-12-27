@@ -19,11 +19,107 @@ pub const BALL: u32 = 32;
 /// Looks up at the open sky, so that rain and snow reach it.
 pub const OPEN: u32 = 64;
 const TURN_SHIFT: u32 = 16;
+/// Where the polish of a face lies in its flags.
+const POLISH_SHIFT: u32 = 8;
+const POLISHES: f32 = 127.0;
+/// The polish from which on a face is of metal.
+pub(crate) const METAL: f32 = 0.8;
+/// Set where the texture of a face is a mirror picture.
+const MIRRORED: u32 = 1 << 31;
+/// Turns of a texture that are told apart.
+const TURNS: f32 = 32768.0;
+
+/// Flags of a face as smooth as `polish` says: 0 for wool or earth, 1 for a mirror. It matters only to
+/// the shine of [`crate::shot::Shaders`].
+pub(crate) fn polished(polish: f32) -> u32 {
+    ((polish.clamp(0.0, 1.0) * POLISHES) as u32) << POLISH_SHIFT
+}
+
+/// How smooth a block is, by its name.
+pub(crate) fn polish_of(block: &str) -> f32 {
+    let name = block.split_once(':').map_or(block, |(_, name)| name);
+    let any = |words: &[&str]| words.iter().any(|word| name.contains(word));
+    if any(&[
+        "wool", "carpet", "dirt", "grass", "gravel", "powder", "hay", "sandbag", "mud", "moss",
+        "leaves",
+    ]) {
+        0.0
+    } else if any(&[
+        "iron",
+        "netherite",
+        "anvil",
+        "chain",
+        "rail",
+        "copper",
+        "gold",
+        "hopper",
+        "cauldron",
+        "steel",
+    ]) {
+        METAL
+    } else if any(&["ice", "glazed", "obsidian"]) {
+        0.7
+    } else if any(&["polished", "smooth", "quartz", "tile"]) {
+        0.6
+    } else if any(&["concrete", "coal_block", "terracotta"]) {
+        0.4
+    } else if any(&[
+        "planks",
+        "door",
+        "log",
+        "wood",
+        "chest",
+        "barrel",
+        "bookshelf",
+    ]) {
+        0.3
+    } else {
+        0.2
+    }
+}
 
 /// Flags of a ball turned by `radians` around the line of sight.
 pub fn ball(radians: f64) -> u32 {
     let part = (radians / std::f64::consts::TAU).rem_euclid(1.0);
     PUFF | BALL | (((part * 65536.0) as u32 & 0xffff) << TURN_SHIFT)
+}
+
+pub(crate) fn cross(a: Point, b: Point) -> Point {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+pub(crate) fn dot(a: Point, b: Point) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// Which way the texture of a face runs, for the upper half of its flags: the turn of its rows from
+/// the first axis that the shader makes of the normal, and whether it is mirrored.
+fn grain(corners: &[Point; 3], uvs: &[[f32; 2]; 3], n: Point) -> u32 {
+    let [a, b]: [Point; 2] = [1, 2].map(|i| std::array::from_fn(|k| corners[i][k] - corners[0][k]));
+    let [da, db] = [1, 2].map(|i| [0, 1].map(|k| uvs[i][k] - uvs[0][k]));
+    let area = da[0] * db[1] - da[1] * db[0];
+    let along = |axis: usize| -> Point {
+        std::array::from_fn(|k| (a[k] * db[axis] - b[k] * da[axis]) * area.signum())
+    };
+    let (rows, columns) = (along(1), along(0).map(|v| -v));
+    let sign = if n[2] >= 0.0 { 1.0 } else { -1.0 };
+    let part = -1.0 / (sign + n[2]);
+    let across = [
+        1.0 + sign * n[0] * n[0] * part,
+        sign * n[0] * n[1] * part,
+        -sign * n[0],
+    ];
+    let turn = dot(rows, cross(n, across)).atan2(dot(rows, across)) / std::f32::consts::TAU;
+    let mirrored = if dot(cross(n, rows), columns) < 0.0 {
+        MIRRORED
+    } else {
+        0
+    };
+    mirrored | (((turn.rem_euclid(1.0) * TURNS) as u32 % TURNS as u32) << TURN_SHIFT)
 }
 
 /// Holes and overlays lie this far in front of the face they share a plane with.
@@ -136,6 +232,17 @@ impl Mesh {
             center: moved(lamp.center),
             ..*lamp
         }));
+    }
+
+    /// Tells every face which way its texture runs, which only the relief of [`crate::shot::Shaders`] needs.
+    pub(crate) fn grained(&mut self) {
+        for part in [&mut self.solid, &mut self.pierced] {
+            for (corners, surface) in part.corners.iter().zip(&mut part.surfaces) {
+                if surface.flags & PUFF == 0 {
+                    surface.flags |= grain(corners, &surface.uv, surface.normal);
+                }
+            }
+        }
     }
 
     /// Gives every texture the number that `ids` lists for its old one.
@@ -334,6 +441,39 @@ mod tests {
         assert_eq!(face(0.0, 1.0), [2, 0]);
         assert_eq!(face(0.0, 2.0), [0, 2]);
         assert_eq!(face(1.0, 3.0), [0, 0]);
+    }
+
+    #[test]
+    fn a_face_knows_which_way_its_texture_runs() {
+        let flags = |uvs: [[f32; 2]; 4]| {
+            let mut mesh = Mesh::default();
+            let up = [0.0, 1.0, 0.0];
+            mesh.polygon(&SQUARE, &uvs, up, (0, &image(255)), Finish::default());
+            mesh.grained();
+            mesh.solid
+                .surfaces
+                .iter()
+                .map(|s| s.flags)
+                .collect::<Vec<_>>()
+        };
+        let straight = flags([[0., 0.], [1., 0.], [1., 1.], [0., 1.]]);
+        let turned = flags([[0., 1.], [0., 0.], [1., 0.], [1., 1.]]);
+        let mirrored = flags([[1., 0.], [0., 0.], [0., 1.], [1., 1.]]);
+        assert!([&straight, &turned, &mirrored].iter().all(|f| f[0] == f[1]));
+        let turn = |flags: &[u32]| (flags[0] & !MIRRORED) >> TURN_SHIFT;
+        let quarter = (turn(&turned) + TURNS as u32 - turn(&straight)) % TURNS as u32;
+        assert!(
+            [8192, 24576].iter().any(|q| quarter.abs_diff(*q) <= 1),
+            "{quarter}"
+        );
+        assert_ne!(straight[0] & MIRRORED, mirrored[0] & MIRRORED);
+    }
+
+    #[test]
+    fn iron_is_metal_and_earth_is_dull() {
+        let polish = ["minecraft:iron_block", "minecraft:coarse_dirt", "stone"].map(polish_of);
+        assert_eq!(polish, [METAL, 0.0, 0.2]);
+        assert!(polished(1.0) < 1 << TURN_SHIFT && polished(0.0) == 0);
     }
 
     #[test]
