@@ -706,6 +706,14 @@ pub(crate) struct Cast {
 
 #[cfg(feature = "gpu")]
 impl HeldModel {
+    /// How much a gun is scaled wherever it is, in the hands or on its own.
+    pub(crate) fn size(&self) -> Affine3x4 {
+        match self {
+            Self::Gun(_, scale) => Affine3x4::scale(*scale, *scale, *scale),
+            Self::Item(_) => Affine3x4::IDENTITY,
+        }
+    }
+
     /// The models of a list, those that are the same loaded once.
     pub(crate) fn load_all<'a>(
         list: impl Iterator<Item = &'a Held>,
