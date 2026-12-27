@@ -909,7 +909,9 @@ mod tests {
         let painted = gpu.paint(&painter, &still, &scenery, &moment, &view);
         let painted: Vec<u16> = gpu.receive(gpu.send(&painted)).unwrap();
         let painted: Vec<_> = painted
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .map(|c| [c[0], c[1], c[2]].map(whole))
             .collect();
         let quality = Quality {
