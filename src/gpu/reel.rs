@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
 
+use super::baked::Baked;
 use super::denoise::Place;
+use super::raster::{Painter, Scenery};
 use super::{Denoiser, Finisher, Gpu, Light, Moment, Quality, Raised, Still, Traced, View};
 use crate::ground::Ground;
 use crate::shot::{Shot, Stage};
@@ -43,6 +45,8 @@ pub struct Reel {
     pub assets: Option<PathBuf>,
     /// World to read while the first shot is on its way.
     pub world: Option<PathBuf>,
+    /// Folder that keeps baked light for the next runs.
+    pub light: Option<PathBuf>,
     pub quality: Quality,
 }
 
@@ -52,6 +56,8 @@ struct Scene {
     shot: Shot,
     stage: Stage,
     still: Still,
+    /// Baked light and shadows, when frames are drawn without rays.
+    scenery: Option<Scenery>,
     since: Instant,
 }
 
@@ -126,6 +132,8 @@ enum Noisy {
 enum Clean {
     Halves(Vec<[u16; 3]>),
     Placed(Slot),
+    /// Drawn without rays, so there was nothing to clean.
+    Painted(wgpu::Buffer),
 }
 
 /// The finished picture on its way, with the place that the card may still read it from.
@@ -196,7 +204,8 @@ impl Spent {
 impl Reel {
     /// Draws all clips. Says `got <shot>` when a clip is read, `broken <shot>` when it has to be
     /// sent again, and `clip <shot> <frames> <seconds> s <size> bytes` when its video is whole.
-    pub fn draw(&self, gpu: &Gpu, denoiser: Denoiser) -> Result<(), String> {
+    /// Without a denoiser frames are drawn without rays.
+    pub fn draw(&self, gpu: &Gpu, denoiser: Option<Denoiser>) -> Result<(), String> {
         std::fs::create_dir_all(&self.out)
             .map_err(|e| format!("create {}: {e}", self.out.display()))?;
         let spent = Spent::default();
@@ -210,25 +219,37 @@ impl Reel {
                 }
             }
         };
-        let denoiser = Mutex::new(denoiser);
-        let (spent, stop, watch, denoiser) = (&spent, &stop, &watch, &denoiser);
+        let painter = denoiser.is_none().then(|| Painter::new(gpu));
+        let denoiser = denoiser.map(Mutex::new);
+        let (spent, stop, watch) = (&spent, &stop, &watch);
+        let (painter, denoiser) = (painter.as_ref(), denoiser.as_ref());
         let start = Instant::now();
         let (send_scene, scenes) = sync_channel(0);
         let (send_jobs, jobs): (Vec<_>, Vec<_>) = (0..POSERS).map(|_| sync_channel(1)).unzip();
-        let (send_raised, raised): (Vec<_>, Vec<_>) = (0..POSERS).map(|_| sync_channel(1)).unzip();
-        let (send_traced, traced) = sync_channel(WAITING);
         let (send_clean, clean) = sync_channel(1);
         let (send_pictures, pictures) = sync_channel(WAITING);
         let frames = std::thread::scope(|scope| {
-            scope.spawn(move || watch(self.load(gpu, spent, stop, &send_scene)));
+            scope.spawn(move || watch(self.load(gpu, painter, spent, stop, &send_scene)));
             scope.spawn(move || deal(&scenes, &send_jobs));
-            for (jobs, send) in jobs.into_iter().zip(send_raised) {
-                scope.spawn(move || watch(pose(gpu, spent, self.quality, &jobs, &send)));
+            if let Some(denoiser) = denoiser {
+                let (send_raised, raised): (Vec<_>, Vec<_>) =
+                    (0..POSERS).map(|_| sync_channel(1)).unzip();
+                let (send_traced, traced) = sync_channel(WAITING);
+                for (jobs, send) in jobs.into_iter().zip(send_raised) {
+                    scope.spawn(move || watch(pose(gpu, spent, self.quality, &jobs, &send)));
+                }
+                scope.spawn(move || {
+                    watch(trace(gpu, spent, denoiser, &raised, &send_traced));
+                });
+                scope.spawn(move || watch(cleaned(gpu, spent, denoiser, &traced, &send_clean)));
+            } else if let Some(painter) = painter {
+                let (send_painted, painted): (Vec<_>, Vec<_>) =
+                    (0..POSERS).map(|_| sync_channel(1)).unzip();
+                for (jobs, send) in jobs.into_iter().zip(send_painted) {
+                    scope.spawn(move || watch(paint(gpu, painter, spent, &jobs, &send)));
+                }
+                scope.spawn(move || gathered(&painted, &send_clean));
             }
-            scope.spawn(move || {
-                watch(trace(gpu, spent, denoiser, &raised, &send_traced));
-            });
-            scope.spawn(move || watch(cleaned(gpu, spent, denoiser, &traced, &send_clean)));
             scope.spawn(move || watch(self.finish(gpu, spent, &clean, &send_pictures)));
             let mut frames = 0;
             let mut encoder: Option<Encoder> = None;
@@ -265,6 +286,7 @@ impl Reel {
     fn load(
         &self,
         gpu: &Gpu,
+        painter: Option<&Painter>,
         spent: &Spent,
         stop: &AtomicBool,
         send: &SyncSender<Arc<Scene>>,
@@ -274,6 +296,7 @@ impl Reel {
         if let Some(world) = &self.world {
             ground.visit(world)?;
         }
+        let mut baked = Baked::new(self.light.clone())?;
         let mut left = self.shots.clone();
         let mut waited = Instant::now();
         while !left.is_empty() && !stop.load(Relaxed) {
@@ -295,12 +318,28 @@ impl Reel {
                 let mut stage = Stage::on(&mut ground, &shot, assets)?;
                 let images = &stage.images.list;
                 let still = gpu.keep(&stage.terrain, &stage.clouds, &stage.lying, images);
+                let scenery = painter
+                    .map(|painter| {
+                        let first = moments(&shot, &stage, 0);
+                        let first = first.first().ok_or("a shot without moments")?;
+                        let view = View {
+                            origin: stage.origin,
+                            light: shot.light,
+                            frame: 0,
+                        };
+                        let terrain = &stage.terrain;
+                        let setting = baked.setting(&shot, assets)?;
+                        let light = (&mut baked, &setting);
+                        gpu.scenery(painter, &still, terrain, &view, first, light)
+                    })
+                    .transpose()?;
                 (stage.terrain, stage.clouds) = Default::default();
                 Ok::<Scene, String>(Scene {
                     name,
                     shot,
                     stage,
                     still,
+                    scenery,
                     since: Instant::now(),
                 })
             })?;
@@ -309,7 +348,7 @@ impl Reel {
             }
             waited = Instant::now();
         }
-        Ok(())
+        baked.tidy()
     }
 
     fn size_of(&self, shot: &Shot) -> [u32; 2] {
@@ -344,6 +383,10 @@ impl Reel {
                 Clean::Placed(slot) => Picture {
                     planes: finisher.finish(gpu, Light::Placed(&slot.place().clean), stops),
                     slot: Some(slot),
+                },
+                Clean::Painted(light) => Picture {
+                    planes: finisher.finish(gpu, Light::Placed(&light), stops),
+                    slot: None,
                 },
             });
             if send.send((job, picture)).is_err() {
@@ -453,6 +496,44 @@ fn pose(
         }
     }
     Ok(())
+}
+
+/// Poses frames and draws them without rays.
+fn paint(
+    gpu: &Gpu,
+    painter: &Painter,
+    spent: &Spent,
+    jobs: &Receiver<Job>,
+    send: &SyncSender<(Job, Clean)>,
+) -> Result<(), String> {
+    for job in jobs {
+        let scene = &*job.scene;
+        let scenery = scene.scenery.as_ref().ok_or("a scene without light")?;
+        let moments = spent.on(Work::Pose, || moments(&scene.shot, &scene.stage, job.frame));
+        let moment = moments.first().ok_or("a frame without moments")?;
+        let view = View {
+            origin: scene.stage.origin,
+            light: scene.shot.light,
+            frame: job.frame as u32,
+        };
+        let light = spent.on(Work::Raise, || {
+            gpu.paint(painter, &scene.still, scenery, moment, &view)
+        });
+        if send.send((job, Clean::Painted(light))).is_err() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Puts frames of several painters back in order.
+fn gathered(painters: &[Receiver<(Job, Clean)>], send: &SyncSender<(Job, Clean)>) {
+    for painter in painters.iter().cycle() {
+        let Ok(frame) = painter.recv() else { break };
+        if send.send(frame).is_err() {
+            break;
+        }
+    }
 }
 
 /// Everything that moves in a frame, moment by moment.

@@ -1,7 +1,9 @@
 //! Traces light through a [`Stage`](crate::shot::Stage) on a video card with ray queries.
+mod baked;
 mod denoise;
 mod develop;
 mod finish;
+mod raster;
 mod reel;
 mod shared;
 
@@ -181,6 +183,8 @@ pub struct Gpu {
 pub struct Still {
     terrain: Built,
     clouds: Built,
+    /// The same two as triangles to draw.
+    drawn: [Corners; 2],
     lamps: Vec<[f32; 8]>,
     surfaces: wgpu::Buffer,
     /// Numbers of the first surfaces of the clouds, of what lies still and of a frame.
@@ -290,7 +294,8 @@ impl Gpu {
                     .iter()
                     .map(|piece| bytemuck::cast_slice(&piece.corners))
                     .collect();
-                self.filled("corners", wgpu::BufferUsages::BLAS_INPUT, &parts)
+                let usage = wgpu::BufferUsages::BLAS_INPUT | wgpu::BufferUsages::VERTEX;
+                self.filled("corners", usage, &parts)
             }),
             counts: pieces.each_ref().map(|part| count(part)),
         }
@@ -360,10 +365,7 @@ impl Gpu {
         images: &[Arc<TexImage>],
     ) -> Still {
         let nothing = nothing();
-        let raise = |pieces: &Pieces| {
-            let corners = self.corners(pieces);
-            self.build(&corners, corners.counts)
-        };
+        let raise = |corners: &Corners| self.build(corners, corners.counts);
         let ground = pieces(std::slice::from_ref(terrain), &nothing);
         let sky = pieces(std::slice::from_ref(clouds), &nothing);
         let still = [
@@ -379,9 +381,11 @@ impl Gpu {
             surfaces.extend(part.iter().flatten().map(|piece| as_bytes(piece)));
         }
         let (table, texels) = pack(images);
+        let [ground, sky] = [&ground, &sky].map(|part| self.corners(part));
         Still {
             terrain: raise(&ground),
             clouds: raise(&sky),
+            drawn: [ground, sky],
             lamps: lamps(std::slice::from_ref(terrain)),
             surfaces: self.filled("surfaces", wgpu::BufferUsages::STORAGE, &surfaces),
             after,

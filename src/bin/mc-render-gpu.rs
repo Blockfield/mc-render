@@ -27,6 +27,10 @@ Usage: mc-render-gpu --shot <shot.json> --out <out.png|webp> [--assets <render-a
                      a video of each shot as soon as its file is there, .json or packed .zst;
                      the encoder is started as `<program> <name> <width> <height> <frames> <file>`
                      and reads frames of NV12; the world is read while the first shot is on its way
+       mc-render-gpu --queue ... --raster [--light <folder>]
+                     the same many times faster: triangles are drawn without rays, which only
+                     bake the light that stands still; needs no denoiser; the folder keeps
+                     that light for the next runs, up to 1 GiB
        mc-render-gpu --shot <shot.json> --barrels
                      where the gun of every actor ends and points, as JSON
        mc-render-gpu --check    is there a video card that can trace rays
@@ -52,6 +56,8 @@ struct Options {
     video: Option<[u32; 2]>,
     world: Option<PathBuf>,
     draft: bool,
+    raster: bool,
+    light: Option<PathBuf>,
     check: bool,
     barrels: bool,
 }
@@ -118,6 +124,8 @@ fn parse(args: &[String]) -> Result<Options, String> {
             }
             "--world" => options.world = Some(value()?.into()),
             "--draft" => options.draft = true,
+            "--light" => options.light = Some(value()?.into()),
+            "--raster" => options.raster = true,
             "--check" => options.check = true,
             "--barrels" => options.barrels = true,
             other => return Err(format!("unknown flag {other:?}\n{USAGE}")),
@@ -296,9 +304,18 @@ fn queue(out: &Path, options: &Options) -> Result<(), String> {
         size: options.video,
         assets: options.assets.clone(),
         world: options.world.clone(),
+        light: options.light.clone(),
         quality: options.quality(),
     };
-    let denoiser = options.open_denoiser()?.ok_or("--queue needs --denoiser")?;
+    let denoiser = if options.raster {
+        None
+    } else {
+        Some(
+            options
+                .open_denoiser()?
+                .ok_or("--queue needs --denoiser or --raster")?,
+        )
+    };
     let gpu = Gpu::open()?;
     eprintln!(
         "{} open in {:.2} s",
