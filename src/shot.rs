@@ -535,6 +535,7 @@ mod tests {
                 images,
                 lying: Lying::default(),
                 standing: Vec::new(),
+                air: Air::default(),
                 cast: Cast::load(&[], None).unwrap(),
                 props,
                 effect_images: Vec::new(),
