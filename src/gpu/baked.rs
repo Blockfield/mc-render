@@ -8,6 +8,7 @@ use rustc_hash::FxHashMap;
 
 use super::raster::{BRICK, LATTICES, PROBE, middle};
 use crate::shot::Shot;
+use crate::weather::Weather;
 
 /// Bytes of one brick.
 pub const SIZE: usize = PROBE as usize * (BRICK[0] * BRICK[1] * BRICK[2]) as usize;
@@ -88,6 +89,14 @@ impl Baked {
         let mut all = DefaultHasher::new();
         (world, env!("CARGO_PKG_VERSION"), shot.radius.to_bits()).hash(&mut all);
         shot.light.sun.map(f64::to_bits).hash(&mut all);
+        let Weather {
+            clouds,
+            wet,
+            white,
+            dark,
+            ..
+        } = shot.weather;
+        [clouds, wet, white, dark].map(f32::to_bits).hash(&mut all);
         if let Some(file) = assets.and_then(|path| path.metadata().ok()) {
             (file.len(), file.modified().ok()).hash(&mut all);
         }

@@ -320,13 +320,10 @@ impl Reel {
                 let still = gpu.keep(&stage.terrain, &stage.clouds, &stage.lying, images);
                 let scenery = painter
                     .map(|painter| {
-                        let first = moments(&shot, &stage, 0);
-                        let first = first.first().ok_or("a shot without moments")?;
-                        let view = View {
-                            origin: stage.origin,
-                            light: shot.light,
-                            frame: 0,
-                        };
+                        let mut first = moments(&shot, &stage, 0);
+                        let first = first.first_mut().ok_or("a shot without moments")?;
+                        first.moving = vec![stage.resting()];
+                        let view = View::of(&shot, stage.origin, 0);
                         let terrain = &stage.terrain;
                         let setting = baked.setting(&shot, assets)?;
                         let light = (&mut baked, &setting);
@@ -485,11 +482,7 @@ fn pose(
             shot, stage, still, ..
         } = &*job.scene;
         let moments = spent.on(Work::Pose, || moments(shot, stage, job.frame));
-        let view = View {
-            origin: stage.origin,
-            light: shot.light,
-            frame: job.frame as u32,
-        };
+        let view = View::of(shot, stage.origin, job.frame);
         let raised = spent.on(Work::Raise, || gpu.raise(still, &moments, view, quality))?;
         if send.send((job, raised)).is_err() {
             break;
@@ -511,14 +504,10 @@ fn paint(
         let scenery = scene.scenery.as_ref().ok_or("a scene without light")?;
         let moments = spent.on(Work::Pose, || moments(&scene.shot, &scene.stage, job.frame));
         let moment = moments.first().ok_or("a frame without moments")?;
-        let view = View {
-            origin: scene.stage.origin,
-            light: scene.shot.light,
-            frame: job.frame as u32,
-        };
+        let view = View::of(&scene.shot, scene.stage.origin, job.frame);
         let light = spent.on(Work::Raise, || {
             gpu.paint(painter, &scene.still, scenery, moment, &view)
-        });
+        })?;
         if send.send((job, Clean::Painted(light))).is_err() {
             break;
         }

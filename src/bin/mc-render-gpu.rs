@@ -241,11 +241,8 @@ fn draw(shot: &Path, out: &Path, options: &Options) -> Result<(), String> {
     std::thread::scope(|scope| {
         scope.spawn(move || {
             for (frame, file) in frames {
-                let view = View {
-                    origin: stage.origin,
-                    light: shot.light,
-                    frame: (frame as u32).wrapping_add(options.seed << SEED_SHIFT),
-                };
+                let mut view = View::of(shot, stage.origin, frame);
+                view.frame = view.frame.wrapping_add(options.seed << SEED_SHIFT);
                 let moments = moments(shot, stage, frame);
                 if send_posed.send((file, moments, view)).is_err() {
                     break;

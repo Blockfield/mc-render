@@ -4,8 +4,8 @@ use bytemuck::{Pod, Zeroable};
 
 use super::baked::{Baked, Brick, SIZE, Setting};
 use super::{
-    Corners, Gpu, Moment, Params, SEEN, SHADES, Still, View, World, lamps, nothing, params, pieces,
-    some,
+    Corners, Gpu, Moment, Params, SEEN, SHADES, Still, View, World, as_bytes, lamps, nothing,
+    params, pieces, some,
 };
 use crate::mesh::{GLASS, Mesh, PUFF, Point, Triangles, WATER};
 use crate::shot::Shot;
@@ -88,6 +88,8 @@ pub struct Painter {
     /// Triangles without holes and with them, near and far.
     shades: [[wgpu::RenderPipeline; 2]; 2],
     shades_layout: wgpu::BindGroupLayout,
+    /// Finds what is in front, so that only that is lit.
+    front: wgpu::RenderPipeline,
     solid: wgpu::RenderPipeline,
     pierced: wgpu::RenderPipeline,
     blended: wgpu::RenderPipeline,
@@ -183,6 +185,15 @@ impl Painter {
             uniform(12),
         ];
         let mut all = common.to_vec();
+        all.push(storage(6, wgpu::ShaderStages::FRAGMENT));
+        all.push(wgpu::BindGroupLayoutEntry {
+            binding: 1,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::AccelerationStructure {
+                vertex_return: false,
+            },
+            count: None,
+        });
         all.extend([
             storage(5, both),
             storage(11, both),
@@ -272,7 +283,14 @@ impl Painter {
             })
         });
         Self {
-            solid: pipeline(usual),
+            front: pipeline(Way {
+                fragment: None,
+                ..usual
+            }),
+            solid: pipeline(Way {
+                writes: false,
+                ..usual
+            }),
             pierced: pipeline(Way {
                 fragment: Some("pierced"),
                 covers: true,
@@ -384,9 +402,9 @@ fn laid_out(centre: [f64; 3], origin: [f64; 3]) -> ([Lattice; 2], Vec<Brick>) {
     (lattices, bricks)
 }
 
-/// Probes stand in the middle of the first block of their step.
+/// Probes stand in the middle of the first block of their step, a little higher than the top of a slab.
 fn first_probe(corner: [i64; 3], origin: [f64; 3]) -> Point {
-    std::array::from_fn(|i| (corner[i] as f64 + 0.5 - origin[i]) as f32)
+    std::array::from_fn(|i| (corner[i] as f64 + [0.5, 0.53, 0.5][i] - origin[i]) as f32)
 }
 
 impl Brick {
@@ -437,7 +455,8 @@ impl Gpu {
         texture.create_view(&Default::default())
     }
 
-    /// Gathers what all frames of a clip share. Light is baked only where `baked` has none.
+    /// Gathers what all frames of a clip share. `first` has only what moves in place, which takes part
+    /// in the light. Light is baked only where `baked` has none.
     pub fn scenery(
         &self,
         painter: &Painter,
@@ -448,7 +467,7 @@ impl Gpu {
         (baked, setting): (&mut Baked, &Setting),
     ) -> Result<Scenery, String> {
         let middle: Point = std::array::from_fn(|i| (setting.middle[i] - view.origin[i]) as f32);
-        let mut params = params(first.camera, view.origin, view.light);
+        let mut params = params(first.camera, view);
         let sun = [params.sun[0], params.sun[1], params.sun[2]];
         let (lattices, bricks) = laid_out(setting.middle, view.origin);
         let painting = Painting {
@@ -525,22 +544,21 @@ impl Gpu {
         places: &[Place],
         probes: &wgpu::Buffer,
     ) -> Result<(), String> {
-        let [clouds, lying, moving] = still.after;
         let mut world = World::new(&self.device);
         world.put(&still.terrain, SHADES | SEEN);
         world.put(&still.clouds, SEEN);
         world.put(&self.lying(still, first.lying)?, SHADES | SEEN);
+        let none = nothing();
+        let bodies = pieces(&first.moving, &none);
+        let corners = self.corners(&bodies);
+        world.put(&self.build(&corners, corners.counts), SHADES | SEEN);
         let mut encoder = self.device.create_command_encoder(&Default::default());
         encoder.build_acceleration_structures([], [&world.tlas]);
         self.queue.submit([encoder.finish()]);
-        let bases: Vec<u32> = [0, clouds, lying, moving, moving]
-            .into_iter()
-            .zip(world.solid.iter().chain([&0, &0]))
-            .flat_map(|(first, solid)| [first, first + solid])
-            .collect();
-        let bases = self.storage("bases", bytemuck::cast_slice(&bases));
+        let bases = self.bases(still, &world);
         let lamps = self.storage("lamps", bytemuck::cast_slice(&still.lamps));
-        let none = self.storage("none", &[]);
+        let surfaces: Vec<&[u8]> = bodies.iter().flatten().map(|part| as_bytes(part)).collect();
+        let surfaces = self.filled("moving", wgpu::BufferUsages::STORAGE, &surfaces);
         let params = self.uniform(&params);
         let groups = BRICK.iter().product::<u32>() / 64;
         for some in places.chunks(BRICKS_AT_ONCE) {
@@ -560,7 +578,7 @@ impl Gpu {
                 (4, still.texels.as_entire_binding()),
                 (5, lamps.as_entire_binding()),
                 (6, bases.as_entire_binding()),
-                (8, none.as_entire_binding()),
+                (8, surfaces.as_entire_binding()),
                 (9, baking.as_entire_binding()),
                 (10, probes.as_entire_binding()),
             ];
@@ -576,6 +594,17 @@ impl Gpu {
             self.wait()?;
         }
         Ok(())
+    }
+
+    /// Numbers of the first surfaces of every part of a world, those without holes and those with them.
+    pub(super) fn bases(&self, still: &Still, world: &World) -> wgpu::Buffer {
+        let [clouds, lying, moving] = still.after;
+        let bases: Vec<u32> = [0, clouds, lying, moving, moving]
+            .into_iter()
+            .zip(&world.solid)
+            .flat_map(|(first, solid)| [first, first + solid])
+            .collect();
+        self.storage("bases", bytemuck::cast_slice(&bases))
     }
 
     fn bound<const N: usize>(
@@ -620,13 +649,14 @@ impl Gpu {
         scenery: &Scenery,
         moment: &Moment,
         view: &View,
-    ) -> wgpu::Buffer {
+    ) -> Result<wgpu::Buffer, String> {
         let (width, height) = (moment.camera.width, moment.camera.height);
         let none = nothing();
         let mut bodies = pieces(&moment.moving, &none);
         let shining = some(&moment.moving, |mesh| &mesh.shining);
+        let dull = bodies[1].iter().map(|part| part.corners.len() as u32).sum();
         bodies[1].extend(&shining);
-        let mut params = params(moment.camera, view.origin, view.light);
+        let mut params = params(moment.camera, view);
         let flashes = lamps(&moment.moving);
         params.flashes = flashes.len() as u32;
         params.lamps = params.flashes;
@@ -638,6 +668,14 @@ impl Gpu {
         let moving = self.filled("moving", wgpu::BufferUsages::STORAGE, &surfaces);
         let base = still.after[2];
         let corners = self.corners(&bodies);
+
+        let mut world = World::new(&self.device);
+        world.put(&still.terrain, SHADES | SEEN);
+        world.put(&still.clouds, SEEN);
+        world.put(&self.lying(still, moment.lying)?, SHADES | SEEN);
+        world.put(&self.build(&corners, corners.counts), SEEN);
+        world.put(&self.build(&corners, [corners.counts[0], dull]), SHADES);
+        let bases = self.bases(still, &world);
 
         let mut panes = scenery.panes.clone();
         panes.extend(see_through(bodies.iter().flatten(), base));
@@ -663,10 +701,12 @@ impl Gpu {
             &painter.layout,
             [
                 (0, uniform.as_entire_binding()),
+                (1, world.tlas.as_binding()),
                 (2, still.surfaces.as_entire_binding()),
                 (3, still.images.as_entire_binding()),
                 (4, still.texels.as_entire_binding()),
                 (5, flashes.as_entire_binding()),
+                (6, bases.as_entire_binding()),
                 (8, moving.as_entire_binding()),
                 (11, scenery.probes.as_entire_binding()),
                 (12, scenery.painting.as_entire_binding()),
@@ -701,6 +741,7 @@ impl Gpu {
 
         let lying = moment.lying.map(|n| n as u32 + 1);
         let mut encoder = self.device.create_command_encoder(&Default::default());
+        encoder.build_acceleration_structures([], [&world.tlas]);
         {
             let mut pass = shadow_pass(&mut encoder, &scenery.maps[2]);
             pass.set_bind_group(0, &shades, &[]);
@@ -719,6 +760,19 @@ impl Gpu {
                 still.after[1],
             );
         }
+        let [ground, clouds] = &still.drawn;
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                depth_stencil_attachment: Some(depth_of(&depth, wgpu::LoadOp::Clear(0.0))),
+                ..Default::default()
+            });
+            pass.set_bind_group(0, &group, &[]);
+            let front = [&painter.front];
+            draw(&mut pass, front, ground, ground.counts, 0);
+            draw(&mut pass, front, clouds, clouds.counts, still.after[0]);
+            draw(&mut pass, front, &still.lying, lying, still.after[1]);
+            draw(&mut pass, front, &corners, corners.counts, base);
+        }
         {
             let resolved = seen(&picture);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -731,12 +785,11 @@ impl Gpu {
                         store: wgpu::StoreOp::Discard,
                     },
                 })],
-                depth_stencil_attachment: Some(depth_of(&depth, 0.0)),
+                depth_stencil_attachment: Some(depth_of(&depth, wgpu::LoadOp::Load)),
                 ..Default::default()
             });
             pass.set_bind_group(0, &group, &[]);
             let ways = [&painter.solid, &painter.pierced];
-            let [ground, clouds] = &still.drawn;
             draw(&mut pass, ways, ground, ground.counts, 0);
             draw(&mut pass, ways, clouds, clouds.counts, still.after[0]);
             draw(&mut pass, ways, &still.lying, lying, still.after[1]);
@@ -772,7 +825,7 @@ impl Gpu {
             );
         }
         self.queue.submit([encoder.finish()]);
-        light
+        Ok(light)
     }
 }
 
@@ -795,11 +848,14 @@ pub fn middle(shot: &Shot) -> [f64; 3] {
     sum
 }
 
-fn depth_of(view: &wgpu::TextureView, far: f32) -> wgpu::RenderPassDepthStencilAttachment<'_> {
+fn depth_of(
+    view: &wgpu::TextureView,
+    load: wgpu::LoadOp<f32>,
+) -> wgpu::RenderPassDepthStencilAttachment<'_> {
     wgpu::RenderPassDepthStencilAttachment {
         view,
         depth_ops: Some(wgpu::Operations {
-            load: wgpu::LoadOp::Clear(far),
+            load,
             store: wgpu::StoreOp::Store,
         }),
         stencil_ops: None,
@@ -811,7 +867,7 @@ fn shadow_pass<'a>(
     map: &wgpu::TextureView,
 ) -> wgpu::RenderPass<'a> {
     encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-        depth_stencil_attachment: Some(depth_of(map, 1.0)),
+        depth_stencil_attachment: Some(depth_of(map, wgpu::LoadOp::Clear(1.0))),
         ..Default::default()
     })
 }
@@ -844,6 +900,7 @@ mod tests {
     use crate::mesh::Finish;
     use crate::renderer::Camera;
     use crate::shot::Light;
+    use crate::weather::Weather;
 
     const SIDE: u32 = 128;
 
@@ -947,6 +1004,9 @@ mod tests {
         let view = View {
             origin: [0.0; 3],
             light,
+            weather: Weather::default(),
+            second: 0.0,
+            flash: 0.0,
             frame: 0,
         };
         let painter = Painter::new(&gpu);
@@ -959,7 +1019,9 @@ mod tests {
         };
         scenery();
         let scenery = scenery();
-        let painted = gpu.paint(&painter, &still, &scenery, &moment, &view);
+        let painted = gpu
+            .paint(&painter, &still, &scenery, &moment, &view)
+            .unwrap();
         let painted: Vec<u16> = gpu.receive(gpu.send(&painted)).unwrap();
         let painted: Vec<_> = painted
             .as_chunks::<3>()

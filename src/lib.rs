@@ -29,6 +29,8 @@ pub mod sky;
 pub mod tacz;
 pub mod text;
 pub mod track_curves;
+#[cfg(feature = "gpu")]
+pub mod weather;
 pub mod webp;
 pub mod worker;
 pub mod world;

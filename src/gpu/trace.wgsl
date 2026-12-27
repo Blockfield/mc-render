@@ -8,8 +8,11 @@ struct Params {
     // Direction to the sun and the cosine of its angular radius.
     sun: vec4f,
     sun_color: vec4f,
+    // Colour of the sky above, and how much it rains.
     zenith: vec4f,
     horizon: vec4f,
+    // How wet and how white open ground is, and where the pattern of puddles starts.
+    weather: vec4f,
     size: vec2u,
     // The first sample of this pass, and one after the last.
     first: u32,
@@ -28,9 +31,11 @@ struct Params {
     looks: u32,
     samples: u32,
     end: u32,
-    pad_a: u32,
-    pad_b: u32,
-    pad_c: u32,
+    // The second of the clip.
+    second: f32,
+    // How much a lightning lights the sky now, and how much of the sky clouds cover.
+    flash: f32,
+    cover: f32,
 }
 
 struct Surface {
@@ -77,6 +82,7 @@ const WATER = 4u;
 const LEAF = 8u;
 const PUFF = 16u;
 const BALL = 32u;
+const OPEN = 64u;
 const PI = 3.14159265;
 const FAR = 2000.0;
 const LAMP_RADIUS = 0.35;
@@ -100,6 +106,14 @@ const DIM = 0.15;
 const SURE_BOUNCES = 1u;
 // The first of the numbers of `spread` for layers that rays from the eye go through.
 const LAYERS = 64u;
+// Colour of the sky in a lightning.
+const FLASH = vec3f(1.5, 1.75, 2.3);
+// How high over the ground soft clouds begin, how deep they are and how wide one is, in blocks, and their way a second.
+const CLOUDS_LOW = 130.0;
+const CLOUDS_DEEP = 60.0;
+const CLOUDS_WIDE = 150.0;
+const CLOUDS_DRIFT = vec2f(2.5, 1.1);
+const CLOUD_STEPS = 8u;
 
 var<private> state: u32;
 var<private> own: u32;
@@ -325,7 +339,65 @@ fn sky(dir: vec3f, disc: bool) -> vec3f {
     let warm = params.sun_color.rgb;
     c += warm * (0.012 * pow(mu, 8.0) + 0.05 * pow(mu, 96.0)) ;
     if disc && mu > params.sun.w { c += warm * 60.0; }
-    return c;
+    c += params.flash * FLASH * 0.2;
+    if params.cover <= 0.0 || dir.y <= 0.0 { return c; }
+    if disc { return clouded(dir, c); }
+    let lit = 0.6 * mix(params.horizon.rgb, params.zenith.rgb, 0.4) + 0.05 * warm + params.flash * FLASH;
+    return mix(c, lit, 0.8 * params.cover * smoothstep(0.0, 0.3, dir.y));
+}
+
+fn chance(cell: vec2f) -> f32 {
+    return f32(mixed(vec3u(vec2u(vec2i(cell) + 65536), 77u)) >> 8u) / 16777216.0;
+}
+
+fn patches(at: vec2f) -> f32 {
+    let cell = floor(at);
+    let part = at - cell;
+    let soft = part * part * (3.0 - 2.0 * part);
+    let near = mix(chance(cell), chance(cell + vec2f(1.0, 0.0)), soft.x);
+    let far = mix(chance(cell + vec2f(0.0, 1.0)), chance(cell + vec2f(1.0, 1.0)), soft.x);
+    return mix(near, far, soft.y);
+}
+
+fn billows(at: vec2f, octaves: u32) -> f32 {
+    var place = at;
+    var sum = 0.0;
+    var share = 0.5;
+    for (var i = 0u; i < octaves; i++) {
+        sum += share * patches(place);
+        place = mat2x2f(1.6, 1.2, -1.2, 1.6) * place + 19.7;
+        share *= 0.5;
+    }
+    return sum / (1.0 - share * 2.0);
+}
+
+// Soft clouds before the sky behind them: a few steps through a layer that the sun shines into.
+fn clouded(dir: vec3f, behind: vec3f) -> vec3f {
+    let low = CLOUDS_LOW / dir.y;
+    let start = (params.eye.xz + params.weather.zw + params.second * CLOUDS_DRIFT + dir.xz * low) / CLOUDS_WIDE;
+    let through = dir.xz / max(dir.y, 0.12) * CLOUDS_DEEP / CLOUDS_WIDE;
+    let edge = mix(0.74, 0.22, params.cover);
+    let mu = max(dot(dir, params.sun.xyz), 0.0);
+    let shade = mix(params.horizon.rgb, params.zenith.rgb, 0.45);
+    let sun = params.sun_color.rgb * (0.10 + 0.25 * pow(mu, 12.0));
+    var clear = 1.0;
+    var light = vec3f(0.0);
+    for (var i = 0u; i < CLOUD_STEPS; i++) {
+        let high = (f32(i) + 0.5) / f32(CLOUD_STEPS);
+        let at = start + through * high;
+        let thick = smoothstep(edge, edge + 0.28, billows(at, 5u) - 0.30 * abs(high - 0.3));
+        if thick <= 0.0 { continue; }
+        let toward = smoothstep(edge - 0.05, edge + 0.4, billows(at + params.sun.xz * 0.22, 3u));
+        let heavy = smoothstep(0.3, 0.72, billows(at * 0.6 + 7.0, 3u));
+        let c = shade * mix(0.42, 1.0, high) * mix(1.15, mix(0.62, 0.34, params.cover), heavy * thick) + sun * exp(-2.2 * toward * (1.2 - high))
+            + params.flash * FLASH * 0.5 * (1.5 - high) * mix(1.2, 0.2, heavy);
+        let stops = 1.0 - exp(-1.1 * thick);
+        light += clear * stops * c;
+        clear *= 1.0 - stops;
+        if clear < 0.03 { break; }
+    }
+    let near = exp(-low / 2600.0) * smoothstep(0.0, 0.06, dir.y);
+    return mix(behind, light + behind * clear, near);
 }
 
 // How much of the light from `dir` a surface takes; a cloud takes it from everywhere.
@@ -449,7 +521,8 @@ fn hazy(dir: vec3f, scatters: f32, sunny: f32) -> vec3f {
     let mu = dot(dir, params.sun.xyz);
     let g = 0.6;
     let phase = (1.0 - g * g) / (4.0 * PI * pow(1.0 + g * g - 2.0 * g * mu, 1.5));
-    let light = mix(params.horizon.rgb, params.zenith.rgb, 0.4) + params.sun_color.rgb * phase * sunny;
+    let light = mix(params.horizon.rgb, params.zenith.rgb, 0.4) + 0.6 * params.flash * FLASH
+        + params.sun_color.rgb * phase * sunny;
     return light * scatters;
 }
 
@@ -466,6 +539,47 @@ fn ripples(n: vec3f, p: vec3f) -> vec3f {
     return normalize(n + ripple * abs(n.y));
 }
 
+// What rain and snow make of a surface: its colour, how much of it is a puddle, and how polished it is.
+struct Ground { albedo: vec3f, puddle: f32, gloss: f32 }
+
+fn weathered(s: Surface, albedo: vec3f, p: vec3f) -> Ground {
+    let wet = params.weather.x;
+    let white = params.weather.y;
+    if (s.flags & OPEN) == 0u || wet + white <= 0.0 { return Ground(albedo, 0.0, s.gloss); }
+    let at = p.xz + params.weather.zw;
+    var puddle = 0.0;
+    if (s.flags & LEAF) == 0u {
+        let low = 0.75 * patches(at * 0.28) + 0.25 * patches(at * 1.3);
+        puddle = smoothstep(0.0, 0.05, low - 1.0 + 0.62 * wet);
+    }
+    let c = albedo * mix(1.0, 0.55, wet) * mix(1.0, 0.45, puddle);
+    let texel_at = floor(at * 16.0) / 16.0 + 0.03;
+    let bare = 0.65 * patches(texel_at * 0.8) + 0.35 * patches(texel_at * 5.0);
+    let covered = white > 0.0 && bare < white * 1.05;
+    if covered { return Ground(vec3f(0.80, 0.84, 0.90), 0.0, 0.0); }
+    return Ground(c, puddle, max(s.gloss, 0.45 * wet * (1.0 - puddle)));
+}
+
+// Rings of drops on a puddle.
+fn rings(n: vec3f, p: vec3f) -> vec3f {
+    if params.zenith.w <= 0.0 { return n; }
+    let at = (p.xz + params.weather.zw) * 2.2;
+    var tilt = vec2f(0.0);
+    for (var i = 0u; i < 2u; i++) {
+        let place = at + f32(i) * vec2f(17.3, 9.7);
+        let cell = floor(place);
+        let turn = params.second * 1.7 + chance(cell + 211.0);
+        let t = fract(turn);
+        let shift = floor(turn) * vec2f(3.0, 7.0);
+        let middle = 0.25 + 0.5 * vec2f(chance(cell + shift), chance(cell + shift + 91.0));
+        let to = place - cell - middle;
+        let d = max(length(to), 0.001);
+        let ring = sin((d - t * 0.5) * 50.0) * exp(-pow((d - t * 0.5) * 14.0, 2.0)) * (1.0 - t);
+        tilt += to / d * ring;
+    }
+    return normalize(n + 0.12 / (1.0 + 0.08 * distance(p, params.eye.xyz)) * min(2.0 * params.zenith.w, 1.0) * vec3f(tilt.x, 0.0, tilt.y));
+}
+
 struct Look { albedo: vec3f, normal: vec3f }
 
 // Colour and normal of what a pixel shows, found the way the first bounces of a path find them.
@@ -480,8 +594,9 @@ fn look(eye: vec3f, along: vec3f) -> Look {
         let geometric = vec3f(s.nx, s.ny, s.nz);
         var n = select(geometric, -geometric, dot(geometric, dir) > 0.0);
         if (s.flags & BALL) != 0u { n = ball_normal(s, on_ball(s, hit.bary)); }
-        let albedo = decode(texel(s, hit.bary).rgb) * vec3f(s.tr, s.tg, s.tb);
         let p = origin + dir * hit.t + n * 0.0008;
+        let ground = weathered(s, decode(texel(s, hit.bary).rgb) * vec3f(s.tr, s.tg, s.tb), p);
+        let albedo = ground.albedo;
         if (s.flags & WATER) != 0u {
             let wave = ripples(n, p);
             if random() < fresnel(-dot(dir, wave), 0.02) {
@@ -492,6 +607,9 @@ fn look(eye: vec3f, along: vec3f) -> Look {
                 through *= mix(vec3f(1.0), albedo, 0.75);
                 origin = p - n * 0.0016;
             }
+        } else if ground.puddle > 0.0 && random() < ground.puddle * fresnel(-dot(dir, n), 0.04) {
+            dir = reflect(dir, rings(n, p));
+            origin = p;
         } else if (s.flags & GLASS) != 0u && random() < fresnel(-dot(dir, n), 0.04) {
             dir = reflect(dir, n);
             origin = p;
@@ -562,7 +680,7 @@ fn main(@builtin(global_invocation_id) place: vec3u) {
             if seen { light += c; } else { plain += c * clear; }
             starts = true;
         } else {
-            let s = surface_at(hit.surface);
+            var s = surface_at(hit.surface);
             let geometric = vec3f(s.nx, s.ny, s.nz);
             let ball = (s.flags & BALL) != 0u;
             let puff = (s.flags & PUFF) != 0u;
@@ -571,8 +689,10 @@ fn main(@builtin(global_invocation_id) place: vec3u) {
             var n = select(geometric, -geometric, dot(geometric, dir) > 0.0);
             if ball { on = on_ball(s, hit.bary); n = ball_normal(s, on); }
             let px = texel(s, hit.bary);
-            let albedo = decode(px.rgb) * vec3f(s.tr, s.tg, s.tb);
             let inside = origin + dir * hit.t;
+            let ground = weathered(s, decode(px.rgb) * vec3f(s.tr, s.tg, s.tb), inside);
+            let albedo = ground.albedo;
+            s.gloss = ground.gloss;
             var p = inside + n * 0.0008;
 
             if (s.flags & WATER) != 0u {
@@ -585,6 +705,9 @@ fn main(@builtin(global_invocation_id) place: vec3u) {
                     through *= mix(vec3f(1.0), albedo, 0.75);
                     origin = p - n * 0.0016;
                 }
+            } else if ground.puddle > 0.0 && lot(bounce, REFLECTS) < ground.puddle * fresnel(-dot(dir, n), 0.04) {
+                dir = reflect(dir, rings(n, p));
+                origin = p;
             } else if (s.flags & GLASS) != 0u && lot(bounce, REFLECTS) < fresnel(-dot(dir, n), 0.04) {
                 dir = reflect(dir, n);
                 origin = p;
