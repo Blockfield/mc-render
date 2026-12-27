@@ -10,7 +10,9 @@ struct Painting {
     texels: vec4f,
     lattices: array<Lattice, 2>,
 }
-struct Baking { lattice: Lattice, first: u32, end: u32, rays: u32, pad: u32 }
+// A brick of probes to fill: its first probe and the step, where it starts, and what its rays are shuffled by.
+struct Place { first: vec4f, start: u32, seed_x: u32, seed_y: u32, seed_z: u32 }
+struct Baking { places: array<Place, 8>, count: u32, rays: u32 }
 // Mean light from six sides, x+ x- y+ y- z+ z-, as half floats; the last half says if the probe is in the open.
 struct Probe { sides: array<vec2u, 6> }
 
@@ -25,6 +27,9 @@ struct Probe { sides: array<vec2u, 6> }
 @group(0) @binding(17) var drawn: texture_2d<f32>;
 @group(0) @binding(18) var<storage, read_write> packed: array<u32>;
 
+// Probes of a lattice lie brick by brick.
+const BRICK = vec3u(16u, 8u, 16u);
+const BRICK_PROBES = 2048u;
 const TINY = 0.05;
 const TAPS = 12u;
 const FLASHES = 12u;
@@ -62,12 +67,13 @@ fn incoming(start: vec3f, along: vec3f, hidden: ptr<function, bool>) -> vec3f {
 
 @compute @workgroup_size(64)
 fn bake(@builtin(global_invocation_id) id: vec3u) {
-    let number = baking.first + id.x;
-    if number >= baking.end { return; }
-    let count = baking.lattice.count.xyz;
-    let cell = vec3u(number % count.x, number / count.x % count.y, number / (count.x * count.y));
-    let p = baking.lattice.first.xyz + vec3f(cell) * baking.lattice.first.w;
-    state = mixed(vec3u(number, baking.lattice.count.w, 5u));
+    let brick = id.x / BRICK_PROBES;
+    if brick >= baking.count { return; }
+    let place = baking.places[brick];
+    let number = id.x % BRICK_PROBES;
+    let cell = vec3u(number % BRICK.x, number / BRICK.x % BRICK.y, number / (BRICK.x * BRICK.y));
+    let p = place.first.xyz + vec3f(cell) * place.first.w;
+    state = mixed(vec3u(number, mixed(vec3u(place.seed_x, place.seed_y, place.seed_z)), 5u));
     from_eye = false;
     var sums = array<vec4f, 6>();
     var inside = 0u;
@@ -86,7 +92,7 @@ fn bake(@builtin(global_invocation_id) id: vec3u) {
         }
     }
     let open = select(1.0, 0.0, inside * 5u > baking.rays || inside > 3u && baking.rays < 16u);
-    let at = baking.lattice.count.w + number;
+    let at = place.start + number;
     for (var k = 0u; k < 6u; k++) {
         var c = sums[k].rgb / max(sums[k].w, 1e-4);
         if params.lamps > params.flashes {
@@ -101,6 +107,14 @@ fn outdoors(n: vec3f) -> vec3f {
     let above = mix(params.horizon.rgb, params.zenith.rgb, 0.6);
     let below = 0.25 * (above + params.sun_color.rgb * max(params.sun.y, 0.0) / PI);
     return mix(below, above, 0.5 + 0.5 * n.y);
+}
+
+fn probe_at(lattice: Lattice, cell: vec3u) -> u32 {
+    let row = lattice.count.xyz / BRICK;
+    let brick = cell / BRICK;
+    let own = cell % BRICK;
+    return lattice.count.w + ((brick.z * row.y + brick.y) * row.x + brick.x) * BRICK_PROBES
+        + (own.z * BRICK.y + own.y) * BRICK.x + own.x;
 }
 
 struct Around { light: vec3f, sure: f32 }
@@ -118,7 +132,7 @@ fn from_lattice(k: u32, p: vec3f, n: vec3f) -> Around {
         let step = vec3u(i & 1u, (i >> 1u) & 1u, i >> 2u);
         let cell = low + step;
         let far = mix(1.0 - part, part, vec3f(step));
-        let probe = lattice.count.w + (cell.z * lattice.count.y + cell.y) * lattice.count.x + cell.x;
+        let probe = probe_at(lattice, cell);
         var light = vec3f(0.0);
         var open = 0.0;
         for (var axis = 0u; axis < 3u; axis++) {

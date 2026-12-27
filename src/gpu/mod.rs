@@ -1,4 +1,5 @@
 //! Traces light through a [`Stage`](crate::shot::Stage) on a video card with ray queries.
+mod baked;
 mod denoise;
 mod develop;
 mod finish;

@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
 
+use super::baked::Baked;
 use super::denoise::Place;
-use super::raster::{Painter, Scenery, middle};
+use super::raster::{Painter, Scenery};
 use super::{Denoiser, Finisher, Gpu, Light, Moment, Quality, Raised, Still, Traced, View};
 use crate::ground::Ground;
 use crate::shot::{Shot, Stage};
@@ -44,6 +45,8 @@ pub struct Reel {
     pub assets: Option<PathBuf>,
     /// World to read while the first shot is on its way.
     pub world: Option<PathBuf>,
+    /// Folder that keeps baked light for the next runs.
+    pub light: Option<PathBuf>,
     pub quality: Quality,
 }
 
@@ -293,6 +296,7 @@ impl Reel {
         if let Some(world) = &self.world {
             ground.visit(world)?;
         }
+        let mut baked = Baked::new(self.light.clone())?;
         let mut left = self.shots.clone();
         let mut waited = Instant::now();
         while !left.is_empty() && !stop.load(Relaxed) {
@@ -324,7 +328,9 @@ impl Reel {
                             frame: 0,
                         };
                         let terrain = &stage.terrain;
-                        gpu.scenery(painter, &still, terrain, &view, middle(&shot), first)
+                        let setting = baked.setting(&shot, assets)?;
+                        let light = (&mut baked, &setting);
+                        gpu.scenery(painter, &still, terrain, &view, first, light)
                     })
                     .transpose()?;
                 (stage.terrain, stage.clouds) = Default::default();
@@ -342,7 +348,7 @@ impl Reel {
             }
             waited = Instant::now();
         }
-        Ok(())
+        baked.tidy()
     }
 
     fn size_of(&self, shot: &Shot) -> [u32; 2] {

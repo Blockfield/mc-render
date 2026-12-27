@@ -1,7 +1,8 @@
 //! Draws a scene without rays, close to how rays would show it: the sun through maps of depth, and all
-//! other light from probes that rays fill once for a clip.
+//! other light from probes that rays fill once for a place.
 use bytemuck::{Pod, Zeroable};
 
+use super::baked::{Baked, Brick, SIZE, Setting};
 use super::{
     Corners, Gpu, Moment, Params, SEEN, SHADES, Still, View, World, lamps, nothing, params, pieces,
     some,
@@ -19,18 +20,20 @@ const MAP: u32 = 4096;
 const REACH: [f32; 2] = [56.0, 320.0];
 const DEEP: f32 = 700.0;
 /// Step between probes and how many there are, near and far.
-const LATTICES: [(f32, [u32; 3]); 2] = [(1.0, [96, 40, 96]), (4.0, [96, 24, 96])];
+pub const LATTICES: [(f32, [u32; 3]); 2] = [(1.0, [96, 40, 96]), (4.0, [96, 24, 96])];
+/// Probes of one brick, which the light is baked and kept by.
+pub const BRICK: [u32; 3] = [16, 8, 16];
 const RAYS: u32 = 64;
 const BOUNCES: u32 = 2;
-/// Probes that one pass fills.
-const PROBES_AT_ONCE: u32 = 1 << 14;
+/// Bricks that one pass fills.
+const BRICKS_AT_ONCE: usize = 8;
 /// Rows of groups that pack a picture.
 const PACKED_ROWS: u32 = 64;
 /// How far ahead of the camera and above it a shot has its middle, in blocks.
 const AHEAD: f64 = 24.0;
 const ABOVE: f64 = 8.0;
 /// The size of a probe for the shader.
-const PROBE: u64 = 48;
+pub const PROBE: u64 = 48;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -44,12 +47,22 @@ struct Lattice {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct Place {
+    first: Point,
+    step: f32,
+    /// The number of its first probe.
+    from: u32,
+    /// What its rays are shuffled by: the same light comes out wherever the lattice starts.
+    seed: [u32; 3],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct Baking {
-    lattice: Lattice,
-    first: u32,
-    end: u32,
+    places: [Place; BRICKS_AT_ONCE],
+    count: u32,
     rays: u32,
-    pad: u32,
+    pad: [u32; 2],
 }
 
 #[repr(C)]
@@ -341,6 +354,52 @@ fn sunward(sun: Point, middle: Point, reach: f32) -> [[f32; 4]; 4] {
     columns
 }
 
+/// Lattices of whole bricks around a place, and their bricks in the order that probes lie in.
+fn laid_out(centre: [f64; 3], origin: [f64; 3]) -> ([Lattice; 2], Vec<Brick>) {
+    let mut bricks = Vec::new();
+    let mut lattice = 0;
+    let lattices = LATTICES.map(|(step, count)| {
+        let from = bricks.len() * SIZE / PROBE as usize;
+        let sides = BRICK.map(|side| f64::from(side) * f64::from(step));
+        let corner: [i64; 3] = std::array::from_fn(|i| {
+            let half = f64::from(count[i]) * f64::from(step) / 2.0;
+            ((centre[i] - half) / sides[i]).round() as i64 * sides[i] as i64
+        });
+        let [wide, high, deep] = std::array::from_fn(|i| i64::from(count[i] / BRICK[i]));
+        for number in 0..wide * high * deep {
+            let at = [number % wide, number / wide % high, number / (wide * high)];
+            bricks.push(Brick {
+                lattice,
+                corner: std::array::from_fn(|i| corner[i] + at[i] * sides[i] as i64),
+            });
+        }
+        lattice += 1;
+        Lattice {
+            first: first_probe(corner, origin),
+            step,
+            count,
+            from: from as u32,
+        }
+    });
+    (lattices, bricks)
+}
+
+/// Probes stand in the middle of the first block of their step.
+fn first_probe(corner: [i64; 3], origin: [f64; 3]) -> Point {
+    std::array::from_fn(|i| (corner[i] as f64 + 0.5 - origin[i]) as f32)
+}
+
+impl Brick {
+    fn place(&self, number: usize, origin: [f64; 3]) -> Place {
+        Place {
+            first: first_probe(self.corner, origin),
+            step: LATTICES[self.lattice].0,
+            from: (number * SIZE / PROBE as usize) as u32,
+            seed: self.corner.map(|c| c as u32 ^ (self.lattice as u32) << 31),
+        }
+    }
+}
+
 /// Glass, water and puffs of some triangles, which are mixed with what is behind them.
 fn see_through<'a>(
     parts: impl IntoIterator<Item = &'a &'a Triangles>,
@@ -378,37 +437,20 @@ impl Gpu {
         texture.create_view(&Default::default())
     }
 
-    /// Gathers what all frames of a clip share. `middle` is a place
-    /// in the middle of what is seen.
+    /// Gathers what all frames of a clip share. Light is baked only where `baked` has none.
     pub fn scenery(
         &self,
         painter: &Painter,
         still: &Still,
         terrain: &Mesh,
         view: &View,
-        middle: [f64; 3],
         first: &Moment,
+        (baked, setting): (&mut Baked, &Setting),
     ) -> Result<Scenery, String> {
-        let middle: Point = std::array::from_fn(|i| (middle[i] - view.origin[i]) as f32);
+        let middle: Point = std::array::from_fn(|i| (setting.middle[i] - view.origin[i]) as f32);
         let mut params = params(first.camera, view.origin, view.light);
         let sun = [params.sun[0], params.sun[1], params.sun[2]];
-        let mut from = 0;
-        let lattices = LATTICES.map(|(step, count)| {
-            let lattice = Lattice {
-                first: std::array::from_fn(|i| {
-                    let corner = middle[i] as f64 + view.origin[i]
-                        - f64::from(step) * f64::from(count[i]) / 2.0;
-                    ((corner / f64::from(step)).floor() * f64::from(step)
-                        + 0.5 * f64::from(step).min(1.0)
-                        - view.origin[i]) as f32
-                }),
-                step,
-                count,
-                from,
-            };
-            from += count.iter().product::<u32>();
-            lattice
-        });
+        let (lattices, bricks) = laid_out(setting.middle, view.origin);
         let painting = Painting {
             sunward: REACH.map(|reach| sunward(sun, middle, reach)),
             texels: [
@@ -419,16 +461,22 @@ impl Gpu {
             ],
             lattices,
         };
-        let probes = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("probes"),
-            size: u64::from(from) * PROBE,
-            usage: wgpu::BufferUsages::STORAGE,
-            mapped_at_creation: false,
-        });
         params.bounces = BOUNCES;
         params.samples = RAYS;
         params.lamps = still.lamps.len() as u32;
-        self.bake(painter, still, first, params, &lattices, &probes)?;
+        let (light, missing) = baked.find(setting, &bricks);
+        let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
+        let probes = self.filled("probes", usage, &[&light]);
+        if !missing.is_empty() {
+            let places: Vec<Place> = missing
+                .iter()
+                .map(|&number| bricks[number].place(number, view.origin))
+                .collect();
+            self.bake(painter, still, first, params, &places, &probes)?;
+            self.read(self.send(&probes), |light| {
+                baked.keep(setting, &bricks, &missing, light)
+            })??;
+        }
         let none = nothing();
         let ground = pieces(std::slice::from_ref(terrain), &none);
         let scenery = Scenery {
@@ -474,7 +522,7 @@ impl Gpu {
         still: &Still,
         first: &Moment,
         params: Params,
-        lattices: &[Lattice; 2],
+        places: &[Place],
         probes: &wgpu::Buffer,
     ) -> Result<(), String> {
         let [clouds, lying, moving] = still.after;
@@ -494,39 +542,38 @@ impl Gpu {
         let lamps = self.storage("lamps", bytemuck::cast_slice(&still.lamps));
         let none = self.storage("none", &[]);
         let params = self.uniform(&params);
-        for lattice in lattices {
-            let all: u32 = lattice.count.iter().product();
-            for first in (0..all).step_by(PROBES_AT_ONCE as usize) {
-                let baking = self.uniform(&Baking {
-                    lattice: *lattice,
-                    first,
-                    end: (first + PROBES_AT_ONCE).min(all),
-                    rays: RAYS,
-                    pad: 0,
-                });
-                let bound: [(u32, wgpu::BindingResource); 10] = [
-                    (0, params.as_entire_binding()),
-                    (1, world.tlas.as_binding()),
-                    (2, still.surfaces.as_entire_binding()),
-                    (3, still.images.as_entire_binding()),
-                    (4, still.texels.as_entire_binding()),
-                    (5, lamps.as_entire_binding()),
-                    (6, bases.as_entire_binding()),
-                    (8, none.as_entire_binding()),
-                    (9, baking.as_entire_binding()),
-                    (10, probes.as_entire_binding()),
-                ];
-                let group = self.bound(&painter.baking.get_bind_group_layout(0), bound);
-                let mut encoder = self.device.create_command_encoder(&Default::default());
-                {
-                    let mut pass = encoder.begin_compute_pass(&Default::default());
-                    pass.set_pipeline(&painter.baking);
-                    pass.set_bind_group(0, &group, &[]);
-                    pass.dispatch_workgroups(PROBES_AT_ONCE.div_ceil(64), 1, 1);
-                }
-                self.queue.submit([encoder.finish()]);
-                self.wait()?;
+        let groups = BRICK.iter().product::<u32>() / 64;
+        for some in places.chunks(BRICKS_AT_ONCE) {
+            let mut places = [Place::zeroed(); BRICKS_AT_ONCE];
+            places[..some.len()].copy_from_slice(some);
+            let baking = self.uniform(&Baking {
+                places,
+                count: some.len() as u32,
+                rays: RAYS,
+                pad: [0; 2],
+            });
+            let bound: [(u32, wgpu::BindingResource); 10] = [
+                (0, params.as_entire_binding()),
+                (1, world.tlas.as_binding()),
+                (2, still.surfaces.as_entire_binding()),
+                (3, still.images.as_entire_binding()),
+                (4, still.texels.as_entire_binding()),
+                (5, lamps.as_entire_binding()),
+                (6, bases.as_entire_binding()),
+                (8, none.as_entire_binding()),
+                (9, baking.as_entire_binding()),
+                (10, probes.as_entire_binding()),
+            ];
+            let group = self.bound(&painter.baking.get_bind_group_layout(0), bound);
+            let mut encoder = self.device.create_command_encoder(&Default::default());
+            {
+                let mut pass = encoder.begin_compute_pass(&Default::default());
+                pass.set_pipeline(&painter.baking);
+                pass.set_bind_group(0, &group, &[]);
+                pass.dispatch_workgroups(some.len() as u32 * groups, 1, 1);
             }
+            self.queue.submit([encoder.finish()]);
+            self.wait()?;
         }
         Ok(())
     }
@@ -903,9 +950,15 @@ mod tests {
             frame: 0,
         };
         let painter = Painter::new(&gpu);
-        let scenery = gpu
-            .scenery(&painter, &still, &terrain, &view, [0.0, 4.0, 0.0], &moment)
-            .unwrap();
+        let mut baked = Baked::default();
+        let setting = Setting::without(Vec::new());
+        let mut scenery = || {
+            let light = (&mut baked, &setting);
+            gpu.scenery(&painter, &still, &terrain, &view, &moment, light)
+                .unwrap()
+        };
+        scenery();
+        let scenery = scenery();
         let painted = gpu.paint(&painter, &still, &scenery, &moment, &view);
         let painted: Vec<u16> = gpu.receive(gpu.send(&painted)).unwrap();
         let painted: Vec<_> = painted
