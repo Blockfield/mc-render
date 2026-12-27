@@ -62,6 +62,11 @@ impl Ground {
         Ok(())
     }
 
+    /// The assets that the worlds are drawn with.
+    pub fn pack(&self) -> Option<&AssetPack> {
+        self.pack.as_ref()
+    }
+
     pub(crate) fn clouds(&self) -> Option<&CloudPattern> {
         self.pack.as_ref()?.clouds.as_ref()
     }
