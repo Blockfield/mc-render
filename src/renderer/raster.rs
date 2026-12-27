@@ -2375,3 +2375,169 @@ fn panorama_pixels(cam: Camera, mut draw: impl FnMut(Camera) -> Vec<Rgb>) -> Vec
     }
     pixels
 }
+
+/// Chunks that come within `radius` blocks of `eye`, in the order their faces are listed.
+#[cfg(feature = "gpu")]
+pub(crate) fn chunks_near(scene: &WorldScene, eye: Camera, radius: f64) -> Vec<(i32, i32)> {
+    let near = |&(cx, cz): &(i32, i32)| {
+        let gap = |v: f64, c: i32| {
+            let low = f64::from(c * 16);
+            (low - v).max(v - low - 16.).max(0.)
+        };
+        gap(eye.x, cx).hypot(gap(eye.z, cz)) <= radius
+    };
+    let mut keys: Vec<_> = scene.chunks.keys().copied().filter(near).collect();
+    keys.sort_unstable();
+    keys
+}
+
+/// Chunks that one thread cuts into triangles at a time.
+#[cfg(feature = "gpu")]
+const CHUNKS_AT_ONCE: usize = 32;
+
+/// The blocks of every chunk as triangles that count from the corner of that chunk.
+#[cfg(feature = "gpu")]
+pub(crate) fn blocks(
+    scene: &WorldScene,
+    keys: &[(i32, i32)],
+    images: &mut crate::mesh::Textures,
+) -> Vec<crate::mesh::Mesh> {
+    let groups: Vec<_> = keys
+        .par_chunks(CHUNKS_AT_ONCE)
+        .map(|keys| {
+            let mut cache = Cache::default();
+            let mut images = crate::mesh::Textures::default();
+            let mut builder = Builder::new(scene, &mut cache.textures, &mut cache.prebaked);
+            let cut = |&(cx, cz): &(i32, i32)| {
+                for &sy in scene.chunks[&(cx, cz)].sections.keys() {
+                    builder.section(&mut cache.padded, &mut cache.replaced, cx, sy, cz);
+                }
+                let mut mesh = crate::mesh::Mesh::default();
+                let corner = [f64::from(cx * 16), 0., f64::from(cz * 16)];
+                builder.settle(corner, &mut mesh, &mut images);
+                mesh
+            };
+            let meshes: Vec<_> = keys.iter().map(cut).collect();
+            (meshes, images)
+        })
+        .collect();
+    let mut found = Vec::with_capacity(keys.len());
+    for (meshes, own) in groups {
+        let ids: Vec<u32> = own.list.iter().map(|image| images.id(image)).collect();
+        found.extend(meshes.into_iter().map(|mut mesh| {
+            mesh.renumber(&ids);
+            mesh
+        }));
+    }
+    found
+}
+
+/// The displays of these chunks that are seen from `eye` within `radius`, moved so that `origin`
+/// is at zero.
+#[cfg(feature = "gpu")]
+pub(crate) fn displays(
+    scene: &WorldScene,
+    keys: &[(i32, i32)],
+    (eye, radius): (Camera, f64),
+    origin: [f64; 3],
+    into: &mut crate::mesh::Mesh,
+    images: &mut crate::mesh::Textures,
+) {
+    let mut cache = Cache::default();
+    let mut builder = Builder::new(scene, &mut cache.textures, &mut cache.prebaked);
+    for &(cx, cz) in keys {
+        let shown = scene.chunks[&(cx, cz)].displays.iter();
+        for shown in shown.filter(|shown| !shown.is_beam()) {
+            let corner = [shown.bounds.min_x, shown.bounds.min_z].map(|v| v.floor() as i32);
+            if corner.map(floor_div16) == [cx, cz] {
+                builder.display(shown, eye, radius);
+            }
+        }
+        builder.settle(origin, into, images);
+    }
+}
+
+#[cfg(feature = "gpu")]
+impl<'a> Builder<'a> {
+    fn new(
+        world: &'a WorldScene,
+        textures: &'a mut Textures,
+        prebaked: &'a mut FxHashMap<usize, PrebakedModel>,
+    ) -> Self {
+        Self {
+            world,
+            lut: minecraft_lightmap(),
+            textures,
+            prebaked,
+            faces: Vec::new(),
+        }
+    }
+
+    /// Turns the faces found so far into triangles that count from `origin`.
+    fn settle(
+        &mut self,
+        origin: [f64; 3],
+        into: &mut crate::mesh::Mesh,
+        images: &mut crate::mesh::Textures,
+    ) {
+        let scene = self.world;
+        let mut lit = rustc_hash::FxHashSet::default();
+        for face in self.faces.drain(..) {
+            let image = &self.textures.list[face.tex as usize];
+            let def = &scene.defs
+                [scene.block_id_at(face.block[0], face.block[1], face.block[2]) as usize];
+            let [x, y, z] = face.block;
+            let tint = scene
+                .resolve_tint(face.tint_kind, def.tint_param, x, y, z)
+                .unwrap_or_else(|| face.tint.map(|t| f32::from(t) / 255.));
+            let level = if face.flags & ENTITY != 0 {
+                0
+            } else {
+                def.light_level
+            };
+            let glows = level > 0 || face.flags & EMISSIVE != 0;
+            let flags = [
+                (glows, crate::mesh::GLOWS),
+                (face.flags & TRANSLUCENT != 0, crate::mesh::GLASS),
+                (face.tint_kind == TintKind::Water, crate::mesh::WATER),
+                (
+                    matches!(face.tint_kind, TintKind::Foliage | TintKind::Grass)
+                        && image.has_transparent
+                        || def.is_leaves,
+                    crate::mesh::LEAF,
+                ),
+            ];
+            let finish = crate::mesh::Finish {
+                flags: flags.iter().filter(|(on, _)| *on).map(|(_, bit)| bit).sum(),
+                tint: tint.map(|v| v.powf(2.2)),
+                emission: f32::from(level.max(if glows { 8 } else { 0 })) / 15.,
+                gloss: 0.,
+            };
+            if level > 0 && lit.insert(face.block) {
+                let color = crate::mesh::glow_color(image);
+                into.lamps.push(crate::mesh::Lamp {
+                    center: std::array::from_fn(|i| {
+                        (f64::from(face.block[i]) + 0.5 - origin[i]) as f32
+                    }),
+                    color: color.map(|c| c * (f32::from(level) / 15.).powi(2)),
+                });
+            }
+            let mut corners = [[0f32; 3]; 4];
+            let mut uvs = [[0f32; 2]; 4];
+            let count = face.corners();
+            for i in 0..count {
+                let (place, uv) = face.corner(i);
+                corners[i] = std::array::from_fn(|k| (f64::from(place[k]) - origin[k]) as f32);
+                uvs[i] = uv;
+            }
+            let id = images.id(image);
+            into.polygon(
+                &corners[..count],
+                &uvs[..count],
+                face.normal(),
+                (id, image),
+                finish,
+            );
+        }
+    }
+}

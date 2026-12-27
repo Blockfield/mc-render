@@ -137,6 +137,14 @@ pub struct DisplayEntity {
     pub(crate) origin: Origin,
 }
 
+impl DisplayEntity {
+    /// The light column of a beacon, which marks things for players of the map.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn is_beam(&self) -> bool {
+        self.origin == Origin::Beam
+    }
+}
+
 /// Source of a display entity.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum Origin {
@@ -1037,6 +1045,58 @@ impl WorldScene {
         } else {
             id
         }
+    }
+
+    /// Takes blocks out and gives back what stood there; places without a block are left out.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn take_blocks(&mut self, cells: &[[i32; 3]]) -> Vec<([i32; 3], u16)> {
+        let mut taken = Vec::new();
+        for &cell in cells {
+            let id = self.camera_cell_at(cell[0], cell[1], cell[2]);
+            if id != 0 {
+                self.put_block(cell, 0);
+                taken.push((cell, id));
+            }
+        }
+        taken
+    }
+
+    /// Puts back what [`Self::take_blocks`] gave.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn put_blocks(&mut self, blocks: &[([i32; 3], u16)]) {
+        for &(cell, id) in blocks {
+            self.put_block(cell, id);
+        }
+    }
+
+    /// Lets `look` see the scene as if it had nothing but these blocks of it.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn alone<R>(
+        &mut self,
+        blocks: &[([i32; 3], u16)],
+        look: impl FnOnce(&Self) -> R,
+    ) -> R {
+        let all = std::mem::take(&mut self.chunks);
+        self.put_blocks(blocks);
+        let seen = look(self);
+        self.chunks = all;
+        seen
+    }
+
+    #[cfg(feature = "gpu")]
+    fn put_block(&mut self, [x, y, z]: [i32; 3], id: u16) {
+        let chunk = self
+            .chunks
+            .entry((floor_div16(x), floor_div16(z)))
+            .or_default();
+        let section = chunk.sections.entry(floor_div16(y)).or_default();
+        let mut ids: Box<[u16; 4096]> = Box::new([section.uniform; 4096]);
+        if let Some(blocks) = &section.blocks {
+            ids.iter_mut().zip(blocks.iter()).for_each(|(a, b)| *a = b);
+        }
+        let [lx, ly, lz] = [x, y, z].map(|v| v.rem_euclid(16) as usize);
+        ids[(ly << 8) | (lz << 4) | lx] = id;
+        section.blocks = Some(Blocks::pack(ids));
     }
 
     pub(crate) fn camera_cell_at(&self, x: i32, y: i32, z: i32) -> u16 {
