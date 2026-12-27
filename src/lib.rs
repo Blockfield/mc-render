@@ -16,6 +16,7 @@ pub mod math;
 #[cfg(feature = "gpu")]
 pub mod mesh;
 pub mod nbt;
+pub mod optics;
 #[cfg(feature = "gpu")]
 pub mod packed;
 pub mod person;

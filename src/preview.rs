@@ -22,6 +22,7 @@ use crate::bedrock::{
 };
 use crate::depth::{DepthMode, DepthRule, ExactPlane, Painter, UnroundedPlane, WORN_LAYER};
 use crate::math::{Aabb, Affine3x4, Mat3, Vec3};
+use crate::optics::{self, AttachmentDisplay, Laser, Optics, Part, Viewer};
 use crate::player::{
     ArmorRig, HumanoidSlot, PassengerStance, PlayerClip, PlayerPose, PlayerRig, VanillaStance,
     Wearable, default_steve_skin, evaluate_item_holding_pose, evaluate_passenger_pose,
@@ -396,6 +397,94 @@ pub struct WeaponAttachment {
     pub texture: Arc<TexImage>,
     pub scale: f64,
     pub anchor: [f64; 3],
+    display: Option<AttachmentDisplay>,
+    zoom: usize,
+    optics: Optics,
+    stamp: Arc<TexImage>,
+}
+
+impl WeaponAttachment {
+    pub fn new(target: String, model: BedrockModel, texture: Arc<TexImage>, scale: f64) -> Self {
+        Self {
+            anchor: model.mount_anchor(&target),
+            optics: Optics::of(&model),
+            stamp: Arc::clone(&texture),
+            target,
+            model,
+            texture,
+            scale,
+            display: None,
+            zoom: 0,
+        }
+    }
+
+    /// Follows the display file of the game at a step of the magnification.
+    pub fn with_display(mut self, display: AttachmentDisplay, zoom: usize) -> Self {
+        if display.has_lens() {
+            self.stamp = optics::solid(&self.texture);
+        }
+        self.display = Some(display);
+        self.zoom = zoom;
+        self
+    }
+
+    pub fn display(&self) -> Option<&AttachmentDisplay> {
+        self.display.as_ref()
+    }
+
+    /// Where the attachment sits and how its bones lie; the game keeps reticles for the aiming eye.
+    fn placed(
+        &self,
+        host: &BedrockModel,
+        host_pose: &BedrockPose,
+        overrides: &BedrockPoseOverrides,
+        pose: &mut BedrockPose,
+    ) -> Option<Affine3x4> {
+        let (mount, true) = host.mount_transform(host_pose, &self.target)? else {
+            return None;
+        };
+        self.model
+            .evaluate_pose_with_overrides(None, 0.0, None, 0.0, false, Some(overrides), pose);
+        for (visible, part) in pose.visible.iter_mut().zip(&self.optics.parts) {
+            *visible &= !matches!(part, Part::Division(_));
+        }
+        Some(
+            mount
+                .mul(&Affine3x4::scale(self.scale, self.scale, self.scale))
+                .mul(&Affine3x4::translation(
+                    -self.anchor[0],
+                    -self.anchor[1],
+                    -self.anchor[2],
+                )),
+        )
+    }
+
+    /// Where the middle of a lens is, right of and above the eye.
+    fn lens_center(
+        &self,
+        lens: usize,
+        assembly: &WeaponAssembly,
+        studio: &Studio<'_>,
+        root: &Affine3x4,
+        scratch: &mut FrameScratch,
+    ) -> Option<(f64, f64)> {
+        let local_root = self.placed(
+            &assembly.model,
+            &scratch.pose,
+            &studio.cfg.overrides,
+            &mut scratch.att_pose,
+        )?;
+        let bone = &self.optics.oculars[lens].bone;
+        let (at, _) = self.model.mount_transform(&scratch.att_pose, bone)?;
+        let at = root.mul(&local_root).mul(&at).0;
+        let cam = studio.cam;
+        let way = Vec3::new(at[3] - cam.eye.x, at[7] - cam.eye.y, at[11] - cam.eye.z);
+        Some((way.dot(cam.right), way.dot(cam.up)))
+    }
+
+    fn lens(&self) -> Option<&AttachmentDisplay> {
+        self.display.as_ref().filter(|display| display.has_lens())
+    }
 }
 
 pub struct WeaponAssembly {
@@ -429,20 +518,14 @@ impl WeaponAssembly {
         self.model.evaluate_pose(clip, time_s, &mut pose);
         let mut acc = self.model.bounds(&pose, &Affine3x4::IDENTITY);
         for att in &self.attachments {
-            let Some((mount_mat, visible)) = self.model.mount_transform(&pose, &att.target) else {
+            let Some(att_root) = att.placed(
+                &self.model,
+                &pose,
+                &BedrockPoseOverrides::default(),
+                &mut att_pose,
+            ) else {
                 continue;
             };
-            if !visible {
-                continue;
-            }
-            att.model.evaluate_pose(None, 0.0, &mut att_pose);
-            let att_root = mount_mat
-                .mul(&Affine3x4::scale(att.scale, att.scale, att.scale))
-                .mul(&Affine3x4::translation(
-                    -att.anchor[0],
-                    -att.anchor[1],
-                    -att.anchor[2],
-                ));
             if let Some(b) = att.model.bounds(&att_pose, &att_root) {
                 acc = Some(acc.map_or(b, |cur| cur.union(b)));
             }
@@ -481,28 +564,10 @@ impl WeaponAssembly {
         cfg.evaluate_weapon_pose(&self.model, time_s, &mut pose);
         let mut acc = self.model.bounds(&pose, &Affine3x4::IDENTITY);
         for att in &self.attachments {
-            let Some((mount_mat, visible)) = self.model.mount_transform(&pose, &att.target) else {
+            let Some(att_root) = att.placed(&self.model, &pose, &cfg.overrides, &mut att_pose)
+            else {
                 continue;
             };
-            if !visible {
-                continue;
-            }
-            att.model.evaluate_pose_with_overrides(
-                None,
-                0.0,
-                None,
-                0.0,
-                false,
-                Some(&cfg.overrides),
-                &mut att_pose,
-            );
-            let att_root = mount_mat
-                .mul(&Affine3x4::scale(att.scale, att.scale, att.scale))
-                .mul(&Affine3x4::translation(
-                    -att.anchor[0],
-                    -att.anchor[1],
-                    -att.anchor[2],
-                ));
             if let Some(b) = att.model.bounds(&att_pose, &att_root) {
                 acc = Some(acc.map_or(b, |cur| cur.union(b)));
             }
@@ -574,29 +639,12 @@ impl WeaponAssembly {
         }
         let mut att_pose = BedrockPose::default();
         for att in &self.attachments {
-            let Some((mount_mat, visible)) = self.model.mount_transform(pose, &att.target) else {
+            let Some(local_root) = att.placed(&self.model, pose, &cfg.overrides, &mut att_pose)
+            else {
                 continue;
             };
-            if !visible {
-                continue;
-            }
-            att.model.evaluate_pose_with_overrides(
-                None,
-                0.0,
-                None,
-                0.0,
-                false,
-                Some(&cfg.overrides),
-                &mut att_pose,
-            );
             if let Some((local_mat, local_vis)) = att.model.mount_transform(&att_pose, target) {
-                let att_root = mount_mat
-                    .mul(&Affine3x4::scale(att.scale, att.scale, att.scale))
-                    .mul(&Affine3x4::translation(
-                        -att.anchor[0],
-                        -att.anchor[1],
-                        -att.anchor[2],
-                    ));
+                let att_root = local_root;
                 return Some((att_root.mul(&local_mat), local_vis));
             }
         }
@@ -619,28 +667,10 @@ impl WeaponAssembly {
         }
         let mut att_pose = BedrockPose::default();
         for att in &self.attachments {
-            let Some((mount_mat, visible)) = self.model.mount_transform(pose, &att.target) else {
+            let Some(att_root) = att.placed(&self.model, pose, &cfg.overrides, &mut att_pose)
+            else {
                 continue;
             };
-            if !visible {
-                continue;
-            }
-            att.model.evaluate_pose_with_overrides(
-                None,
-                0.0,
-                None,
-                0.0,
-                false,
-                Some(&cfg.overrides),
-                &mut att_pose,
-            );
-            let att_root = mount_mat
-                .mul(&Affine3x4::scale(att.scale, att.scale, att.scale))
-                .mul(&Affine3x4::translation(
-                    -att.anchor[0],
-                    -att.anchor[1],
-                    -att.anchor[2],
-                ));
             if let Some(basis) =
                 att.model
                     .camera_basis_for_target(&att_pose, target, &att_root, shake.as_ref())
@@ -660,29 +690,15 @@ impl WeaponAssembly {
         let shake = self.model.camera_shake_mat3(pose);
         let mut att_pose = BedrockPose::default();
         for att in &self.attachments {
-            let Some((mount_mat, visible)) = self.model.mount_transform(pose, &att.target) else {
+            let Some(att_root) = att.placed(&self.model, pose, &cfg.overrides, &mut att_pose)
+            else {
                 continue;
             };
-            if !visible {
-                continue;
-            }
-            att.model.evaluate_pose_with_overrides(
-                None,
-                0.0,
-                None,
-                0.0,
-                false,
-                Some(&cfg.overrides),
-                &mut att_pose,
-            );
-            let att_root = mount_mat
-                .mul(&Affine3x4::scale(att.scale, att.scale, att.scale))
-                .mul(&Affine3x4::translation(
-                    -att.anchor[0],
-                    -att.anchor[1],
-                    -att.anchor[2],
-                ));
-            for candidate in ["scope_view", "iron_view"] {
+            let view = att
+                .display
+                .as_ref()
+                .map_or_else(|| "scope_view".to_owned(), |d| d.view_bone(att.zoom));
+            for candidate in [view.as_str(), "scope_view", "iron_view"] {
                 if let Some(basis) = att.model.camera_basis_for_target(
                     &att_pose,
                     candidate,
@@ -694,6 +710,13 @@ impl WeaponAssembly {
             }
         }
         self.model.first_person_camera(pose, true)
+    }
+
+    /// The field of view the game draws the gun with while the player aims through its scope.
+    fn ads_fov(&self) -> Option<f64> {
+        self.attachments
+            .iter()
+            .find_map(|att| att.lens()?.fov(att.zoom))
     }
 
     /// Returns whether this assembly behaves as a standalone vehicle/entity rather than a handheld weapon.
@@ -738,30 +761,12 @@ impl WeaponAssembly {
                 acc = acc.union(wb);
             }
             for att in &self.attachments {
-                let Some((mount_mat, visible)) = self.model.mount_transform(&pose, &att.target)
+                let Some(local_root) =
+                    att.placed(&self.model, &pose, &cfg.overrides, &mut att_pose)
                 else {
                     continue;
                 };
-                if !visible {
-                    continue;
-                }
-                att.model.evaluate_pose_with_overrides(
-                    None,
-                    0.0,
-                    None,
-                    0.0,
-                    false,
-                    Some(&cfg.overrides),
-                    &mut att_pose,
-                );
-                let att_root = weapon_root
-                    .mul(&mount_mat)
-                    .mul(&Affine3x4::scale(att.scale, att.scale, att.scale))
-                    .mul(&Affine3x4::translation(
-                        -att.anchor[0],
-                        -att.anchor[1],
-                        -att.anchor[2],
-                    ));
+                let att_root = weapon_root.mul(&local_root);
                 if let Some(ab) = att.model.bounds(&att_pose, &att_root) {
                     acc = acc.union(ab);
                 }
@@ -1079,6 +1084,14 @@ pub struct BenchMetrics {
     pub ms_per_frame: f64,
     pub effective_fps: f64,
     pub peak_rss_kb: u64,
+}
+
+/// What every part of one picture is drawn with.
+#[derive(Clone, Copy)]
+struct Studio<'a> {
+    cfg: &'a WeaponRenderConfig<'a>,
+    cam: &'a StudioCam,
+    lights: &'a StudioLights,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1812,6 +1825,8 @@ struct TranslucentTri {
     painter: Painter,
     tex: Arc<TexImage>,
     emissive_tex: Option<Arc<TexImage>>,
+    /// Adds its light to the picture and hides what is behind, like the laser of the game.
+    glowing: bool,
 }
 
 /// Per-thread reusable buffers for software mesh rasterization.
@@ -1909,6 +1924,72 @@ impl FrameScratch {
         let w = self.w;
         for (y, row) in self.color.chunks_exact_mut(w).enumerate() {
             row.fill(self.bg_rows[y]);
+        }
+    }
+
+    /// Runs `draw` and keeps only the pixels whose stencil mark passes `keep`.
+    fn through(&mut self, stencil: &[u8], keep: impl Fn(u8) -> bool, draw: impl FnOnce(&mut Self)) {
+        MeshRenderer::flush_translucent(self);
+        let before = (
+            self.color.clone(),
+            self.depth.clone(),
+            self.painters.clone(),
+        );
+        draw(self);
+        MeshRenderer::flush_translucent(self);
+        for (at, _) in stencil.iter().enumerate().filter(|(_, mark)| !keep(**mark)) {
+            self.color[at] = before.0[at];
+            self.depth[at] = before.1[at];
+            if let Some(painter) = self.painters.get_mut(at) {
+                *painter = before.2[at];
+            }
+        }
+    }
+
+    /// Runs `draw` over everything drawn so far and leaves the depth as it was.
+    fn without_depth(&mut self, draw: impl FnOnce(&mut Self)) {
+        let far = vec![0.0; self.depth.len()];
+        let before = std::mem::replace(&mut self.depth, far);
+        draw(self);
+        self.depth = before;
+    }
+
+    /// Which pixels `draw` would win, with nothing left of it in the picture.
+    fn covered(&mut self, draw: impl FnOnce(&mut Self)) -> Vec<bool> {
+        MeshRenderer::flush_translucent(self);
+        let before = (
+            self.color.clone(),
+            self.depth.clone(),
+            self.painters.clone(),
+        );
+        draw(self);
+        let won = self.depth.iter().zip(&before.1).map(|(a, b)| a != b);
+        let covered = won.collect();
+        (self.color, self.depth, self.painters) = before;
+        covered
+    }
+
+    /// Opens the lens marked `own` inside the circle the game draws around its centre.
+    fn open_lens(
+        &self,
+        stencil: &mut [u8],
+        own: u8,
+        (right, up): (f64, f64),
+        aim: f64,
+        cam: &StudioCam,
+    ) {
+        const DISTANCE: f64 = 90.0;
+        const RADIUS: f64 = 80.0;
+        const PIXELS_PER_BLOCK: f64 = 16.0;
+        let (half_w, half_h) = (self.w as f64 * 0.5, self.h as f64 * 0.5);
+        let (scale_x, scale_y) = (half_w / cam.half_w, half_h / cam.half_h);
+        let reach = RADIUS / DISTANCE * aim;
+        for (at, mark) in stencil.iter_mut().enumerate().filter(|(_, m)| **m == own) {
+            let x = ((at % self.w) as f64 + 0.5 - half_w) / scale_x - right * PIXELS_PER_BLOCK;
+            let y = (half_h - (at / self.w) as f64 - 0.5) / scale_y - up * PIXELS_PER_BLOCK;
+            if x.hypot(y) < reach {
+                *mark = !own;
+            }
         }
     }
 
@@ -2375,6 +2456,10 @@ impl MeshRenderer {
             other => (Affine3x4::IDENTITY, bounds, other),
         };
 
+        let mut viewer = match effective_view {
+            WeaponView::Ads => Viewer::Shooter(1.0),
+            _ => Viewer::Studio,
+        };
         let cam = match effective_view {
             WeaponView::FirstPerson => {
                 let base_fov = cfg.fov.unwrap_or(70.0);
@@ -2382,7 +2467,9 @@ impl MeshRenderer {
                     let f = sc.frame_at(time_s);
                     (f.aim_blend, f.iron_zoom)
                 });
-                let fov = base_fov + ((base_fov / iron_zoom.max(1.0)) - base_fov) * aim_blend;
+                viewer = Viewer::Shooter(aim_blend);
+                let aimed_fov = assembly.ads_fov().unwrap_or(base_fov / iron_zoom.max(1.0));
+                let fov = base_fov + (aimed_fov - base_fov) * aim_blend;
                 let idle_basis = cfg
                     .camera_bone
                     .as_deref()
@@ -2416,7 +2503,7 @@ impl MeshRenderer {
             }
             WeaponView::Ads => {
                 if let Some(basis) = assembly.ads_camera_basis(&scratch.pose, cfg) {
-                    let fov = cfg.fov.unwrap_or(70.0);
+                    let fov = cfg.fov.or_else(|| assembly.ads_fov()).unwrap_or(70.0);
                     StudioCam::from_basis(
                         basis.eye,
                         basis.right,
@@ -2459,7 +2546,15 @@ impl MeshRenderer {
             Self::rasterize_studio_floor(view_bounds, 0.0, scratch.bg, &cam, &lights, scratch);
         }
 
-        Self::rasterize_weapon_with_config(assembly, cfg, &model_root, &cam, &lights, scratch);
+        Self::rasterize_weapon_with_config(
+            assembly,
+            cfg,
+            viewer,
+            &model_root,
+            &cam,
+            &lights,
+            scratch,
+        );
 
         for passenger in &cfg.passengers {
             if let Some((seat_mat, true)) =
@@ -2553,7 +2648,15 @@ impl MeshRenderer {
         cfg.evaluate_weapon_pose_3p(&assembly.model, time_s, &mut scratch.pose);
         let weapon_root =
             thirdperson_weapon_root(&assembly.model, &scratch.pose, &player_pose, cfg.tp_scale);
-        Self::rasterize_weapon_with_config(assembly, cfg, &weapon_root, &cam, &lights, scratch);
+        Self::rasterize_weapon_with_config(
+            assembly,
+            cfg,
+            Viewer::Bystander,
+            &weapon_root,
+            &cam,
+            &lights,
+            scratch,
+        );
 
         Self::flush_translucent(scratch);
     }
@@ -2718,17 +2821,313 @@ impl MeshRenderer {
         scratch: &mut FrameScratch,
     ) {
         let default_cfg = WeaponRenderConfig::default();
-        Self::rasterize_weapon_with_config(assembly, &default_cfg, root, cam, lights, scratch);
+        Self::rasterize_weapon_with_config(
+            assembly,
+            &default_cfg,
+            Viewer::Studio,
+            root,
+            cam,
+            lights,
+            scratch,
+        );
     }
 
+    /// Draws the gun with everything it wears.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn rasterize_weapon_with_config(
         assembly: &WeaponAssembly,
         cfg: &WeaponRenderConfig<'_>,
+        viewer: Viewer,
         root: &Affine3x4,
         cam: &StudioCam,
         lights: &StudioLights,
         scratch: &mut FrameScratch,
     ) {
+        let studio = Studio { cfg, cam, lights };
+        let looked_through = match viewer {
+            Viewer::Shooter(aim) => assembly
+                .attachments
+                .iter()
+                .find(|att| att.lens().is_some())
+                .map(|att| (att, aim)),
+            Viewer::Bystander | Viewer::Studio => None,
+        };
+        let rest = |scratch: &mut FrameScratch| {
+            Self::rasterize_gun(assembly, &studio, root, scratch);
+            let others = assembly
+                .attachments
+                .iter()
+                .filter(|att| looked_through.is_none_or(|(optic, _)| !std::ptr::eq(*att, optic)));
+            for att in others {
+                Self::rasterize_attachment(
+                    att,
+                    assembly,
+                    &studio,
+                    root,
+                    |part| !matches!(part, Part::Division(_)),
+                    scratch,
+                );
+            }
+        };
+        if let Some((optic, aim)) = looked_through {
+            let stencil = Self::rasterize_optic(optic, assembly, &studio, aim, root, scratch);
+            let clear_of_lens: fn(u8) -> bool = match optic.lens() {
+                Some(display) if !display.scope => |_| true,
+                Some(display) if display.sight => |mark| mark < 127,
+                _ => |mark| mark == 0,
+            };
+            scratch.through(&stencil, clear_of_lens, rest);
+        } else {
+            rest(scratch);
+        }
+        for att in &assembly.attachments {
+            Self::rasterize_laser(att, assembly, &studio, viewer, root, scratch);
+        }
+    }
+
+    /// The beam of `BeamRenderer`: a square rod of light that fades out towards its far end.
+    fn rasterize_laser(
+        att: &WeaponAttachment,
+        assembly: &WeaponAssembly,
+        studio: &Studio<'_>,
+        viewer: Viewer,
+        root: &Affine3x4,
+        scratch: &mut FrameScratch,
+    ) {
+        let Some(laser) = att.display().map(|display| display.laser) else {
+            return;
+        };
+        let (length, width) = match viewer {
+            Viewer::Shooter(_) => laser.own,
+            Viewer::Bystander => laser.others,
+            Viewer::Studio => return,
+        };
+        let Some(local_root) = att.placed(
+            &assembly.model,
+            &scratch.pose,
+            &studio.cfg.overrides,
+            &mut scratch.att_pose,
+        ) else {
+            return;
+        };
+        let Some((bone, true)) = att.model.mount_transform(&scratch.att_pose, Laser::BONE) else {
+            return;
+        };
+        let half = 0.5 * width;
+        let corners = [(-half, -half), (-half, half), (half, half), (half, -half)];
+        let sides: Vec<BedrockQuad> = (0..corners.len())
+            .map(|side| {
+                let ((ax, ay), (bx, by)) = (corners[side], corners[(side + 1) % corners.len()]);
+                BedrockQuad {
+                    verts: [
+                        [ax, ay, 0.0],
+                        [bx, by, 0.0],
+                        [bx, by, -length],
+                        [ax, ay, -length],
+                    ],
+                    uvs: [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]],
+                    normal: [0.0, 1.0, 0.0],
+                    double_sided: true,
+                    cube: 0,
+                }
+            })
+            .collect();
+        Self::flush_translucent(scratch);
+        Self::rasterize_bone_quads_ex(
+            &sides,
+            &root.mul(&local_root).mul(&bone),
+            &optics::fading(),
+            studio.cam,
+            studio.lights,
+            true,
+            None,
+            laser.color,
+            scratch,
+        );
+        for tri in &mut scratch.translucent {
+            tri.glowing = true;
+        }
+        Self::draw_translucent(scratch);
+    }
+
+    /// Draws a sight or a scope the way `BedrockAttachmentModel` does and returns its stencil:
+    /// `n` where the lens `n` shows, the inverse of `n` where a scope is open.
+    fn rasterize_optic(
+        att: &WeaponAttachment,
+        assembly: &WeaponAssembly,
+        studio: &Studio<'_>,
+        aim: f64,
+        root: &Affine3x4,
+        scratch: &mut FrameScratch,
+    ) -> Vec<u8> {
+        let mut stencil = vec![0u8; scratch.w * scratch.h];
+        let Some(display) = att.lens() else {
+            return stencil;
+        };
+        let lenses = &att.optics.oculars;
+        let both = display.scope && display.sight;
+        let draw = |part: Part, scratch: &mut FrameScratch| {
+            Self::rasterize_attachment(att, assembly, studio, root, |p| p == part, scratch);
+        };
+        let mark = |scope: bool, stencil: &mut [u8], scratch: &mut FrameScratch| {
+            for (index, _) in lenses
+                .iter()
+                .enumerate()
+                .rev()
+                .filter(|(_, o)| o.scope == scope)
+            {
+                let own = index as u8 + 1;
+                let covered = scratch.covered(|scratch| {
+                    Self::rasterize_stamp(att, index, assembly, studio, root, scratch);
+                });
+                for (mark, _) in stencil.iter_mut().zip(covered).filter(|(_, c)| *c) {
+                    *mark = own.max(*mark);
+                }
+            }
+        };
+        if !display.scope {
+            mark(false, &mut stencil, scratch);
+            for index in 0..att.optics.divisions {
+                scratch.without_depth(|scratch| {
+                    scratch.through(
+                        &stencil,
+                        |mark| usize::from(mark) == index + 1,
+                        |scratch| draw(Part::Division(index), scratch),
+                    );
+                });
+            }
+            draw(Part::Body, scratch);
+            Self::rasterize_attachment(att, assembly, studio, root, |p| p == Part::Plain, scratch);
+            Self::flush_translucent(scratch);
+            return stencil;
+        }
+        draw(Part::Ring, scratch);
+        Self::flush_translucent(scratch);
+        mark(both, &mut stencil, scratch);
+        scratch.through(
+            &stencil,
+            |mark| mark == 0,
+            |scratch| draw(Part::Body, scratch),
+        );
+        if both {
+            mark(false, &mut stencil, scratch);
+        }
+        let magnifies = |index: usize| !both || lenses[index].scope;
+        if optics::opens(&att.texture) {
+            for index in (0..lenses.len()).filter(|&index| magnifies(index)) {
+                if let Some(center) = att.lens_center(index, assembly, studio, root, scratch) {
+                    scratch.open_lens(&mut stencil, index as u8 + 1, center, aim, studio.cam);
+                }
+            }
+        }
+        for index in 0..lenses.len().min(att.optics.divisions) {
+            let own = index as u8 + 1;
+            let shown = if magnifies(index) {
+                scratch.through(
+                    &stencil,
+                    |mark| mark == own,
+                    |scratch| draw(Part::Ocular(index), scratch),
+                );
+                !own
+            } else {
+                own
+            };
+            scratch.through(
+                &stencil,
+                |mark| mark == shown,
+                |scratch| draw(Part::Division(index), scratch),
+            );
+        }
+        Self::rasterize_attachment(att, assembly, studio, root, |p| p == Part::Plain, scratch);
+        Self::flush_translucent(scratch);
+        stencil
+    }
+
+    /// The bare shape of an eyepiece, solid wherever the shader of the game keeps a fragment.
+    fn rasterize_stamp(
+        att: &WeaponAttachment,
+        lens: usize,
+        assembly: &WeaponAssembly,
+        studio: &Studio<'_>,
+        root: &Affine3x4,
+        scratch: &mut FrameScratch,
+    ) {
+        Self::rasterize_parts(
+            att,
+            &att.stamp,
+            assembly,
+            studio,
+            root,
+            |part| part == Part::Ocular(lens),
+            scratch,
+        );
+    }
+
+    fn rasterize_attachment(
+        att: &WeaponAttachment,
+        assembly: &WeaponAssembly,
+        studio: &Studio<'_>,
+        root: &Affine3x4,
+        shown: impl Fn(Part) -> bool,
+        scratch: &mut FrameScratch,
+    ) {
+        Self::rasterize_parts(att, &att.texture, assembly, studio, root, shown, scratch);
+    }
+
+    fn rasterize_parts(
+        att: &WeaponAttachment,
+        texture: &Arc<TexImage>,
+        assembly: &WeaponAssembly,
+        studio: &Studio<'_>,
+        root: &Affine3x4,
+        shown: impl Fn(Part) -> bool,
+        scratch: &mut FrameScratch,
+    ) {
+        let Studio { cfg, cam, lights } = *studio;
+        let Some(local_root) = att.placed(
+            &assembly.model,
+            &scratch.pose,
+            &cfg.overrides,
+            &mut scratch.att_pose,
+        ) else {
+            return;
+        };
+        let emissive_mask = if cfg.emissive_bones.is_empty() {
+            Vec::new()
+        } else {
+            att.model.emissive_bone_mask(&cfg.emissive_bones)
+        };
+        let att_root = root.mul(&local_root);
+        for (bone_idx, bone) in att.model.bones.iter().enumerate() {
+            let part = att.optics.parts[bone_idx];
+            let asked_for = matches!(part, Part::Division(_)) && shown(part);
+            let visible = asked_for || (scratch.att_pose.visible[bone_idx] && shown(part));
+            if !visible || bone.quads.is_empty() {
+                continue;
+            }
+            let mat = att_root.mul(&scratch.att_pose.world_mats[bone_idx]);
+            let emissive = emissive_mask.get(bone_idx).copied().unwrap_or(false);
+            Self::rasterize_bone_quads_ex(
+                &bone.quads,
+                &mat,
+                texture,
+                cam,
+                lights,
+                emissive,
+                None,
+                [1.0, 1.0, 1.0],
+                scratch,
+            );
+        }
+    }
+
+    fn rasterize_gun(
+        assembly: &WeaponAssembly,
+        studio: &Studio<'_>,
+        root: &Affine3x4,
+        scratch: &mut FrameScratch,
+    ) {
+        let Studio { cfg, cam, lights } = *studio;
         let emissive_mask = if cfg.emissive_bones.is_empty() {
             Vec::new()
         } else {
@@ -2796,65 +3195,18 @@ impl MeshRenderer {
                 );
             }
         }
-
-        for att in &assembly.attachments {
-            let Some((mount_mat, visible)) =
-                assembly.model.mount_transform(&scratch.pose, &att.target)
-            else {
-                continue;
-            };
-            if !visible {
-                continue;
-            }
-            att.model.evaluate_pose_with_overrides(
-                None,
-                0.0,
-                None,
-                0.0,
-                false,
-                Some(&cfg.overrides),
-                &mut scratch.att_pose,
-            );
-            let att_emissive_mask = if cfg.emissive_bones.is_empty() {
-                Vec::new()
-            } else {
-                att.model.emissive_bone_mask(&cfg.emissive_bones)
-            };
-            let att_root = root
-                .mul(&mount_mat)
-                .mul(&Affine3x4::scale(att.scale, att.scale, att.scale))
-                .mul(&Affine3x4::translation(
-                    -att.anchor[0],
-                    -att.anchor[1],
-                    -att.anchor[2],
-                ));
-            for (bone_idx, bone) in att.model.bones.iter().enumerate() {
-                if !scratch.att_pose.visible[bone_idx] || bone.quads.is_empty() {
-                    continue;
-                }
-                let mat = att_root.mul(&scratch.att_pose.world_mats[bone_idx]);
-                let emissive = att_emissive_mask.get(bone_idx).copied().unwrap_or(false);
-                Self::rasterize_bone_quads_ex(
-                    &bone.quads,
-                    &mat,
-                    &att.texture,
-                    cam,
-                    lights,
-                    emissive,
-                    None,
-                    [1.0, 1.0, 1.0],
-                    scratch,
-                );
-            }
-        }
     }
 
     pub(crate) fn flush_translucent(scratch: &mut FrameScratch) {
+        scratch
+            .translucent
+            .sort_by(|a, b| b.depth_key.total_cmp(&a.depth_key));
+        Self::draw_translucent(scratch);
+    }
+
+    fn draw_translucent(scratch: &mut FrameScratch) {
         if !scratch.translucent.is_empty() {
-            scratch
-                .translucent
-                .sort_by(|a, b| b.depth_key.total_cmp(&a.depth_key));
-            let tris = std::mem::take(&mut scratch.translucent);
+            let mut tris = std::mem::take(&mut scratch.translucent);
             for tri in &tris {
                 match scratch.depth_mode {
                     DepthMode::Exact => rasterize_translucent_tri(tri, &ExactPlane, scratch),
@@ -2869,6 +3221,7 @@ impl MeshRenderer {
                     }
                 }
             }
+            tris.clear();
             scratch.translucent = tris;
         }
     }
@@ -3112,6 +3465,7 @@ impl MeshRenderer {
                             painter,
                             tex: Arc::clone(tex),
                             emissive_tex: emissive_tex.cloned(),
+                            glowing: false,
                         });
                     } else {
                         match scratch.depth_mode {
@@ -3522,11 +3876,25 @@ fn rasterize_translucent_tri(
                                 sb = sb * inv + ep.b as f32 * ea;
                             }
                         }
-                        if eff_a == 255 {
+                        if tri.glowing || eff_a == 255 {
                             scratch.depth[idx] = stored;
                             if let Some(painter) = plane.painter() {
                                 scratch.painters[idx] = painter;
                             }
+                        }
+                        if tri.glowing {
+                            let strength = eff_a as f32 / 255.0;
+                            let below = scratch.color[idx];
+                            let added = |light: f32, below: u8| {
+                                (light * strength + f32::from(below)).min(255.0) as u8
+                            };
+                            scratch.color[idx] = [
+                                added(sr, below[0]),
+                                added(sg, below[1]),
+                                added(sb, below[2]),
+                                eff_a.max(below[3]),
+                            ];
+                        } else if eff_a == 255 {
                             scratch.color[idx] = [sr as u8, sg as u8, sb as u8, 255];
                         } else {
                             let sa = eff_a as f32 / 255.0;

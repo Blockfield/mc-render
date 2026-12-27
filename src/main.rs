@@ -11,6 +11,7 @@ use mc_render::bedrock::{
     BedrockAnimationSet, BedrockModel, BedrockPoseOverrides, is_default_additive_clip,
 };
 use mc_render::flicker::check_model_flicker;
+use mc_render::optics::AttachmentDisplay;
 use mc_render::person::{Held, People, PersonScene};
 use mc_render::player::{
     PlayerAnimationSet, VanillaStance, Wearable, load_armor_texture, load_player_skin,
@@ -639,39 +640,74 @@ fn finish_scene_preview(
     }
 }
 
-fn parse_attach_spec(spec: &str) -> Result<(String, PathBuf, PathBuf, f64), String> {
-    let Some((target, rest)) = spec.split_once('=') else {
-        return Err(format!(
-            "invalid --attach {spec:?}: expected <bone_or_locator>=<geo.json>:<tex.png>[:scale=1.0]"
-        ));
+struct AttachSpec {
+    target: String,
+    geo: PathBuf,
+    texture: PathBuf,
+    scale: f64,
+    display: Option<PathBuf>,
+    zoom: usize,
+}
+
+fn parse_attach_spec(spec: &str) -> Result<AttachSpec, String> {
+    let malformed = || {
+        format!(
+            "invalid --attach {spec:?}: expected <bone_or_locator>=<geo.json>:<tex.png>\
+             [:scale=1.0][:display=<display.json>][:zoom=<step>]"
+        )
     };
-    let target = target.trim();
-    if target.is_empty() {
+    let (target, rest) = spec.split_once('=').ok_or_else(malformed)?;
+    if target.trim().is_empty() {
         return Err(format!("empty attachment target in {spec:?}"));
     }
-    let (paths_part, scale) = if let Some(idx) = rest.rfind(":scale=") {
-        let scale_str = &rest[idx + ":scale=".len()..];
-        let s: f64 = scale_str
-            .parse()
-            .map_err(|_| format!("invalid attachment scale {scale_str:?} in {spec:?}"))?;
-        if !s.is_finite() || s <= 0.0 {
-            return Err(format!("attachment scale must be positive in {spec:?}"));
+    let mut fields = rest.split(':');
+    let (Some(geo), Some(texture)) = (fields.next(), fields.next()) else {
+        return Err(malformed());
+    };
+    let mut parsed = AttachSpec {
+        target: target.trim().to_owned(),
+        geo: PathBuf::from(geo),
+        texture: PathBuf::from(texture),
+        scale: 1.0,
+        display: None,
+        zoom: 0,
+    };
+    for field in fields {
+        match field.split_once('=') {
+            Some(("scale", value)) => {
+                parsed.scale = value
+                    .parse()
+                    .map_err(|_| format!("invalid attachment scale {value:?} in {spec:?}"))?;
+                if !parsed.scale.is_finite() || parsed.scale <= 0.0 {
+                    return Err(format!("attachment scale must be positive in {spec:?}"));
+                }
+            }
+            Some(("display", value)) => parsed.display = Some(PathBuf::from(value)),
+            Some(("zoom", value)) => {
+                parsed.zoom = value
+                    .parse()
+                    .map_err(|_| format!("invalid attachment zoom {value:?} in {spec:?}"))?;
+            }
+            _ => return Err(malformed()),
         }
-        (&rest[..idx], s)
-    } else {
-        (rest, 1.0)
+    }
+    Ok(parsed)
+}
+
+fn load_attachment(spec: &str) -> Result<WeaponAttachment, String> {
+    let read =
+        |path: &Path| std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()));
+    let spec = parse_attach_spec(spec)?;
+    let model = BedrockModel::parse(&read(&spec.geo)?, None)
+        .map_err(|e| format!("attachment {}: {e}", spec.geo.display()))?;
+    let texture = load_texture_file(&spec.texture)?;
+    let worn = WeaponAttachment::new(spec.target, model, texture, spec.scale);
+    let Some(path) = spec.display else {
+        return Ok(worn);
     };
-    let Some((geo_str, tex_str)) = paths_part.split_once(':') else {
-        return Err(format!(
-            "invalid --attach {spec:?}: expected <geo.json>:<tex.png>"
-        ));
-    };
-    Ok((
-        target.to_owned(),
-        PathBuf::from(geo_str),
-        PathBuf::from(tex_str),
-        scale,
-    ))
+    let display =
+        AttachmentDisplay::parse(&read(&path)?).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(worn.with_display(display, spec.zoom))
 }
 
 fn load_texture_file(path: &Path) -> Result<Arc<mc_render::assets::TexImage>, String> {
@@ -1198,45 +1234,18 @@ fn run_preview_weapon(args: &[String], subcmd: &str) -> ExitCode {
 
     let mut attachments = Vec::with_capacity(attach_specs.len());
     for spec in &attach_specs {
-        let (target, att_geo, att_tex, scale) = match parse_attach_spec(spec) {
-            Ok(v) => v,
+        match load_attachment(spec) {
+            Ok(worn) => {
+                overrides
+                    .show_bones
+                    .extend(worn.display().and_then(|display| display.adapter.clone()));
+                attachments.push(worn);
+            }
             Err(err) => {
                 eprintln!("mc-render {subcmd}: {err}");
                 return ExitCode::from(2);
             }
-        };
-        let att_bytes = match std::fs::read(&att_geo) {
-            Ok(b) => b,
-            Err(err) => {
-                eprintln!("mc-render {subcmd}: read {}: {err}", att_geo.display());
-                return ExitCode::FAILURE;
-            }
-        };
-        let att_model = match BedrockModel::parse(&att_bytes, None) {
-            Ok(m) => m,
-            Err(err) => {
-                eprintln!(
-                    "mc-render {subcmd}: attachment {}: {err}",
-                    att_geo.display()
-                );
-                return ExitCode::FAILURE;
-            }
-        };
-        let att_texture = match load_texture_file(&att_tex) {
-            Ok(t) => t,
-            Err(err) => {
-                eprintln!("mc-render {subcmd}: {err}");
-                return ExitCode::FAILURE;
-            }
-        };
-        let anchor = att_model.mount_anchor(&target);
-        attachments.push(WeaponAttachment {
-            target,
-            model: att_model,
-            texture: att_texture,
-            scale,
-            anchor,
-        });
+        }
     }
 
     let base_clip = if let Some(ref bname) = base_anim_name {
@@ -1338,8 +1347,9 @@ fn run_preview_weapon(args: &[String], subcmd: &str) -> ExitCode {
             extended_mag_level,
             ..GunState::default()
         };
-        let target_names: Vec<&str> = attachments.iter().map(|a| a.target.as_str()).collect();
-        gs.apply_attachment_targets(&target_names);
+        for worn in &attachments {
+            gs.wear(&worn.target, worn.display());
+        }
         Some(gs)
     } else {
         None
@@ -2369,7 +2379,7 @@ fn print_usage() {
                [--view sheet|gui|firstperson|thirdperson|left|right|front|back|fp+3p|ground|fixed|head|yaw,pitch]\n\
                [--turntable [sec]] [--fps <24..60>] [--duration <sec>] [--transparent] [--width <W> --height <H> --ssaa <1|2>]\n\
            mc-render preview-weapon|preview-entity --geo <model.geo.json> --texture <tex.png> --out <out.png|webp|mp4|webm|raw|->\n\
-               [--geo-name <id>] [--attach <bone>=<geo>:<tex>[:scale=1.0]]... [--anim <file.animation.json>]\n\
+               [--geo-name <id>] [--attach <bone>=<geo>:<tex>[:scale=1.0][:display=<display.json>][:zoom=<step>]]... [--anim <file.animation.json>]\n\
                [--default-anim <file.animation.json>] [--gun-data <file_data.json>] [--scenario <file.json>] [--scenario-sheet]\n\
                [--ammo <N>] [--bullet-in-barrel|--no-bullet-in-barrel] [--extended-mag <0..3>] [--can-slide|--no-can-slide] [--no-tacz-rules]\n\
                [--clip <name>] [--base-anim <clip>] [--additive] [--hands] [--fov <deg>]\n\

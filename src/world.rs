@@ -1048,6 +1048,7 @@ impl WorldScene {
     }
 
     /// Takes blocks out and gives back what stood there; places without a block are left out.
+    #[cfg(feature = "gpu")]
     pub(crate) fn take_blocks(&mut self, cells: &[[i32; 3]]) -> Vec<([i32; 3], u16)> {
         let mut taken = Vec::new();
         for &cell in cells {
@@ -1082,6 +1083,7 @@ impl WorldScene {
         seen
     }
 
+    #[cfg(feature = "gpu")]
     fn put_block(&mut self, [x, y, z]: [i32; 3], id: u16) {
         let chunk = self
             .chunks
