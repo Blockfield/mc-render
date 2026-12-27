@@ -26,8 +26,8 @@ pub use reel::{Reel, moments};
 
 /// Radius of the sun on the sky, wider than the real one for softer edges of shadows.
 const SUN_RADIUS_DEGREES: f32 = 0.8;
-/// Frames between two waits for the card, so that a long picture does not look like a hang.
-const SAMPLES_AT_ONCE: u32 = 16;
+/// Samples that one pass takes at most, so that a long picture does not look like a hang.
+const SAMPLES_AT_ONCE: u32 = 64;
 /// Side of a workgroup of the shader, in pixels.
 const GROUP: u32 = 8;
 /// How long one pass may hold a card that also draws the desktop.
@@ -35,9 +35,9 @@ const SHORT_PASS: Duration = Duration::from_millis(5);
 /// The haze is thickest this many blocks under the first camera.
 const HAZE_DEPTH: f32 = 4.0;
 
-/// Bits of things by the rays that meet them; rays to a light ask for the first one alone.
+/// Bits of things by the rays that meet them: those to a light, and all others.
 const SHADES: u8 = 1;
-const SEEN_ONLY: u8 = 2;
+const SEEN: u8 = 2;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -51,7 +51,7 @@ struct Params {
     zenith: [f32; 4],
     horizon: [f32; 4],
     size: [u32; 2],
-    sample: u32,
+    first: u32,
     bounces: u32,
     lamps: u32,
     haze: f32,
@@ -61,6 +61,8 @@ struct Params {
     flashes: u32,
     looks: u32,
     samples: u32,
+    end: u32,
+    pad: [u32; 3],
 }
 
 /// Sums over the samples of one pixel, as the shader leaves them.
@@ -294,8 +296,8 @@ impl Gpu {
         }
     }
 
-    /// Sorts the first `counts` triangles for rays, and the parts of `world` after them.
-    fn build(&self, corners: &Corners, counts: [u32; 2], world: Option<&mut World>) -> Built {
+    /// Sorts the first `counts` triangles for rays.
+    fn build(&self, corners: &Corners, counts: [u32; 2]) -> Built {
         let flags = [
             wgpu::AccelerationStructureGeometryFlags::OPAQUE,
             wgpu::AccelerationStructureGeometryFlags::NO_DUPLICATE_ANY_HIT_INVOCATION,
@@ -339,19 +341,14 @@ impl Gpu {
             blas: &blas,
             geometry: wgpu::BlasGeometries::TriangleGeometries(geometry.collect()),
         };
-        let built = Built {
-            blas: blas.clone(),
-            solid: counts[0],
-        };
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        if let Some(world) = world {
-            world.put(&built, SHADES);
-            encoder.build_acceleration_structures([&entry], [&world.tlas]);
-        } else {
-            encoder.build_acceleration_structures([&entry], []);
-        }
+        encoder.build_acceleration_structures([&entry], []);
         self.queue.submit([encoder.finish()]);
-        built
+        drop(entry);
+        Built {
+            blas,
+            solid: counts[0],
+        }
     }
 
     /// Puts on the card what a clip needs from its first frame to its last.
@@ -365,7 +362,7 @@ impl Gpu {
         let nothing = nothing();
         let raise = |pieces: &Pieces| {
             let corners = self.corners(pieces);
-            self.build(&corners, corners.counts, None)
+            self.build(&corners, corners.counts)
         };
         let ground = pieces(std::slice::from_ref(terrain), &nothing);
         let sky = pieces(std::slice::from_ref(clouds), &nothing);
@@ -403,7 +400,7 @@ impl Gpu {
         }
         let built = Built {
             solid: still.lying.counts[0],
-            ..self.build(&still.lying, counts.map(|n| n as u32 + 1), None)
+            ..self.build(&still.lying, counts.map(|n| n as u32 + 1))
         };
         if known.len() == LYING_KEPT {
             known.remove(0);
@@ -454,19 +451,27 @@ impl Gpu {
         pixels: &wgpu::Buffer,
     ) -> Result<Gathering, String> {
         let nothing = nothing();
-        let pieces = pieces(&moment.moving, &nothing);
+        let mut bodies = pieces(&moment.moving, &nothing);
+        let shining = some(&moment.moving, |mesh| &mesh.shining);
+        bodies[1].extend(&shining);
+        let shining = count(&shining);
         let mut lamps = lamps(&moment.moving);
         let flashes = lamps.len();
         lamps.extend(&still.lamps);
 
         let [clouds, lying, moving] = still.after;
         let mut world = World::new(&self.device);
-        world.put(&still.terrain, SHADES);
-        world.put(&still.clouds, SEEN_ONLY);
-        world.put(&self.lying(still, moment.lying)?, SHADES);
-        let corners = self.corners(&pieces);
-        self.build(&corners, corners.counts, Some(&mut world));
-        let bases: Vec<u32> = [0, clouds, lying, moving]
+        world.put(&still.terrain, SHADES | SEEN);
+        world.put(&still.clouds, SEEN);
+        world.put(&self.lying(still, moment.lying)?, SHADES | SEEN);
+        let corners = self.corners(&bodies);
+        let shading = [corners.counts[0], corners.counts[1] - shining];
+        world.put(&self.build(&corners, corners.counts), SEEN);
+        world.put(&self.build(&corners, shading), SHADES);
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        encoder.build_acceleration_structures([], [&world.tlas]);
+        self.queue.submit([encoder.finish()]);
+        let bases: Vec<u32> = [0, clouds, lying, moving, moving]
             .into_iter()
             .zip(&world.solid)
             .flat_map(|(first, solid)| [first, first + solid])
@@ -485,7 +490,7 @@ impl Gpu {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let surfaces: Vec<&[u8]> = pieces
+        let surfaces: Vec<&[u8]> = bodies
             .iter()
             .flatten()
             .map(|piece| as_bytes(piece))
@@ -579,31 +584,32 @@ impl Gpu {
             }
             self.queue.submit([encoder.finish()]);
         };
+        if !self.shared {
+            for first in samples.clone().step_by(SAMPLES_AT_ONCE as usize) {
+                params.first = first;
+                params.end = (first + SAMPLES_AT_ONCE).min(samples.end);
+                pass(&params, rows);
+            }
+            return Ok(());
+        }
         let mut band = 1;
         for sample in samples {
-            params.sample = sample;
-            if self.shared {
-                let mut row = 0;
-                while row < rows {
-                    params.row = row * GROUP;
-                    let height = band.min(rows - row);
-                    let start = Instant::now();
-                    pass(&params, height);
-                    self.wait()?;
-                    let spent = start.elapsed();
-                    std::thread::sleep(spent);
-                    row += height;
-                    band = if spent > SHORT_PASS {
-                        (band / 2).max(1)
-                    } else {
-                        band + 1
-                    };
-                }
-            } else {
-                pass(&params, rows);
-                if sample % SAMPLES_AT_ONCE == SAMPLES_AT_ONCE - 1 {
-                    self.wait()?;
-                }
+            (params.first, params.end) = (sample, sample + 1);
+            let mut row = 0;
+            while row < rows {
+                params.row = row * GROUP;
+                let height = band.min(rows - row);
+                let start = Instant::now();
+                pass(&params, height);
+                self.wait()?;
+                let spent = start.elapsed();
+                std::thread::sleep(spent);
+                row += height;
+                band = if spent > SHORT_PASS {
+                    (band / 2).max(1)
+                } else {
+                    band + 1
+                };
             }
         }
         Ok(())
@@ -698,8 +704,8 @@ struct World {
 }
 
 impl World {
-    /// Terrain, clouds, what lies still and what moves.
-    const PARTS: u32 = 4;
+    /// Terrain, clouds, what lies still, what moves, and the part of it that casts shadows.
+    const PARTS: u32 = 5;
 
     fn new(device: &wgpu::Device) -> Self {
         let tlas = device.create_tlas(&wgpu::CreateTlasDescriptor {
@@ -732,13 +738,15 @@ fn nothing() -> Triangles {
     }
 }
 
+/// One kind of triangles of all meshes that have it.
+fn some(meshes: &[Mesh], of: fn(&Mesh) -> &Triangles) -> Vec<&Triangles> {
+    let parts = meshes.iter().map(of);
+    parts.filter(|part| !part.corners.is_empty()).collect()
+}
+
 fn pieces<'a>(meshes: &'a [Mesh], nothing: &'a Triangles) -> Pieces<'a> {
-    let part = |of: fn(&Mesh) -> &Triangles| {
-        let mut found: Vec<&Triangles> = meshes
-            .iter()
-            .map(of)
-            .filter(|part| !part.corners.is_empty())
-            .collect();
+    let part = |of| {
+        let mut found = some(meshes, of);
         if found.is_empty() {
             found.push(nothing);
         }
@@ -808,7 +816,7 @@ fn params(camera: Camera, origin: [f64; 3], light: shot::Light) -> Params {
         zenith: with(mix([0.16, 0.22, 0.44], [0.16, 0.40, 1.0], day), 1.9),
         horizon: with(mix([1.0, 0.55, 0.32], [0.62, 0.80, 1.0], day), 1.9),
         size: [camera.width, camera.height],
-        sample: 0,
+        first: 0,
         bounces: 0,
         lamps: 0,
         haze: light.haze,
@@ -818,5 +826,7 @@ fn params(camera: Camera, origin: [f64; 3], light: shot::Light) -> Params {
         flashes: 0,
         looks: 0,
         samples: 0,
+        end: 0,
+        pad: [0; 3],
     }
 }

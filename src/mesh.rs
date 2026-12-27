@@ -75,11 +75,13 @@ pub struct Lamp {
     pub color: [f32; 3],
 }
 
-/// Triangles whose texture has no holes, and those a ray must look at texel by texel.
+/// Triangles without holes, and those a ray must look at texel by texel.
 #[derive(Debug, Default, Clone)]
 pub struct Mesh {
     pub solid: Triangles,
     pub pierced: Triangles,
+    /// Puffs that shine too brightly to cast a shadow; a ray to a light need not look at them.
+    pub shining: Triangles,
     pub lamps: Vec<Lamp>,
 }
 
@@ -91,20 +93,30 @@ impl Triangles {
 }
 
 impl Mesh {
+    fn parts(&self) -> [&Triangles; 3] {
+        [&self.solid, &self.pierced, &self.shining]
+    }
+
+    fn parts_mut(&mut self) -> [&mut Triangles; 3] {
+        [&mut self.solid, &mut self.pierced, &mut self.shining]
+    }
+
     pub(crate) fn extend(&mut self, other: &Self) {
         self.solid.extend(&other.solid);
         self.pierced.extend(&other.pierced);
+        self.shining.extend(&other.shining);
         self.lamps.extend_from_slice(&other.lamps);
     }
 
     /// Makes place for the triangles of other meshes.
     pub(crate) fn reserve<'a>(&mut self, others: impl Iterator<Item = &'a Self>) {
-        let [mut solid, mut pierced] = [0; 2];
+        let mut counts = [0; 3];
         for other in others {
-            solid += other.solid.corners.len();
-            pierced += other.pierced.corners.len();
+            for (count, part) in counts.iter_mut().zip(other.parts()) {
+                *count += part.corners.len();
+            }
         }
-        for (part, more) in [(&mut self.solid, solid), (&mut self.pierced, pierced)] {
+        for (part, more) in self.parts_mut().into_iter().zip(counts) {
             part.corners.reserve(more);
             part.surfaces.reserve(more);
         }
@@ -113,10 +125,7 @@ impl Mesh {
     /// Adds another mesh moved by `shift`.
     pub(crate) fn extend_moved(&mut self, other: &Self, shift: Point) {
         let moved = |point: Point| std::array::from_fn(|i| point[i] + shift[i]);
-        for (part, more) in [
-            (&mut self.solid, &other.solid),
-            (&mut self.pierced, &other.pierced),
-        ] {
+        for (part, more) in self.parts_mut().into_iter().zip(other.parts()) {
             let corners = more.corners.iter().map(|corners| corners.map(moved));
             part.corners.extend(corners);
             part.surfaces.extend_from_slice(&more.surfaces);
@@ -129,14 +138,14 @@ impl Mesh {
 
     /// Gives every texture the number that `ids` lists for its old one.
     pub(crate) fn renumber(&mut self, ids: &[u32]) {
-        for part in [&mut self.solid, &mut self.pierced] {
+        for part in self.parts_mut() {
             for surface in &mut part.surfaces {
                 surface.texture = ids[surface.texture as usize];
             }
         }
     }
 
-    /// Adds a polygon of three or four corners that turn around `normal`.
+    /// Adds a convex polygon whose corners turn around `normal`.
     pub fn polygon(
         &mut self,
         corners: &[Point],
@@ -151,11 +160,22 @@ impl Mesh {
         }
         let normal = normal.map(|v| v / length);
         let (texture, image) = texture;
-        let pierced = image.has_transparent || finish.flags & (GLASS | WATER | PUFF) != 0;
-        let (into, lift) = if pierced {
-            (&mut self.pierced, OVERLAY_LIFT)
+        let partly = finish.flags & (GLASS | WATER | PUFF) != 0;
+        let lift = if image.has_transparent || partly {
+            OVERLAY_LIFT
         } else {
-            (&mut self.solid, 0.0)
+            0.0
+        };
+        let into = if finish.flags & PUFF != 0 && finish.emission >= 1.0 {
+            &mut self.shining
+        } else if partly {
+            &mut self.pierced
+        } else {
+            match Holes::of(image, uvs) {
+                Holes::None => &mut self.solid,
+                Holes::Some => &mut self.pierced,
+                Holes::Everywhere => return,
+            }
         };
         let lifted = |i: usize| std::array::from_fn(|k| corners[i][k] + normal[k] * lift);
         for last in 2..corners.len() {
@@ -170,6 +190,47 @@ impl Mesh {
                 emission: finish.emission,
                 gloss: finish.gloss,
             });
+        }
+    }
+}
+
+/// Texels of a face that cut holes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Holes {
+    None,
+    Some,
+    Everywhere,
+}
+
+/// How far, in texels, a face may reach over the edge of one it does not show.
+const OVER_EDGE: f32 = 0.001;
+/// Alpha of the faintest texel that stops a ray.
+const STOPS: u8 = 128;
+
+impl Holes {
+    /// Looks at the texels around the corners of a face.
+    fn of(image: &TexImage, uvs: &[[f32; 2]]) -> Self {
+        if !image.has_transparent {
+            return Self::None;
+        }
+        let [columns, rows] = [(0, image.w), (1, image.h)].map(|(axis, side)| {
+            let ends = uvs.iter().map(|uv| uv[axis] * side as f32);
+            let low = ends.clone().fold(f32::MAX, f32::min) + OVER_EDGE;
+            let high = ends.fold(f32::MIN, f32::max) - OVER_EDGE;
+            let last = side - 1;
+            (low.max(0.0) as usize).min(last)..=(high.max(low).max(0.0) as usize).min(last)
+        });
+        let mut stops = rows.flat_map(|y| {
+            let row = y * image.w;
+            image.pix[row + columns.start()..=row + columns.end()]
+                .iter()
+                .map(|texel| texel.a >= STOPS)
+        });
+        let first = stops.next();
+        match first {
+            Some(first) if stops.any(|next| next != first) => Self::Some,
+            Some(false) => Self::Everywhere,
+            _ => Self::None,
         }
     }
 }
@@ -240,14 +301,53 @@ mod tests {
     fn a_quad_with_holes_is_lifted_off_the_face_below() {
         let mut mesh = Mesh::default();
         let uvs = [[0.0; 2]; 4];
+        let mut torn = image(255);
+        (torn.w, torn.has_transparent) = (2, true);
+        torn.pix.push(Texel::default());
+        let across = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
         let up = [0.0, 2.0, 0.0];
         mesh.polygon(&SQUARE, &uvs, up, (0, &image(255)), Finish::default());
-        mesh.polygon(&SQUARE, &uvs, up, (1, &image(0)), Finish::default());
+        mesh.polygon(&SQUARE, &across, up, (1, &torn), Finish::default());
         assert_eq!(mesh.solid.corners.len(), 2);
         assert_eq!(mesh.pierced.corners.len(), 2);
         assert_eq!(mesh.solid.surfaces[0].normal, [0.0, 1.0, 0.0]);
         assert_eq!(mesh.solid.corners[0][0][1], 0.0);
         assert_eq!(mesh.pierced.corners[0][0][1], OVERLAY_LIFT);
+    }
+
+    #[test]
+    fn only_faces_with_holes_in_them_are_pierced() {
+        let mut skin = image(255);
+        (skin.w, skin.has_transparent) = (3, true);
+        skin.pix.push(Texel::default());
+        skin.pix.push(Texel::default());
+        let face = |from: f32, to: f32| {
+            let ends = [[from, 0.0], [to, 0.0], [to, 1.0], [from, 1.0]];
+            let uvs = ends.map(|[u, v]| [u / 3.0, v]);
+            let mut mesh = Mesh::default();
+            let up = [0.0, 1.0, 0.0];
+            mesh.polygon(&SQUARE, &uvs, up, (0, &skin), Finish::default());
+            [mesh.solid, mesh.pierced].map(|part| part.corners.len())
+        };
+        assert_eq!(face(0.0, 1.0), [2, 0]);
+        assert_eq!(face(0.0, 2.0), [0, 2]);
+        assert_eq!(face(1.0, 3.0), [0, 0]);
+    }
+
+    #[test]
+    fn puffs_brighter_than_light_cast_no_shadow() {
+        let mut mesh = Mesh::default();
+        for emission in [0.9, 1.0] {
+            let finish = Finish {
+                flags: PUFF,
+                emission,
+                ..Finish::default()
+            };
+            let up = [0.0, 1.0, 0.0];
+            mesh.polygon(&SQUARE, &[[0.0; 2]; 4], up, (0, &image(255)), finish);
+        }
+        assert_eq!(mesh.pierced.corners.len(), 2);
+        assert_eq!(mesh.shining.corners.len(), 2);
     }
 
     #[test]

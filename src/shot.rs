@@ -6,10 +6,11 @@ use rayon::prelude::*;
 use serde::Deserialize;
 
 use crate::assets::{CloudPattern, TexImage, Texel};
-use crate::effects::{Effects, Lying, Prop};
+use crate::effects::{Effects, Lying, Picture, Prop};
 use crate::ground::{Around, Ground};
 use crate::math::Affine3x4;
 use crate::mesh::{Finish, LEAF, Mesh, Point, Textures};
+use crate::packed;
 use crate::person::{Cast, HeldModel, PersonTile};
 use crate::renderer::Camera;
 
@@ -153,10 +154,19 @@ pub struct Stage {
     pub lying: Lying,
     cast: Cast,
     props: Vec<Arc<HeldModel>>,
-    effect_images: Vec<Arc<TexImage>>,
+    effect_images: Vec<Picture>,
 }
 
 impl Shot {
+    /// A shot from a file, JSON or packed.
+    pub fn read(path: &Path) -> Result<Self, String> {
+        if path.extension().is_some_and(|kind| kind == "json") {
+            let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+            return Self::parse(&bytes);
+        }
+        packed::read(path)
+    }
+
     pub fn parse(bytes: &[u8]) -> Result<Self, String> {
         let shot: Self = serde_json::from_slice(bytes).map_err(|e| format!("invalid shot: {e}"))?;
         shot.checked()
@@ -257,8 +267,8 @@ impl Stage {
         let effect_images = shot.effects.load()?;
         cast.register(&mut images);
         props.iter().for_each(|prop| prop.register(&mut images));
-        for image in &effect_images {
-            images.id(image);
+        for picture in &effect_images {
+            images.id(&picture.image);
         }
         Ok(Self {
             origin,
