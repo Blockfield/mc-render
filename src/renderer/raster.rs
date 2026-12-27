@@ -2482,11 +2482,15 @@ impl<'a> Builder<'a> {
     ) {
         let scene = self.world;
         let mut lit = rustc_hash::FxHashSet::default();
+        let mut polishes = FxHashMap::default();
         for face in self.faces.drain(..) {
             let image = &self.textures.list[face.tex as usize];
-            let def = &scene.defs
-                [scene.block_id_at(face.block[0], face.block[1], face.block[2]) as usize];
             let [x, y, z] = face.block;
+            let block = scene.block_id_at(x, y, z);
+            let def = &scene.defs[block as usize];
+            let polish = *polishes
+                .entry(block)
+                .or_insert_with(|| crate::mesh::polished(crate::mesh::polish_of(&def.name)));
             let tint = scene
                 .resolve_tint(face.tint_kind, def.tint_param, x, y, z)
                 .unwrap_or_else(|| face.tint.map(|t| f32::from(t) / 255.));
@@ -2513,7 +2517,7 @@ impl<'a> Builder<'a> {
                     .filter(|(on, _)| *on)
                     .map(|(_, bit)| bit)
                     .sum::<u32>()
-                    | crate::mesh::polished(crate::mesh::polish_of(&def.name)),
+                    | polish,
                 tint: tint.map(|v| v.powf(2.2)),
                 emission: f32::from(level.max(if glows { 8 } else { 0 })) / 15.,
                 gloss: 0.,

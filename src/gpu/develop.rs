@@ -81,6 +81,10 @@ impl Grade {
         }
     }
 
+    pub(super) fn flares(&self) -> bool {
+        self.flare > 0.0
+    }
+
     pub fn of(shot: &Shot, frame: usize) -> Self {
         let filters = shot.filters_at(shot.second_at(frame * shot.shutter.moments));
         let stops = shot.light.exposure;
@@ -229,7 +233,7 @@ fn add_glow(light: &mut [Rgb], width: usize, grade: &Grade) -> f32 {
         })
         .collect();
     let exposure = adapted(&small, w, h, grade.adapt);
-    let streaks = if grade.flare > 0.0 {
+    let streaks = if grade.flares() {
         streaked(&small, w)
     } else {
         Vec::new()
@@ -254,7 +258,7 @@ fn add_glow(light: &mut [Rgb], width: usize, grade: &Grade) -> f32 {
             let row = |y: usize| spill[y * w + x0][i] * (1.0 - fx) + spill[y * w + x1][i] * fx;
             let around = row(y0) * (1.0 - fy) + row(y1) * fy;
             c[i] += (around - c[i]) * grade.glow;
-            if grade.flare > 0.0 {
+            if grade.flares() {
                 let row =
                     |y: usize| streaks[y * w + x0][i] * (1.0 - fx) + streaks[y * w + x1][i] * fx;
                 c[i] += (row(y0) * (1.0 - fy) + row(y1) * fy) * grade.flare;

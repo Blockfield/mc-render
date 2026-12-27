@@ -94,7 +94,7 @@ impl Default for Light {
 }
 
 /// Effects on top of plain light, each of its own strength; without any the picture is as in the game.
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Shaders {
     /// How far the brighter texels of a face stand out of it.
@@ -443,11 +443,16 @@ impl Stage {
         for picture in &effect_images {
             images.id(&picture.image);
         }
+        let mut lying = shot.effects.lying(&effect_images, origin, &images);
+        if shot.shaders.relief > 0.0 {
+            terrain.grained();
+            lying.mesh.grained();
+        }
         Ok(Self {
             origin,
             terrain,
             clouds,
-            lying: shot.effects.lying(&effect_images, origin, &images),
+            lying,
             images,
             standing,
             air,
@@ -485,6 +490,9 @@ impl Stage {
         pieces.push(self.flying(shot, moment));
         let view = shot.camera_at(moment).basis_echo().1;
         pieces.push(self.air.moving(shot.second_at(moment), &view, self.origin));
+        if shot.shaders.relief > 0.0 {
+            pieces.par_iter_mut().for_each(Mesh::grained);
+        }
         pieces
     }
 

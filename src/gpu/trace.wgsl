@@ -1,5 +1,8 @@
 enable wgpu_ray_query;
 
+// Without effects the card gets a program that has none of them.
+override EFFECTS: bool = true;
+
 struct Params {
     eye: vec4f,
     right: vec4f,
@@ -585,7 +588,7 @@ struct Polish { even: f32, metal: bool, mirrors: vec3f }
 
 fn polish_at(s: Surface, albedo: vec3f, n: vec3f, dir: vec3f) -> Polish {
     let own = f32((s.flags >> 8u) & 127u) / 127.0;
-    if params.shine <= 0.0 || own <= 0.0 || (s.flags & DULL) != 0u { return Polish(0.0, false, vec3f(0.0)); }
+    if !EFFECTS || params.shine <= 0.0 || own <= 0.0 || (s.flags & DULL) != 0u { return Polish(0.0, false, vec3f(0.0)); }
     let metal = own >= METAL;
     let straight = select(vec3f(0.04), max(albedo, vec3f(0.35)), metal);
     let aside = pow(1.0 - clamp(-dot(dir, n), 0.0, 1.0), 5.0);
@@ -600,7 +603,7 @@ fn glint(polish: Polish, n: vec3f, dir: vec3f, to_sun: vec3f) -> vec3f {
 
 // The normal of a face whose brighter texels stand out; far away, where texels are too small to tell apart, it is flat.
 fn embossed(s: Surface, uv: vec2f, n: vec3f, p: vec3f) -> vec3f {
-    if params.relief <= 0.0 || (s.flags & DULL) != 0u { return n; }
+    if !EFFECTS || params.relief <= 0.0 || (s.flags & DULL) != 0u { return n; }
     // How large a pixel is on the face, in texels of a block.
     let seen = distance(p, params.eye.xyz) * 32.0 * length(params.up.xyz) / f32(params.size.y);
     let deep = params.relief * RELIEF_DEEP * (1.0 - smoothstep(0.3, 1.0, seen));

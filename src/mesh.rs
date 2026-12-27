@@ -98,7 +98,7 @@ pub(crate) fn dot(a: Point, b: Point) -> f32 {
 
 /// Which way the texture of a face runs, for the upper half of its flags: the turn of its rows from
 /// the first axis that the shader makes of the normal, and whether it is mirrored.
-fn grain(corners: &[Point], uvs: &[[f32; 2]], n: Point) -> u32 {
+fn grain(corners: &[Point; 3], uvs: &[[f32; 2]; 3], n: Point) -> u32 {
     let [a, b]: [Point; 2] = [1, 2].map(|i| std::array::from_fn(|k| corners[i][k] - corners[0][k]));
     let [da, db] = [1, 2].map(|i| [0, 1].map(|k| uvs[i][k] - uvs[0][k]));
     let area = da[0] * db[1] - da[1] * db[0];
@@ -234,6 +234,17 @@ impl Mesh {
         }));
     }
 
+    /// Tells every face which way its texture runs, which only the relief of [`crate::shot::Shaders`] needs.
+    pub(crate) fn grained(&mut self) {
+        for part in [&mut self.solid, &mut self.pierced] {
+            for (corners, surface) in part.corners.iter().zip(&mut part.surfaces) {
+                if surface.flags & PUFF == 0 {
+                    surface.flags |= grain(corners, &surface.uv, surface.normal);
+                }
+            }
+        }
+    }
+
     /// Gives every texture the number that `ids` lists for its old one.
     pub(crate) fn renumber(&mut self, ids: &[u32]) {
         for part in self.parts_mut() {
@@ -275,11 +286,6 @@ impl Mesh {
                 Holes::Everywhere => return,
             }
         };
-        let flags = if finish.flags & PUFF == 0 && corners.len() > 2 {
-            finish.flags | grain(corners, uvs, normal)
-        } else {
-            finish.flags
-        };
         let lifted = |i: usize| std::array::from_fn(|k| corners[i][k] + normal[k] * lift);
         for last in 2..corners.len() {
             let turn = [0, last - 1, last];
@@ -289,7 +295,7 @@ impl Mesh {
                 normal,
                 texture,
                 tint: finish.tint,
-                flags,
+                flags: finish.flags,
                 emission: finish.emission,
                 gloss: finish.gloss,
             });
@@ -443,6 +449,7 @@ mod tests {
             let mut mesh = Mesh::default();
             let up = [0.0, 1.0, 0.0];
             mesh.polygon(&SQUARE, &uvs, up, (0, &image(255)), Finish::default());
+            mesh.grained();
             mesh.solid
                 .surfaces
                 .iter()

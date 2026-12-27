@@ -36,6 +36,8 @@ struct Step {
     pipeline: wgpu::ComputePipeline,
     group: wgpu::BindGroup,
     groups: [u32; 2],
+    /// Only a picture with streaks needs it.
+    flares: bool,
 }
 
 /// The light of a frame as halves, three to a pixel.
@@ -121,6 +123,7 @@ impl Finisher {
                 pipeline,
                 group,
                 groups: groups.map(|side| side.div_ceil(GROUP)),
+                flares: entry == "streak",
             }
         };
 
@@ -199,7 +202,7 @@ impl Finisher {
         }
         {
             let mut pass = encoder.begin_compute_pass(&Default::default());
-            for step in &self.steps {
+            for step in self.steps.iter().filter(|s| !s.flares || grade.flares()) {
                 pass.set_pipeline(&step.pipeline);
                 pass.set_bind_group(0, &step.group, &[]);
                 pass.dispatch_workgroups(step.groups[0], step.groups[1], 1);

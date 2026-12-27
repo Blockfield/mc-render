@@ -85,6 +85,10 @@ fn smear(@builtin(global_invocation_id) id: vec3u) {
 
 @compute @workgroup_size(1)
 fn meter() {
+    if params.grade.adapt <= 0.0 {
+        metered[0] = 1.0;
+        return;
+    }
     var stops = 0.0;
     for (var i = 0u; i < METERED.x * METERED.y; i++) {
         let place = (2u * vec2u(i % METERED.x, i / METERED.x) + 1u) * params.small / (2u * METERED);
@@ -136,9 +140,12 @@ fn tone(@builtin(global_invocation_id) id: vec3u) {
     let grade = params.grade;
     let off = (vec2f(id.xy) + 0.5) / vec2f(params.size) - 0.5;
     let exposure = grade.exposure * adapted[0] * (1.0 - grade.corners * pow(2.0 * dot(off, off), 1.5));
-    let left = mix(streaks[low.y * row + low.x].rgb, streaks[high.y * row + low.x].rgb, part.y);
-    let right = mix(streaks[low.y * row + high.x].rgb, streaks[high.y * row + high.x].rgb, part.y);
-    let streaked = mix(left, right, part.x) * grade.flare;
+    var streaked = vec3f(0.0);
+    if grade.flare > 0.0 {
+        let left = mix(streaks[low.y * row + low.x].rgb, streaks[high.y * row + low.x].rgb, part.y);
+        let right = mix(streaks[low.y * row + high.x].rgb, streaks[high.y * row + high.x].rgb, part.y);
+        streaked = mix(left, right, part.x) * grade.flare;
+    }
     let lit = (mix(light_at(id.xy), mix(above, below, part.y), grade.glow) + streaked) * exposure;
     let c = curve(max(lit, vec3f(0.0)) * 2.0) / curve(vec3f(11.2));
     let grey = dot(c, LUMA);
@@ -146,7 +153,8 @@ fn tone(@builtin(global_invocation_id) id: vec3u) {
     let tint = mix(grade.shadows, grade.lights, min(sqrt(max(grey, 0.0)) / LIGHTS, 1.0));
     let v = pow(min(vivid * tint, vec3f(1.0)), vec3f(1.0 / 2.2));
     let deep = mix(v, v * v * (3.0 - 2.0 * v), grade.contrast);
-    let grain = (lot(id.x, id.y) + lot(id.x + 7919u, id.y) - 1.0) * grade.grain;
+    var grain = 0.0;
+    if grade.grain > 0.0 { grain = (lot(id.x, id.y) + lot(id.x + 7919u, id.y) - 1.0) * grade.grain; }
     let shown = deep + grain * (1.0 - deep);
     toned[id.y * params.size.x + id.x] = vec4f(clamp(shown, vec3f(0.0), vec3f(1.0)), 1.0);
 }
