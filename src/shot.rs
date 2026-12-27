@@ -314,6 +314,7 @@ impl Stage {
         }
         for (prop, model) in shot.props.iter().zip(&self.props) {
             if let Some(place) = prop.place(moment, self.origin) {
+                let place = place.mul(&model.size());
                 model.add(&model.at_rest(), &place, &mut mesh, &self.images);
             }
         }
@@ -461,6 +462,59 @@ mod tests {
             }),
             [1, 1, 0, 0]
         );
+    }
+
+    #[test]
+    fn a_gun_on_its_own_is_as_large_as_its_scale_says() {
+        let folder = std::env::temp_dir().join(format!("mc-render-prop-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let (geo, texture) = (folder.join("gun.json"), folder.join("gun.png"));
+        std::fs::write(
+            &geo,
+            r#"{"format_version": "1.12.0", "minecraft:geometry": [{
+                "description": {"identifier": "geometry.gun", "texture_width": 16, "texture_height": 16},
+                "bones": [{"name": "gun", "pivot": [0, 0, 0],
+                    "cubes": [{"origin": [-1, 0, -16], "size": [2, 2, 32], "uv": [0, 0]}]}]}]}"#,
+        )
+        .unwrap();
+        let mut picture = png::Encoder::new(std::fs::File::create(&texture).unwrap(), 1, 1);
+        picture.set_color(png::ColorType::Rgba);
+        let mut picture = picture.write_header().unwrap();
+        picture.write_image_data(&[255; 4]).unwrap();
+        picture.finish().unwrap();
+        let length = |scale: f64| {
+            let shot = serde_json::json!({
+                "world": "w", "camera": {"x": 0, "y": 0, "z": 0},
+                "props": [{"model": {"gun": {"geo": geo, "texture": texture, "scale": scale}},
+                    "frames": [[0, 0, 0, 0, 0, 0]]}],
+            });
+            let shot = Shot::parse(shot.to_string().as_bytes()).unwrap();
+            let models = shot.props.iter().map(|prop| &prop.model);
+            let props = HeldModel::load_all(models, None).unwrap();
+            let mut images = Textures::default();
+            props.iter().for_each(|prop| prop.register(&mut images));
+            let stage = Stage {
+                origin: [0.0; 3],
+                terrain: Mesh::default(),
+                clouds: Mesh::default(),
+                images,
+                lying: Lying::default(),
+                standing: Vec::new(),
+                cast: Cast::load(&[], None).unwrap(),
+                props,
+                effect_images: Vec::new(),
+            };
+            let pieces = stage.moving(&shot, 0);
+            let along = pieces
+                .iter()
+                .flat_map(|piece| piece.solid.corners.iter().flatten())
+                .map(|corner| corner[2]);
+            along.clone().fold(f32::MIN, f32::max) - along.fold(f32::MAX, f32::min)
+        };
+        let (whole, smaller) = (length(1.0), length(0.6));
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert!((whole - 2.0).abs() < 1e-3, "{whole}");
+        assert!((smaller - 1.2).abs() < 1e-3, "{smaller}");
     }
 
     #[test]
