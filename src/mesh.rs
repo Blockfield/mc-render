@@ -19,11 +19,53 @@ pub const BALL: u32 = 32;
 /// Looks up at the open sky, so that rain and snow reach it.
 pub const OPEN: u32 = 64;
 const TURN_SHIFT: u32 = 16;
+/// Set where the texture of a face is a mirror picture.
+const MIRRORED: u32 = 1 << 31;
+/// Turns of a texture that are told apart.
+const TURNS: f32 = 32768.0;
 
 /// Flags of a ball turned by `radians` around the line of sight.
 pub fn ball(radians: f64) -> u32 {
     let part = (radians / std::f64::consts::TAU).rem_euclid(1.0);
     PUFF | BALL | (((part * 65536.0) as u32 & 0xffff) << TURN_SHIFT)
+}
+
+pub(crate) fn cross(a: Point, b: Point) -> Point {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+pub(crate) fn dot(a: Point, b: Point) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// Which way the texture of a face runs, for the upper half of its flags: the turn of its rows from
+/// the first axis that the shader makes of the normal, and whether it is mirrored.
+fn grain(corners: &[Point], uvs: &[[f32; 2]], n: Point) -> u32 {
+    let [a, b]: [Point; 2] = [1, 2].map(|i| std::array::from_fn(|k| corners[i][k] - corners[0][k]));
+    let [da, db] = [1, 2].map(|i| [0, 1].map(|k| uvs[i][k] - uvs[0][k]));
+    let area = da[0] * db[1] - da[1] * db[0];
+    let along = |axis: usize| -> Point {
+        std::array::from_fn(|k| (a[k] * db[axis] - b[k] * da[axis]) * area.signum())
+    };
+    let (rows, columns) = (along(1), along(0).map(|v| -v));
+    let sign = if n[2] >= 0.0 { 1.0 } else { -1.0 };
+    let part = -1.0 / (sign + n[2]);
+    let across = [
+        1.0 + sign * n[0] * n[0] * part,
+        sign * n[0] * n[1] * part,
+        -sign * n[0],
+    ];
+    let turn = dot(rows, cross(n, across)).atan2(dot(rows, across)) / std::f32::consts::TAU;
+    let mirrored = if dot(cross(n, rows), columns) < 0.0 {
+        MIRRORED
+    } else {
+        0
+    };
+    mirrored | (((turn.rem_euclid(1.0) * TURNS) as u32 % TURNS as u32) << TURN_SHIFT)
 }
 
 /// Holes and overlays lie this far in front of the face they share a plane with.
@@ -179,6 +221,11 @@ impl Mesh {
                 Holes::Everywhere => return,
             }
         };
+        let flags = if finish.flags & PUFF == 0 && corners.len() > 2 {
+            finish.flags | grain(corners, uvs, normal)
+        } else {
+            finish.flags
+        };
         let lifted = |i: usize| std::array::from_fn(|k| corners[i][k] + normal[k] * lift);
         for last in 2..corners.len() {
             let turn = [0, last - 1, last];
@@ -188,7 +235,7 @@ impl Mesh {
                 normal,
                 texture,
                 tint: finish.tint,
-                flags: finish.flags,
+                flags,
                 emission: finish.emission,
                 gloss: finish.gloss,
             });
@@ -334,6 +381,31 @@ mod tests {
         assert_eq!(face(0.0, 1.0), [2, 0]);
         assert_eq!(face(0.0, 2.0), [0, 2]);
         assert_eq!(face(1.0, 3.0), [0, 0]);
+    }
+
+    #[test]
+    fn a_face_knows_which_way_its_texture_runs() {
+        let flags = |uvs: [[f32; 2]; 4]| {
+            let mut mesh = Mesh::default();
+            let up = [0.0, 1.0, 0.0];
+            mesh.polygon(&SQUARE, &uvs, up, (0, &image(255)), Finish::default());
+            mesh.solid
+                .surfaces
+                .iter()
+                .map(|s| s.flags)
+                .collect::<Vec<_>>()
+        };
+        let straight = flags([[0., 0.], [1., 0.], [1., 1.], [0., 1.]]);
+        let turned = flags([[0., 1.], [0., 0.], [1., 0.], [1., 1.]]);
+        let mirrored = flags([[1., 0.], [0., 0.], [0., 1.], [1., 1.]]);
+        assert!([&straight, &turned, &mirrored].iter().all(|f| f[0] == f[1]));
+        let turn = |flags: &[u32]| (flags[0] & !MIRRORED) >> TURN_SHIFT;
+        let quarter = (turn(&turned) + TURNS as u32 - turn(&straight)) % TURNS as u32;
+        assert!(
+            [8192, 24576].iter().any(|q| quarter.abs_diff(*q) <= 1),
+            "{quarter}"
+        );
+        assert_ne!(straight[0] & MIRRORED, mirrored[0] & MIRRORED);
     }
 
     #[test]

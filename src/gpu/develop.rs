@@ -1,7 +1,9 @@
 //! Turns the light of a frame into a picture: filter, glow around bright places, tone and colour.
+use bytemuck::{Pod, Zeroable};
 use rayon::prelude::*;
 
 use super::Pixel;
+use crate::shot::{Shot, Style};
 
 pub type Rgb = [f32; 3];
 
@@ -10,11 +12,84 @@ const KERNEL: [f32; 3] = [0.375, 0.25, 0.0625];
 const PASSES: usize = 5;
 /// From this many samples on, the filter leaves the picture alone.
 const CLEAN_SAMPLES: f32 = 512.0;
-const GLOW_SHARE: f32 = 0.06;
-pub(super) const EXPOSURE: f32 = 0.55;
+const EXPOSURE: f32 = 0.55;
 /// Radii of the glow, in blocks of 4 pixels of a picture 1080 pixels high.
 pub(super) const GLOW_RADII: [usize; 3] = [2, 6, 18];
-const SATURATION: f32 = 1.28;
+/// Brightness from which the tint of lights has taken over from that of shadows.
+const LIGHTS: f32 = 0.7;
+
+/// How light becomes colour on the picture. The shader reads it as it lies here.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub struct Grade {
+    /// Tint of dark places, and how colourful the picture is.
+    shadows: Rgb,
+    saturation: f32,
+    lights: Rgb,
+    /// How much darker shadows and lighter lights are, 0 to 1.
+    contrast: f32,
+    /// Colour of what bright places spill over their neighbours, and how much of it.
+    spill: Rgb,
+    glow: f32,
+    exposure: f32,
+    /// How much darker the corners are.
+    corners: f32,
+    /// The brightness of black.
+    black: f32,
+    /// How strong the grain is.
+    grain: f32,
+    /// Makes the grain of every frame another one.
+    frame: u32,
+    pad: [u32; 3],
+}
+
+impl Grade {
+    pub fn new(style: Style, stops: f32, frame: u32) -> Self {
+        let game = Self {
+            shadows: [1.0; 3],
+            saturation: 1.28,
+            lights: [1.0; 3],
+            contrast: 0.0,
+            spill: [1.0; 3],
+            glow: 0.06,
+            exposure: EXPOSURE * stops.exp2(),
+            corners: 0.0,
+            black: 0.0,
+            grain: 0.0,
+            frame,
+            pad: [0; 3],
+        };
+        match style {
+            Style::Game => game,
+            Style::Cinema => Self {
+                shadows: [0.70, 0.98, 1.20],
+                saturation: 1.05,
+                lights: [1.12, 1.0, 0.80],
+                contrast: 0.55,
+                spill: [1.25, 0.95, 0.75],
+                glow: 0.10,
+                corners: 0.35,
+                black: 0.012,
+                grain: 0.022,
+                ..game
+            },
+            Style::Real => Self {
+                shadows: [0.97, 1.0, 1.0],
+                saturation: 0.80,
+                lights: [1.04, 1.0, 0.94],
+                contrast: 0.4,
+                glow: 0.05,
+                corners: 0.25,
+                grain: 0.010,
+                ..game
+            },
+        }
+    }
+
+    pub fn of(shot: &Shot, frame: usize) -> Self {
+        Self::new(shot.style, shot.light.exposure, frame as u32)
+    }
+}
 
 /// One pixel as the filter compares it with its neighbours.
 #[derive(Clone, Copy)]
@@ -32,13 +107,14 @@ fn scaled(v: [f32; 4], by: f32) -> Rgb {
     [v[0] * by, v[1] * by, v[2] * by]
 }
 
-/// 8-bit RGB rows of a frame `width` pixels wide; `stops` brightens or darkens it.
-pub fn develop(mut light: Vec<Rgb>, width: usize, stops: f32) -> Vec<u8> {
-    add_glow(&mut light, width);
-    let exposure = EXPOSURE * stops.exp2();
+/// 8-bit RGB rows of a frame `width` pixels wide.
+pub fn develop(mut light: Vec<Rgb>, width: usize, grade: &Grade) -> Vec<u8> {
+    add_glow(&mut light, width, grade);
+    let height = light.len() / width;
     light
         .par_iter()
-        .flat_map_iter(|c| tone(c.map(|v| v * exposure)))
+        .enumerate()
+        .flat_map_iter(|(at, c)| tone(*c, [at % width, at / width], [width, height], grade))
         .collect()
 }
 
@@ -130,7 +206,7 @@ pub(super) fn glow_reach(radius: usize, height: usize) -> usize {
 }
 
 /// Bright places spill over their neighbours, as in a lens.
-fn add_glow(light: &mut [Rgb], width: usize) {
+fn add_glow(light: &mut [Rgb], width: usize, grade: &Grade) {
     let height = light.len() / width;
     let (w, h) = (width.div_ceil(4), height.div_ceil(4));
     let mut small: Vec<Rgb> = (0..w * h)
@@ -169,7 +245,7 @@ fn add_glow(light: &mut [Rgb], width: usize) {
         for i in 0..3 {
             let row = |y: usize| spill[y * w + x0][i] * (1.0 - fx) + spill[y * w + x1][i] * fx;
             let around = row(y0) * (1.0 - fy) + row(y1) * fy;
-            c[i] += (around - c[i]) * GLOW_SHARE;
+            c[i] += (around * grade.spill[i] - c[i]) * grade.glow;
         }
     });
 }
@@ -208,16 +284,38 @@ fn blurred(from: &[Rgb], w: usize, h: usize, radius: usize) -> Vec<Rgb> {
     now
 }
 
-/// Hable's filmic curve for each channel, then a little more colour.
-fn tone(c: Rgb) -> [u8; 3] {
+/// An even number from 0 to 1 for a pixel of a frame.
+fn lot(x: usize, y: usize, frame: u32) -> f32 {
+    let mut v = (x as u32)
+        .wrapping_mul(0x9E37_79B1)
+        .wrapping_add((y as u32).wrapping_mul(0x85EB_CA77))
+        .wrapping_add(frame.wrapping_mul(0xC2B2_AE3D));
+    v = (v ^ (v >> 15)).wrapping_mul(0x2C1B_3C6D);
+    v = (v ^ (v >> 12)).wrapping_mul(0x297A_2D39);
+    v ^= v >> 15;
+    (v >> 8) as f32 / 16_777_216.0
+}
+
+/// Hable's filmic curve for each channel, then the colours of the grade.
+fn tone(c: Rgb, [x, y]: [usize; 2], size: [usize; 2], grade: &Grade) -> [u8; 3] {
     let curve =
         |x: f32| ((x * (0.22 * x + 0.03) + 0.002) / (x * (0.22 * x + 0.3) + 0.06)) - 0.002 / 0.06;
     let white = curve(11.2);
-    let c = c.map(|v| curve(v.max(0.0) * 2.0) / white);
+    let off = |v: usize, side: usize| (v as f32 + 0.5) / side as f32 - 0.5;
+    let away = 2.0 * (off(x, size[0]).powi(2) + off(y, size[1]).powi(2));
+    let exposure = grade.exposure * (1.0 - grade.corners * away.powf(1.5));
+    let c = c.map(|v| curve((v * exposure).max(0.0) * 2.0) / white);
     let grey = luma(c);
-    c.map(|v| {
-        let v = (grey + (v - grey) * SATURATION).clamp(0.0, 1.0);
-        (v.powf(1.0 / 2.2) * 255.0 + 0.5) as u8
+    let share = (grey.max(0.0).sqrt() / LIGHTS).min(1.0);
+    let grain = (lot(x, y, grade.frame) + lot(x + 7919, y, grade.frame) - 1.0) * grade.grain;
+    std::array::from_fn(|i| {
+        let v = (grey + (c[i] - grey) * grade.saturation).clamp(0.0, 1.0);
+        let tint = grade.shadows[i] + (grade.lights[i] - grade.shadows[i]) * share;
+        let v = (v * tint).min(1.0).powf(1.0 / 2.2);
+        let deep = v * v * (3.0 - 2.0 * v);
+        let v = v + (deep - v) * grade.contrast;
+        let v = grade.black + v * (1.0 - grade.black) + grain * (1.0 - v);
+        (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
     })
 }
 
@@ -270,8 +368,16 @@ mod tests {
 
     #[test]
     fn brighter_light_is_never_darker_on_the_picture() {
-        let shades: Vec<u8> = (0..200).map(|i| tone([i as f32 * 0.1; 3])[0]).collect();
-        assert!(shades.is_sorted());
-        assert_eq!((shades[0], shades[199]), (0, 255));
+        for style in [Style::Game, Style::Cinema, Style::Real] {
+            let grade = Grade {
+                grain: 0.0,
+                exposure: 1.0,
+                ..Grade::new(style, 0.0, 0)
+            };
+            let shade = |i| tone([i as f32 * 0.1; 3], [8, 8], [16, 16], &grade)[1];
+            let shades: Vec<u8> = (0..200).map(shade).collect();
+            assert!(shades.is_sorted(), "{style:?} {shades:?}");
+            assert!(shades[0] < 5 && shades[199] == 255, "{style:?}");
+        }
     }
 }

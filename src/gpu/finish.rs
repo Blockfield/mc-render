@@ -2,7 +2,7 @@
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::{BufferInitDescriptor, DeviceExt};
 
-use super::develop::{EXPOSURE, GLOW_RADII, glow_reach};
+use super::develop::{GLOW_RADII, Grade, glow_reach};
 use super::{Gpu, Traced};
 
 /// Side of a workgroup of the shader.
@@ -18,8 +18,8 @@ struct Params {
     size: [u32; 2],
     small: [u32; 2],
     out: [u32; 2],
-    exposure: f32,
-    pad: f32,
+    pad: [u32; 2],
+    grade: Grade,
 }
 
 #[repr(C)]
@@ -82,8 +82,8 @@ impl Finisher {
             size,
             small,
             out,
-            exposure: 0.0,
-            pad: 0.0,
+            pad: [0; 2],
+            grade: Grade::zeroed(),
         };
         let uniform = |bytes: &[u8]| {
             device.create_buffer_init(&BufferInitDescriptor {
@@ -170,15 +170,14 @@ impl Finisher {
         })
     }
 
-    /// The planes of a frame of NV12 on their way from the card, see [`Gpu::read`]; `stops`
-    /// brightens or darkens the frame.
-    pub fn finish(&mut self, gpu: &Gpu, light: Light, stops: f32) -> Traced {
-        self.work(gpu, light, stops);
+    /// The planes of a frame of NV12 on their way from the card, see [`Gpu::read`].
+    pub fn finish(&mut self, gpu: &Gpu, light: Light, grade: Grade) -> Traced {
+        self.work(gpu, light, grade);
         gpu.send(&self.planes)
     }
 
-    fn work(&mut self, gpu: &Gpu, light: Light, stops: f32) {
-        self.params.exposure = EXPOSURE * stops.exp2();
+    fn work(&mut self, gpu: &Gpu, light: Light, grade: Grade) {
+        self.params.grade = grade;
         gpu.queue
             .write_buffer(&self.uniform, 0, bytemuck::bytes_of(&self.params));
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
@@ -213,6 +212,7 @@ impl Finisher {
 mod tests {
     use super::*;
     use crate::gpu::develop::develop;
+    use crate::shot::Style;
 
     /// 16-bit floats for the light of a test, all of them exact.
     fn half(value: u8) -> (u16, f32) {
@@ -241,15 +241,18 @@ mod tests {
         let (halves, floats) = noise(width, height);
         let out = [width as u32 + 3, height as u32 + 1];
         let mut finisher = Finisher::new(&gpu, [width as u32, height as u32], out).unwrap();
-        finisher.work(&gpu, Light::Halves(&halves), 0.28);
-        let toned: Vec<[f32; 4]> = gpu.receive(gpu.send(&finisher.toned)).unwrap();
-        let expected = develop(floats, width, 0.28);
-        let got = toned
-            .iter()
-            .flat_map(|c| [c[0], c[1], c[2]])
-            .map(|v| (v * 255.0 + 0.5) as u8);
-        let worst = got.zip(&expected).map(|(a, b)| a.abs_diff(*b)).max();
-        assert!(worst <= Some(1), "{worst:?}");
+        for style in [Style::Game, Style::Cinema, Style::Real] {
+            let grade = Grade::new(style, 0.28, 3);
+            finisher.work(&gpu, Light::Halves(&halves), grade);
+            let toned: Vec<[f32; 4]> = gpu.receive(gpu.send(&finisher.toned)).unwrap();
+            let expected = develop(floats.clone(), width, &grade);
+            let got = toned
+                .iter()
+                .flat_map(|c| [c[0], c[1], c[2]])
+                .map(|v| (v * 255.0 + 0.5) as u8);
+            let worst = got.zip(&expected).map(|(a, b)| a.abs_diff(*b)).max();
+            assert!(worst <= Some(1), "{style:?} {worst:?}");
+        }
     }
 
     #[test]
@@ -258,10 +261,11 @@ mod tests {
             return;
         };
         let (bits, value) = half(6);
+        let grade = Grade::new(Style::Game, 0.0, 0);
         let mut finisher = Finisher::new(&gpu, [64, 36], [96, 54]).unwrap();
-        let planes = finisher.finish(&gpu, Light::Halves(&vec![[bits; 3]; 64 * 36]), 0.0);
+        let planes = finisher.finish(&gpu, Light::Halves(&vec![[bits; 3]; 64 * 36]), grade);
         let planes: Vec<u8> = gpu.receive(planes).unwrap();
-        let shade = develop(vec![[value; 3]; 16], 4, 0.0)[0];
+        let shade = develop(vec![[value; 3]; 16], 4, &grade)[0];
         let luma = (16.0 + 219.0 * f32::from(shade) / 255.0).round() as u8;
         assert_eq!(planes.len(), 96 * 54 * 3 / 2);
         assert!(planes[..96 * 54].iter().all(|y| y.abs_diff(luma) <= 1));

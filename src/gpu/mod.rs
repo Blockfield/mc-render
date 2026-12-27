@@ -19,11 +19,11 @@ use crate::assets::TexImage;
 use crate::effects::Lying;
 use crate::mesh::{Mesh, Triangles};
 use crate::renderer::Camera;
-use crate::shot;
+use crate::shot::{self, Style};
 use crate::weather::Weather;
 
 pub use denoise::{Care, Denoiser, Device, Guides};
-pub use develop::{Rgb, develop, filtered};
+pub use develop::{Grade, Rgb, develop, filtered};
 pub use finish::{Finisher, Light};
 pub use reel::{Reel, moments};
 
@@ -69,6 +69,10 @@ struct Params {
     second: f32,
     flash: f32,
     cover: f32,
+    lens: f32,
+    focus: f32,
+    relief: f32,
+    pad: f32,
 }
 
 /// Sums over the samples of one pixel, as the shader leaves them.
@@ -141,19 +145,48 @@ pub struct View {
     pub second: f32,
     /// How bright a lightning is now.
     pub flash: f32,
+    pub optics: Optics,
     /// Each frame scatters its rays in its own way.
     pub frame: u32,
 }
 
+/// What a camera and a surface do for a [`Style`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Optics {
+    /// Radius of the opening of the lens in blocks; 0 keeps everything sharp.
+    lens: f32,
+    /// How many blocks ahead things are sharp.
+    focus: f32,
+    /// How strongly the texels of a face stand out of it.
+    relief: f32,
+}
+
+impl Optics {
+    pub fn new(style: Style, focus: Option<f64>) -> Self {
+        let (lens, relief) = match style {
+            Style::Game => (0.0, 0.0),
+            Style::Cinema => (0.010, 1.0),
+            Style::Real => (0.0, 1.8),
+        };
+        Self {
+            lens: if focus.is_some() { lens } else { 0.0 },
+            focus: focus.unwrap_or(1.0).max(0.1) as f32,
+            relief,
+        }
+    }
+}
+
 impl View {
     pub fn of(shot: &shot::Shot, origin: [f64; 3], frame: usize) -> Self {
-        let second = shot.second_at(frame * shot.shutter.moments);
+        let moment = frame * shot.shutter.moments;
+        let second = shot.second_at(moment);
         Self {
             origin,
             light: shot.light,
             weather: shot.weather,
             second: second as f32,
             flash: shot.strikes.iter().map(|strike| strike.power(second)).sum(),
+            optics: Optics::new(shot.style, shot.focus_at(moment)),
             frame: frame as u32,
         }
     }
@@ -887,5 +920,9 @@ fn params(camera: Camera, view: &View) -> Params {
         second: view.second,
         flash: view.flash,
         cover: weather.clouds,
+        lens: view.optics.lens,
+        focus: view.optics.focus,
+        relief: view.optics.relief,
+        pad: 0.0,
     }
 }

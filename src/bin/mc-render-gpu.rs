@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use mc_render::gpu::{
-    Care, Denoiser, Device, Gpu, Guides, Quality, Reel, Rgb, Traced, View, develop, filtered,
-    moments,
+    Care, Denoiser, Device, Gpu, Grade, Guides, Quality, Reel, Rgb, Traced, View, develop,
+    filtered, moments,
 };
 use mc_render::preview::write_image_output;
 use mc_render::shot::{Shot, Stage, barrels};
@@ -234,8 +234,8 @@ fn draw(shot: &Path, out: &Path, options: &Options) -> Result<(), String> {
     let count = frames.len();
     let (width, height) = (shot.camera.width, shot.camera.height);
     let (send_posed, posed) = sync_channel(WAITING);
-    let (send_traced, noisy) = sync_channel::<(PathBuf, Traced)>(WAITING);
-    let (send_clean, cleaned) = sync_channel::<(PathBuf, Vec<Rgb>)>(WAITING);
+    let (send_traced, noisy) = sync_channel::<(PathBuf, Grade, Traced)>(WAITING);
+    let (send_clean, cleaned) = sync_channel::<(PathBuf, Grade, Vec<Rgb>)>(WAITING);
     let (gpu, shot, stage) = (&gpu, &shot, &stage);
     let cleaned = Arc::new(Mutex::new(cleaned));
     std::thread::scope(|scope| {
@@ -244,15 +244,18 @@ fn draw(shot: &Path, out: &Path, options: &Options) -> Result<(), String> {
                 let mut view = View::of(shot, stage.origin, frame);
                 view.frame = view.frame.wrapping_add(options.seed << SEED_SHIFT);
                 let moments = moments(shot, stage, frame);
-                if send_posed.send((file, moments, view)).is_err() {
+                if send_posed
+                    .send((file, Grade::of(shot, frame), moments, view))
+                    .is_err()
+                {
                     break;
                 }
             }
         });
         let mut workers = vec![scope.spawn(move || {
-            for (file, traced) in noisy {
+            for (file, grade, traced) in noisy {
                 let light = cleaner.clean(gpu, traced, width as usize)?;
-                if send_clean.send((file, light)).is_err() {
+                if send_clean.send((file, grade, light)).is_err() {
                     break;
                 }
             }
@@ -263,19 +266,19 @@ fn draw(shot: &Path, out: &Path, options: &Options) -> Result<(), String> {
             workers.push(scope.spawn(move || {
                 loop {
                     let next = cleaned.lock().map_err(|e| e.to_string())?.recv();
-                    let Ok((file, light)) = next else {
+                    let Ok((file, grade, light)) = next else {
                         return Ok(());
                     };
-                    let picture = develop(light, width as usize, shot.light.exposure);
+                    let picture = develop(light, width as usize, &grade);
                     write(&file, (width, height), &picture)?;
                 }
             }));
         }
         drop(cleaned);
-        for (file, moments, view) in posed {
+        for (file, grade, moments, view) in posed {
             let raised = gpu.raise(&still, &moments, view, quality)?;
             let traced = gpu.trace(raised, slim)?;
-            if send_traced.send((file, traced)).is_err() {
+            if send_traced.send((file, grade, traced)).is_err() {
                 break;
             }
         }

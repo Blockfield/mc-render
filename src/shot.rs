@@ -34,6 +34,8 @@ pub struct Shot {
     #[serde(default)]
     pub light: Light,
     #[serde(default)]
+    pub style: Style,
+    #[serde(default)]
     pub weather: Weather,
     #[serde(default)]
     pub strikes: Vec<Strike>,
@@ -88,6 +90,19 @@ impl Default for Light {
     }
 }
 
+/// What the picture is made to look like.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Style {
+    /// Bright and vivid, everything sharp.
+    #[default]
+    Game,
+    /// As on film: what is out of focus is soft, shadows are cold and lights warm.
+    Cinema,
+    /// As a camera saw it: calm colours and surfaces with relief.
+    Real,
+}
+
 /// How long a frame gathers light, which smears whatever moves meanwhile.
 ///
 /// People, props and effects then list every moment of every frame, one frame after another.
@@ -120,6 +135,9 @@ pub struct Key {
     pub yaw: f64,
     pub pitch: f64,
     pub fov: f64,
+    /// How many blocks ahead of the camera things are sharp, where the style blurs the rest.
+    #[serde(default)]
+    pub focus: Option<f64>,
 }
 
 impl Key {
@@ -202,6 +220,18 @@ impl Shot {
         let Shutter { open, moments } = self.shutter;
         let part = (moment % moments) as f64 / moments as f64;
         ((moment / moments) as f64 + open * part) / self.fps
+    }
+
+    /// How far ahead things are sharp at a moment; none when all of them are.
+    pub fn focus_at(&self, moment: usize) -> Option<f64> {
+        let now = self.second_at(moment);
+        let next = self.flight.partition_point(|key| key.second <= now);
+        let before = self.flight.get(next.checked_sub(1)?)?;
+        let (from, Some(after)) = (before.focus?, self.flight.get(next)) else {
+            return before.focus;
+        };
+        let share = (now - before.second) / (after.second - before.second);
+        Some(from + (after.focus? - from) * share)
     }
 
     /// The camera at a moment: a cubic curve through the keys of the flight.
@@ -551,6 +581,21 @@ mod tests {
         std::fs::remove_dir_all(&folder).unwrap();
         assert!((whole - 2.0).abs() < 1e-3, "{whole}");
         assert!((smaller - 1.2).abs() < 1e-3, "{smaller}");
+    }
+
+    #[test]
+    fn the_focus_follows_the_keys_of_a_flight() {
+        let shot = Shot::parse(
+            br#"{"world": "w", "fps": 10, "style": "cinema", "camera": {"x": 0, "y": 0, "z": 0}, "flight": [
+                {"second": 0, "x": 0, "y": 5, "z": 0, "yaw": 0, "pitch": 0, "fov": 60, "focus": 2},
+                {"second": 1, "x": 4, "y": 5, "z": 0, "yaw": 0, "pitch": 0, "fov": 60, "focus": 6},
+                {"second": 2, "x": 4, "y": 5, "z": 0, "yaw": 0, "pitch": 0, "fov": 60}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            [0, 5, 15].map(|at| shot.focus_at(at)),
+            [Some(2.0), Some(4.0), None]
+        );
     }
 
     #[test]

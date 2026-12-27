@@ -26,6 +26,7 @@ struct Probe { sides: array<vec2u, 6> }
 @group(0) @binding(16) var nearer: sampler_comparison;
 @group(0) @binding(17) var drawn: texture_2d<f32>;
 @group(0) @binding(18) var<storage, read_write> packed: array<u32>;
+@group(0) @binding(19) var depths: texture_depth_multisampled_2d;
 
 // Probes of a lattice lie brick by brick.
 const BRICK = vec3u(16u, 8u, 16u);
@@ -52,7 +53,7 @@ fn incoming(start: vec3f, along: vec3f, hidden: ptr<function, bool>) -> vec3f {
         let s = surface_at(hit.surface);
         let geometric = vec3f(s.nx, s.ny, s.nz);
         let behind = dot(geometric, dir) > 0.0;
-        if step == 0u && behind && s.flags == 0u && hit.t < 1.0 { *hidden = true; }
+        if step == 0u && behind && (s.flags & 0xffffu) == 0u && hit.t < 1.0 { *hidden = true; }
         let n = select(geometric, -geometric, behind);
         if (s.flags & (WATER | GLASS)) != 0u {
             origin += dir * (hit.t + 0.001);
@@ -401,14 +402,15 @@ fn painted(in: Seen, texture: vec4f) -> Lit {
     let dir = normalize(in.p - params.eye.xyz);
     let geometric = vec3f(s.nx, s.ny, s.nz);
     let n = select(geometric, -geometric, dot(geometric, dir) > 0.0);
-    let sun = sunny(in.p, n, in.at.xy);
-    let facing = dot(n, params.sun.xyz);
+    let bumpy = embossed(s, in.uv, n, in.p);
+    let sun = sunny(in.p, n, in.at.xy) * select(0.0, 1.0, dot(n, params.sun.xyz) > 0.0 || (s.flags & LEAF) != 0u);
+    let facing = dot(bumpy, params.sun.xyz);
     var direct_light = max(facing, 0.0) / PI;
     if s.gloss > 0.0 && facing > 0.0 {
-        direct_light += s.gloss * 0.35 * pow(max(dot(n, normalize(params.sun.xyz - dir)), 0.0), 24.0) * facing;
+        direct_light += s.gloss * 0.35 * pow(max(dot(bumpy, normalize(params.sun.xyz - dir)), 0.0), 24.0) * facing;
     }
     if (s.flags & LEAF) != 0u { direct_light += max(-facing, 0.0) * LEAF_THROUGH / PI; }
-    var c = albedo * (params.sun_color.rgb * direct_light * sun + ambient(in.p, n) + flashed(in.p, n, false));
+    var c = albedo * (params.sun_color.rgb * direct_light * sun + ambient(in.p, bumpy) + flashed(in.p, bumpy, false));
     let wet = select(0.0, params.weather.x, (s.flags & (OPEN | LEAF)) == OPEN);
     if wet > 0.0 {
         // Where no puddle is, the grain of the ground breaks the picture in the film of water.
@@ -497,9 +499,42 @@ fn open_sky(in: Open) -> @location(0) vec4f {
     return vec4f(through_air(p, min(sky(dir, true), vec3f(24.0)), sunlit(p, in.at.xy)), 1.0);
 }
 
+// How many pixels a point blurs over, and how far ahead it is.
+struct Blurred { reach: f32, far: f32 }
+
+fn blur_at(at: vec2u) -> Blurred {
+    let far = TINY / max(textureLoad(depths, at, 0), TINY / FAR);
+    let reach = params.lens * abs(1.0 / params.focus - 1.0 / far) * f32(params.size.y) * 0.5 / length(params.up.xyz);
+    return Blurred(min(reach, WIDEST * f32(params.size.y)), far);
+}
+
+// The widest blur as a share of the height of the picture, and how close the places it looks at are.
+const WIDEST = 0.018;
+const BLUR_STEP = 1.0;
+
+// What a lens makes of a pixel: things out of focus spill over it, but not over what is sharp before them.
 fn drawn_at(i: u32) -> vec3f {
     let size = textureDimensions(drawn);
-    return textureLoad(drawn, vec2u(i % size.x, i / size.x), 0).rgb;
+    let at = vec2u(i % size.x, i / size.x);
+    var sum = textureLoad(drawn, at, 0).rgb;
+    if params.lens <= 0.0 { return sum; }
+    let own = blur_at(at);
+    let widest = WIDEST * f32(size.y);
+    var total = 1.0;
+    var radius = BLUR_STEP;
+    var angle = 0.0;
+    while radius < widest {
+        let near = vec2f(at) + radius * vec2f(cos(angle), sin(angle)) + 0.5;
+        let place = vec2u(clamp(near, vec2f(0.0), vec2f(size) - 1.0));
+        let other = blur_at(place);
+        var reach = other.reach;
+        if other.far > own.far { reach = min(reach, own.reach * 2.0); }
+        sum += mix(sum / total, textureLoad(drawn, place, 0).rgb, smoothstep(radius - 0.5, radius + 0.5, reach));
+        total += 1.0;
+        angle += 2.39996;
+        radius += BLUR_STEP / radius;
+    }
+    return sum / total;
 }
 
 // Three halves to a pixel, one after another, two pixels at once.

@@ -1,11 +1,18 @@
 // Glow, tone and colour of a frame as `develop` in develop.rs makes them, then a sharp change of size
 // and the planes of a video: 8-bit 4:2:0 with BT.709 and limited range, chroma sited on the left.
+struct Grade {
+    shadows: vec3f, saturation: f32,
+    lights: vec3f, contrast: f32,
+    spill: vec3f, glow: f32,
+    exposure: f32, corners: f32, black: f32, grain: f32,
+    frame: u32, pad_a: u32, pad_b: u32, pad_c: u32,
+}
 struct Params {
     size: vec2u,
     small: vec2u,
     out: vec2u,
-    exposure: f32,
-    pad: f32,
+    pad: vec2u,
+    grade: Grade,
 }
 // `along` is the step from one point to the next, in points of the row and of the column.
 struct Blur { small: vec2u, along: vec2u, radius: u32, pad: u32 }
@@ -29,8 +36,7 @@ struct Blur { small: vec2u, along: vec2u, radius: u32, pad: u32 }
 @group(0) @binding(1) var<storage, read> widened: array<vec4f>;
 @group(0) @binding(2) var<storage, read_write> planes: array<u32>;
 
-const GLOW_SHARE = 0.06;
-const SATURATION = 1.28;
+const LIGHTS = 0.7;
 const LUMA = vec3f(0.2126, 0.7152, 0.0722);
 const PI = 3.14159265;
 // Lobes of the Lanczos window on each side.
@@ -75,6 +81,14 @@ fn curve(x: vec3f) -> vec3f {
     return (x * (0.22 * x + 0.03) + 0.002) / (x * (0.22 * x + 0.3) + 0.06) - 0.002 / 0.06;
 }
 
+fn lot(x: u32, y: u32) -> f32 {
+    var v = x * 0x9E3779B1u + y * 0x85EBCA77u + params.grade.frame * 0xC2B2AE3Du;
+    v = (v ^ (v >> 15u)) * 0x2C1B3C6Du;
+    v = (v ^ (v >> 12u)) * 0x297A2D39u;
+    v ^= v >> 15u;
+    return f32(v >> 8u) / 16777216.0;
+}
+
 @compute @workgroup_size(8, 8)
 fn tone(@builtin(global_invocation_id) id: vec3u) {
     if any(id.xy >= params.size) { return; }
@@ -85,10 +99,19 @@ fn tone(@builtin(global_invocation_id) id: vec3u) {
     let row = params.small.x;
     let above = mix(glow_at(low.y * row + low.x), glow_at(low.y * row + high.x), part.x);
     let below = mix(glow_at(high.y * row + low.x), glow_at(high.y * row + high.x), part.x);
-    let lit = mix(light_at(id.xy), mix(above, below, part.y), GLOW_SHARE) * params.exposure;
+    let grade = params.grade;
+    let off = (vec2f(id.xy) + 0.5) / vec2f(params.size) - 0.5;
+    let exposure = grade.exposure * (1.0 - grade.corners * pow(2.0 * dot(off, off), 1.5));
+    let lit = mix(light_at(id.xy), mix(above, below, part.y) * grade.spill, grade.glow) * exposure;
     let c = curve(max(lit, vec3f(0.0)) * 2.0) / curve(vec3f(11.2));
-    let vivid = clamp(mix(vec3f(dot(c, LUMA)), c, SATURATION), vec3f(0.0), vec3f(1.0));
-    toned[id.y * params.size.x + id.x] = vec4f(pow(vivid, vec3f(1.0 / 2.2)), 1.0);
+    let grey = dot(c, LUMA);
+    let vivid = clamp(mix(vec3f(grey), c, grade.saturation), vec3f(0.0), vec3f(1.0));
+    let tint = mix(grade.shadows, grade.lights, min(sqrt(max(grey, 0.0)) / LIGHTS, 1.0));
+    let v = pow(min(vivid * tint, vec3f(1.0)), vec3f(1.0 / 2.2));
+    let deep = mix(v, v * v * (3.0 - 2.0 * v), grade.contrast);
+    let grain = (lot(id.x, id.y) + lot(id.x + 7919u, id.y) - 1.0) * grade.grain;
+    let shown = grade.black + deep * (1.0 - grade.black) + grain * (1.0 - deep);
+    toned[id.y * params.size.x + id.x] = vec4f(clamp(shown, vec3f(0.0), vec3f(1.0)), 1.0);
 }
 
 fn lanczos(x: f32) -> f32 {

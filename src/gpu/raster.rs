@@ -7,7 +7,7 @@ use super::{
     Corners, Gpu, Moment, Params, SEEN, SHADES, Still, View, World, as_bytes, lamps, nothing,
     params, pieces, some,
 };
-use crate::mesh::{GLASS, Mesh, PUFF, Point, Triangles, WATER};
+use crate::mesh::{GLASS, Mesh, PUFF, Point, Triangles, WATER, cross, dot};
 use crate::shot::Shot;
 
 const COLOUR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -336,18 +336,6 @@ struct Way<'a> {
     blend: bool,
     writes: bool,
     covers: bool,
-}
-
-fn cross(a: Point, b: Point) -> Point {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
-fn dot(a: Point, b: Point) -> f32 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
 /// From the world to a map that looks along the light of the sun, in columns.
@@ -736,7 +724,7 @@ impl Gpu {
         let none = wgpu::TextureUsages::empty();
         let seen = |texture: &wgpu::Texture| texture.create_view(&Default::default());
         let sharp = seen(&texture(COLOUR, EDGES, none));
-        let depth = seen(&texture(DEPTH, EDGES, none));
+        let depth = seen(&texture(DEPTH, EDGES, wgpu::TextureUsages::TEXTURE_BINDING));
         let picture = texture(COLOUR, 1, wgpu::TextureUsages::TEXTURE_BINDING);
 
         let lying = moment.lying.map(|n| n as u32 + 1);
@@ -810,8 +798,10 @@ impl Gpu {
         let group = self.bound(
             &painter.packing.get_bind_group_layout(0),
             [
+                (0, uniform.as_entire_binding()),
                 (17, wgpu::BindingResource::TextureView(&drawn)),
                 (18, light.as_entire_binding()),
+                (19, wgpu::BindingResource::TextureView(&depth)),
             ],
         );
         {
@@ -1007,6 +997,7 @@ mod tests {
             weather: Weather::default(),
             second: 0.0,
             flash: 0.0,
+            optics: Default::default(),
             frame: 0,
         };
         let painter = Painter::new(&gpu);
