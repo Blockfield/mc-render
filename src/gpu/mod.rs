@@ -19,7 +19,7 @@ use crate::assets::TexImage;
 use crate::effects::Lying;
 use crate::mesh::{Mesh, Triangles};
 use crate::renderer::Camera;
-use crate::shot::{self, Style};
+use crate::shot::{self, Shaders};
 use crate::weather::Weather;
 
 pub use denoise::{Care, Denoiser, Device, Guides};
@@ -27,8 +27,8 @@ pub use develop::{Grade, Rgb, develop, filtered};
 pub use finish::{Finisher, Light};
 pub use reel::{Reel, moments};
 
-/// Radius of the sun on the sky, wider than the real one for softer edges of shadows.
-const SUN_RADIUS_DEGREES: f32 = 0.8;
+/// The least radius of the sun in degrees.
+const SUN_RADIUS_LEAST: f32 = 0.05;
 /// Samples that one pass takes at most, so that a long picture does not look like a hang.
 const SAMPLES_AT_ONCE: u32 = 64;
 /// Side of a workgroup of the shader, in pixels.
@@ -72,7 +72,10 @@ struct Params {
     lens: f32,
     focus: f32,
     relief: f32,
-    pad: f32,
+    shine: f32,
+    contact: f32,
+    shafts: f32,
+    pad: [f32; 2],
 }
 
 /// Sums over the samples of one pixel, as the shader leaves them.
@@ -145,35 +148,11 @@ pub struct View {
     pub second: f32,
     /// How bright a lightning is now.
     pub flash: f32,
-    pub optics: Optics,
+    pub shaders: Shaders,
+    /// How many blocks ahead things are sharp; without it all of them are.
+    pub focus: Option<f64>,
     /// Each frame scatters its rays in its own way.
     pub frame: u32,
-}
-
-/// What a camera and a surface do for a [`Style`].
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Optics {
-    /// Radius of the opening of the lens in blocks; 0 keeps everything sharp.
-    lens: f32,
-    /// How many blocks ahead things are sharp.
-    focus: f32,
-    /// How strongly the texels of a face stand out of it.
-    relief: f32,
-}
-
-impl Optics {
-    pub fn new(style: Style, focus: Option<f64>) -> Self {
-        let (lens, relief) = match style {
-            Style::Game => (0.0, 0.0),
-            Style::Cinema => (0.010, 1.0),
-            Style::Real => (0.0, 1.8),
-        };
-        Self {
-            lens: if focus.is_some() { lens } else { 0.0 },
-            focus: focus.unwrap_or(1.0).max(0.1) as f32,
-            relief,
-        }
-    }
 }
 
 impl View {
@@ -186,7 +165,8 @@ impl View {
             weather: shot.weather,
             second: second as f32,
             flash: shot.strikes.iter().map(|strike| strike.power(second)).sum(),
-            optics: Optics::new(shot.style, shot.focus_at(moment)),
+            shaders: shot.shaders,
+            focus: shot.focus_at(moment),
             frame: frame as u32,
         }
     }
@@ -851,6 +831,7 @@ fn params(camera: Camera, view: &View) -> Params {
         origin,
         light,
         weather,
+        shaders,
         ..
     } = *view;
     let (_, basis) = camera.basis_echo();
@@ -864,7 +845,7 @@ fn params(camera: Camera, view: &View) -> Params {
         (-yaw.sin() * height.cos()) as f32,
         height.sin() as f32,
         (yaw.cos() * height.cos()) as f32,
-        SUN_RADIUS_DEGREES.to_radians().cos(),
+        shaders.soft.max(SUN_RADIUS_LEAST).to_radians().cos(),
     ];
     let day = (sun[1] / 0.5).clamp(0.0, 1.0);
     let with = |[r, g, b]: [f32; 3], by: f32| [r * by, g * by, b * by, 0.0];
@@ -920,9 +901,12 @@ fn params(camera: Camera, view: &View) -> Params {
         second: view.second,
         flash: view.flash,
         cover: weather.clouds,
-        lens: view.optics.lens,
-        focus: view.optics.focus,
-        relief: view.optics.relief,
-        pad: 0.0,
+        lens: view.focus.map_or(0.0, |_| shaders.lens),
+        focus: view.focus.unwrap_or(1.0).max(0.1) as f32,
+        relief: shaders.relief,
+        shine: shaders.shine,
+        contact: shaders.contact,
+        shafts: shaders.shafts,
+        pad: [0.0; 2],
     }
 }

@@ -30,7 +30,7 @@ use crate::tacz::GunState;
 #[cfg(feature = "gpu")]
 use crate::{
     bedrock::BedrockQuad,
-    mesh::{Finish, GLOWS, Mesh, Textures},
+    mesh::{Finish, GLOWS, Mesh, Textures, polished},
 };
 
 const FRAMES_AT_ONCE: usize = 24;
@@ -40,6 +40,8 @@ const SKIN_PARTS: [&str; 6] = [
 const LARGEST_SIDE: u32 = 4096;
 #[cfg(feature = "gpu")]
 const GUN_GLOSS: f32 = 0.5;
+#[cfg(feature = "gpu")]
+const GUN_POLISH: f32 = 0.6;
 
 /// A picture or video of one or more posed players.
 #[derive(Debug, Clone, Deserialize)]
@@ -843,6 +845,7 @@ impl HeldModel {
                 Self::Gun(gun, _) => {
                     let steel = Finish {
                         gloss: GUN_GLOSS,
+                        flags: polished(GUN_POLISH),
                         ..Finish::default()
                     };
                     for (i, bone) in shown_bones(&gun.model, bones) {

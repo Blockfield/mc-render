@@ -8,7 +8,7 @@ use super::{
     params, pieces, some,
 };
 use crate::mesh::{GLASS, Mesh, PUFF, Point, Triangles, WATER, cross, dot};
-use crate::shot::Shot;
+use crate::shot::{Shaders, Shot};
 
 const COLOUR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -469,6 +469,7 @@ impl Gpu {
             lattices,
         };
         params.bounces = BOUNCES;
+        params.sun[3] = Shaders::default().soft.to_radians().cos();
         params.samples = RAYS;
         params.lamps = still.lamps.len() as u32;
         let (light, missing) = baked.find(setting, &bricks);
@@ -997,7 +998,8 @@ mod tests {
             weather: Weather::default(),
             second: 0.0,
             flash: 0.0,
-            optics: Default::default(),
+            shaders: Default::default(),
+            focus: None,
             frame: 0,
         };
         let painter = Painter::new(&gpu);

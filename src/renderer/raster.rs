@@ -2508,7 +2508,12 @@ impl<'a> Builder<'a> {
                 ),
             ];
             let finish = crate::mesh::Finish {
-                flags: flags.iter().filter(|(on, _)| *on).map(|(_, bit)| bit).sum(),
+                flags: flags
+                    .iter()
+                    .filter(|(on, _)| *on)
+                    .map(|(_, bit)| bit)
+                    .sum::<u32>()
+                    | crate::mesh::polished(crate::mesh::polish_of(&def.name)),
                 tint: tint.map(|v| v.powf(2.2)),
                 emission: f32::from(level.max(if glows { 8 } else { 0 })) / 15.,
                 gloss: 0.,

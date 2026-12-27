@@ -19,10 +19,64 @@ pub const BALL: u32 = 32;
 /// Looks up at the open sky, so that rain and snow reach it.
 pub const OPEN: u32 = 64;
 const TURN_SHIFT: u32 = 16;
+/// Where the polish of a face lies in its flags.
+const POLISH_SHIFT: u32 = 8;
+const POLISHES: f32 = 127.0;
+/// The polish from which on a face is of metal.
+pub(crate) const METAL: f32 = 0.8;
 /// Set where the texture of a face is a mirror picture.
 const MIRRORED: u32 = 1 << 31;
 /// Turns of a texture that are told apart.
 const TURNS: f32 = 32768.0;
+
+/// Flags of a face as smooth as `polish` says: 0 for wool or earth, 1 for a mirror. It matters only to
+/// the shine of [`crate::shot::Shaders`].
+pub(crate) fn polished(polish: f32) -> u32 {
+    ((polish.clamp(0.0, 1.0) * POLISHES) as u32) << POLISH_SHIFT
+}
+
+/// How smooth a block is, by its name.
+pub(crate) fn polish_of(block: &str) -> f32 {
+    let name = block.split_once(':').map_or(block, |(_, name)| name);
+    let any = |words: &[&str]| words.iter().any(|word| name.contains(word));
+    if any(&[
+        "wool", "carpet", "dirt", "grass", "gravel", "powder", "hay", "sandbag", "mud", "moss",
+        "leaves",
+    ]) {
+        0.0
+    } else if any(&[
+        "iron",
+        "netherite",
+        "anvil",
+        "chain",
+        "rail",
+        "copper",
+        "gold",
+        "hopper",
+        "cauldron",
+        "steel",
+    ]) {
+        METAL
+    } else if any(&["ice", "glazed", "obsidian"]) {
+        0.7
+    } else if any(&["polished", "smooth", "quartz", "tile"]) {
+        0.6
+    } else if any(&["concrete", "coal_block", "terracotta"]) {
+        0.4
+    } else if any(&[
+        "planks",
+        "door",
+        "log",
+        "wood",
+        "chest",
+        "barrel",
+        "bookshelf",
+    ]) {
+        0.3
+    } else {
+        0.2
+    }
+}
 
 /// Flags of a ball turned by `radians` around the line of sight.
 pub fn ball(radians: f64) -> u32 {
@@ -406,6 +460,13 @@ mod tests {
             "{quarter}"
         );
         assert_ne!(straight[0] & MIRRORED, mirrored[0] & MIRRORED);
+    }
+
+    #[test]
+    fn iron_is_metal_and_earth_is_dull() {
+        let polish = ["minecraft:iron_block", "minecraft:coarse_dirt", "stone"].map(polish_of);
+        assert_eq!(polish, [METAL, 0.0, 0.2]);
+        assert!(polished(1.0) < 1 << TURN_SHIFT && polished(0.0) == 0);
     }
 
     #[test]

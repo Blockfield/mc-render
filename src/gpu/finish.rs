@@ -2,7 +2,7 @@
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::{BufferInitDescriptor, DeviceExt};
 
-use super::develop::{GLOW_RADII, Grade, glow_reach};
+use super::develop::{GLOW_RADII, Grade, glow_reach, streak_reach};
 use super::{Gpu, Traced};
 
 /// Side of a workgroup of the shader.
@@ -132,6 +132,16 @@ impl Finisher {
         let [toned, wide] = [size, [out[0], size[1]]].map(|sides| storage(area(sides) * COLOUR));
         let planes = storage(area(out) * 3 / 2);
         let mut steps = vec![step("shrink", &[&shared, &light, &shrunk], small)];
+        let streaks = storage(area(small) * COLOUR);
+        let streak = uniform(bytemuck::bytes_of(&Blur {
+            small,
+            along: [1, 0],
+            radius: streak_reach(small[0] as usize) as u32,
+            pad: 0,
+        }));
+        steps.push(step("streak", &[&streak, &shrunk, &streaks], small));
+        let adapted = storage(4);
+        steps.push(step("meter", &[&shared, &shrunk, &adapted], [1; 2]));
         let mut sharp = &shrunk;
         for (radius, glow) in GLOW_RADII.into_iter().zip(&glows) {
             let radius = glow_reach(radius, size[1] as usize) as u32;
@@ -152,7 +162,7 @@ impl Finisher {
         let [near, mid, far] = &glows;
         steps.push(step(
             "tone",
-            &[&shared, &light, near, mid, far, &toned],
+            &[&shared, &light, near, mid, far, &toned, &streaks, &adapted],
             size,
         ));
         steps.push(step("widen", &[&shared, &toned, &wide], [out[0], size[1]]));
@@ -212,7 +222,7 @@ impl Finisher {
 mod tests {
     use super::*;
     use crate::gpu::develop::develop;
-    use crate::shot::Style;
+    use crate::shot::{Filters, Shaders};
 
     /// 16-bit floats for the light of a test, all of them exact.
     fn half(value: u8) -> (u16, f32) {
@@ -241,8 +251,14 @@ mod tests {
         let (halves, floats) = noise(width, height);
         let out = [width as u32 + 3, height as u32 + 1];
         let mut finisher = Finisher::new(&gpu, [width as u32, height as u32], out).unwrap();
-        for style in [Style::Game, Style::Cinema, Style::Real] {
-            let grade = Grade::new(style, 0.28, 3);
+        let strong = Filters::from([0.2, 0.5, 0.8, 0.3, 1.0, 2.0, 0.4, 1.0]);
+        for (filters, flare) in [(Filters::default(), 0.0), (strong, 1.0)] {
+            let shaders = Shaders {
+                flare,
+                adapt: flare,
+                ..Shaders::default()
+            };
+            let grade = Grade::new(&filters, &shaders, 0.28, 3);
             finisher.work(&gpu, Light::Halves(&halves), grade);
             let toned: Vec<[f32; 4]> = gpu.receive(gpu.send(&finisher.toned)).unwrap();
             let expected = develop(floats.clone(), width, &grade);
@@ -251,7 +267,7 @@ mod tests {
                 .flat_map(|c| [c[0], c[1], c[2]])
                 .map(|v| (v * 255.0 + 0.5) as u8);
             let worst = got.zip(&expected).map(|(a, b)| a.abs_diff(*b)).max();
-            assert!(worst <= Some(1), "{style:?} {worst:?}");
+            assert!(worst <= Some(1), "{filters:?} {worst:?}");
         }
     }
 
@@ -261,7 +277,7 @@ mod tests {
             return;
         };
         let (bits, value) = half(6);
-        let grade = Grade::new(Style::Game, 0.0, 0);
+        let grade = Grade::new(&Filters::default(), &Shaders::default(), 0.0, 0);
         let mut finisher = Finisher::new(&gpu, [64, 36], [96, 54]).unwrap();
         let planes = finisher.finish(&gpu, Light::Halves(&vec![[bits; 3]; 64 * 36]), grade);
         let planes: Vec<u8> = gpu.receive(planes).unwrap();

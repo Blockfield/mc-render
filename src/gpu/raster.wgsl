@@ -33,9 +33,11 @@ const BRICK = vec3u(16u, 8u, 16u);
 const BRICK_PROBES = 2048u;
 const TINY = 0.05;
 const TAPS = 12u;
+const TAPS_SOFT = 40u;
 const MIRROR_REACH = 160.0;
 // Places that a look through the haze stops at to see if the sun gets there, and how far the last one is.
 const SHAFTS = 10u;
+const SHAFTS_CLEAR = 32u;
 const SHAFT_REACH = 90.0;
 const FLASHES = 12u;
 const SIDES = array<vec3f, 6>(vec3f(1.0, 0.0, 0.0), vec3f(-1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0),
@@ -53,7 +55,7 @@ fn incoming(start: vec3f, along: vec3f, hidden: ptr<function, bool>) -> vec3f {
         let s = surface_at(hit.surface);
         let geometric = vec3f(s.nx, s.ny, s.nz);
         let behind = dot(geometric, dir) > 0.0;
-        if step == 0u && behind && (s.flags & 0xffffu) == 0u && hit.t < 1.0 { *hidden = true; }
+        if step == 0u && behind && (s.flags & 0xffu) == 0u && hit.t < 1.0 { *hidden = true; }
         let n = select(geometric, -geometric, behind);
         if (s.flags & (WATER | GLASS)) != 0u {
             origin += dir * (hit.t + 0.001);
@@ -233,10 +235,12 @@ fn sunny(p: vec3f, n: vec3f, pixel: vec2f) -> f32 {
     }
     if found == 0.0 { return 1.0; }
     let soft = gaps / found * painting.texels.z * tan(acos(params.sun.w));
-    let reach = clamp(soft / painting.texels[k], 0.8, 24.0) * texel_size;
+    let wide = soft / painting.texels[k];
+    let reach = clamp(wide, 0.8, 60.0) * texel_size;
+    let taps = select(TAPS, TAPS_SOFT, wide > 24.0);
     var lit = 0.0;
-    for (var i = 0u; i < TAPS; i++) {
-        let r = sqrt((f32(i) + 0.5) / f32(TAPS)) * reach;
+    for (var i = 0u; i < taps; i++) {
+        let r = sqrt((f32(i) + 0.5) / f32(taps)) * reach;
         let a = turn + f32(i) * 2.39996;
         let spot = at.xy + r * vec2f(cos(a), sin(a));
         if near {
@@ -246,7 +250,7 @@ fn sunny(p: vec3f, n: vec3f, pixel: vec2f) -> f32 {
             lit += textureSampleCompareLevel(still_far, nearer, spot, at.z);
         }
     }
-    return lit / f32(TAPS);
+    return lit / f32(taps);
 }
 
 struct Seen {
@@ -365,10 +369,11 @@ fn flashed(p: vec3f, n: vec3f, cloud: bool) -> vec3f {
 fn sunlit(p: vec3f, pixel: vec2f) -> f32 {
     if params.haze <= 0.0 || strength(params.sun_color.rgb) < 0.5 { return 0.6; }
     let to = p - params.eye.xyz;
-    let way = to * min(1.0, SHAFT_REACH / length(to)) / f32(SHAFTS);
+    let places = select(SHAFTS, SHAFTS_CLEAR, params.shafts > 0.0);
+    let way = to * min(1.0, SHAFT_REACH / length(to)) / f32(places);
     let shift = fract(52.9829189 * fract(dot(pixel, vec2f(0.06711056, 0.00583715))));
     var sum = 0.0;
-    for (var i = 0u; i < SHAFTS; i++) {
+    for (var i = 0u; i < places; i++) {
         let place = params.eye.xyz + way * (f32(i) + shift);
         let close = on_map(0u, place);
         if all(abs(close.xy - 0.5) < vec2f(0.49)) {
@@ -379,7 +384,7 @@ fn sunlit(p: vec3f, pixel: vec2f) -> f32 {
             sum += textureSampleCompareLevel(still_far, nearer, far.xy, far.z);
         }
     }
-    return sum / f32(SHAFTS);
+    return sum / f32(places);
 }
 
 fn through_air(p: vec3f, c: vec3f, sun: f32) -> vec3f {
@@ -389,6 +394,21 @@ fn through_air(p: vec3f, c: vec3f, sun: f32) -> vec3f {
     let mean = params.haze * exp(-max(params.eye.y + params.floor + to.y / far * reach * 0.5, 0.0) / HAZE_HEIGHT);
     let clear = exp(-mean * reach);
     return c * clear + hazy(to / far, 1.0 - clear, sun);
+}
+
+const CORNER_REACH = 1.1;
+const CORNER_RAYS = 9u;
+
+// How much of the light around does not get into a corner. The rays go the same ways everywhere, so there is no noise.
+fn cornered(p: vec3f, n: vec3f) -> f32 {
+    if params.contact <= 0.0 || distance(p, params.eye.xyz) > 60.0 { return 1.0; }
+    var stopped = 0.0;
+    for (var i = 0u; i < CORNER_RAYS; i++) {
+        let u = vec2f((f32(i) + 0.5) / f32(CORNER_RAYS), fract(f32(i) * 0.61803399));
+        let hit = trace(p + n * 0.004, cosine(n, u), CORNER_REACH, false);
+        if hit.found { let near = 1.0 - hit.t / CORNER_REACH; stopped += near * near; }
+    }
+    return 1.0 - min(params.contact * 1.3 * stopped / f32(CORNER_RAYS), 0.9);
 }
 
 struct Lit { colour: vec3f, alpha: f32 }
@@ -410,7 +430,17 @@ fn painted(in: Seen, texture: vec4f) -> Lit {
         direct_light += s.gloss * 0.35 * pow(max(dot(bumpy, normalize(params.sun.xyz - dir)), 0.0), 24.0) * facing;
     }
     if (s.flags & LEAF) != 0u { direct_light += max(-facing, 0.0) * LEAF_THROUGH / PI; }
-    var c = albedo * (params.sun_color.rgb * direct_light * sun + ambient(in.p, bumpy) + flashed(in.p, bumpy, false));
+    let polish = polish_at(s, albedo, bumpy, dir);
+    let corner = cornered(in.p, n);
+    var c = albedo * (params.sun_color.rgb * direct_light * sun + ambient(in.p, bumpy) * corner + flashed(in.p, bumpy, false));
+    if strength(polish.mirrors) > 0.004 {
+        let way = reflect(dir, bumpy);
+        var around = ambient(in.p, way) * corner;
+        let clear = smoothstep(0.45, 0.75, polish.even);
+        if clear > 0.0 && strength(polish.mirrors) > 0.02 { around = mix(around, mirrored(in.p, n, way), clear); }
+        c = c * (1.0 - polish.mirrors) + polish.mirrors * around
+            + params.sun_color.rgb * sun * glint(polish, bumpy, dir, params.sun.xyz);
+    }
     let wet = select(0.0, params.weather.x, (s.flags & (OPEN | LEAF)) == OPEN);
     if wet > 0.0 {
         // Where no puddle is, the grain of the ground breaks the picture in the film of water.
