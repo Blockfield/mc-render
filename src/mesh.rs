@@ -88,7 +88,7 @@ pub struct Mesh {
 }
 
 impl Triangles {
-    fn extend(&mut self, other: &Self) {
+    pub(crate) fn extend(&mut self, other: &Self) {
         self.corners.extend_from_slice(&other.corners);
         self.surfaces.extend_from_slice(&other.surfaces);
     }

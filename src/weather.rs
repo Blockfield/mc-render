@@ -6,7 +6,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Deserialize;
 
 use crate::assets::{TexImage, Texel};
-use crate::mesh::{Finish, Mesh, OPEN, PUFF, Point, Textures, Triangles, WATER};
+use crate::mesh::{Finish, LEAF, Lamp, Mesh, OPEN, PUFF, Point, Textures, Triangles, WATER};
 use crate::renderer::CameraBasisEcho;
 
 /// What the sky does during a shot; every share is 0 to 1.
@@ -23,8 +23,78 @@ pub struct Weather {
     pub wet: f32,
     /// How much of the ground under the open sky is white.
     pub white: f32,
+    /// How dark a storm makes the sky.
+    pub dark: f32,
     /// Blocks a second towards x and z.
     pub wind: [f64; 2],
+}
+
+/// A lightning.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Strike {
+    /// The second of the clip that it strikes at; it may be before the first frame.
+    pub second: f64,
+    /// Where it meets the ground.
+    pub at: [f64; 3],
+    /// How brightly it lights the sky, 1 for one nearby.
+    pub power: f32,
+}
+
+/// Flickers of a lightning: seconds after the first, and how bright they are.
+const FLICKERS: [(f64, f64); 4] = [(0.0, 1.0), (0.07, 0.45), (0.16, 0.85), (0.24, 0.3)];
+/// How fast a flicker dies, a second.
+const DIES: f64 = 16.0;
+/// How high a lightning begins, its joints, and half of its width, in blocks.
+const BOLT_HIGH: f64 = 140.0;
+const BOLT_JOINTS: usize = 56;
+const BOLT_WIDE: f64 = 0.12;
+
+impl Strike {
+    /// How bright it is at a second.
+    pub fn power(&self, second: f64) -> f32 {
+        let since = second - self.second;
+        let lit = FLICKERS.iter().filter(|(from, _)| since >= *from);
+        let sum: f64 = lit
+            .map(|(from, bright)| bright * (-(since - from) * DIES).exp())
+            .sum();
+        self.power * sum as f32
+    }
+
+    /// The ends of all pieces of its way, each with its share of the width.
+    fn pieces(&self) -> Vec<([[f64; 3]; 2], f64)> {
+        let seed = (self.at[0] * 7.0 + self.at[2] * 13.0 + self.second * 101.0).abs() as usize;
+        let trunk = way(self.at, BOLT_JOINTS, [0.0, 1.0, 0.0], seed);
+        let mut pieces: Vec<_> = pairs(&trunk).map(|ends| (ends, 1.0)).collect();
+        for (joint, from) in trunk.iter().enumerate().skip(BOLT_JOINTS / 4) {
+            let [a, b, c] = lots(seed + joint, 1);
+            if c > 0.2 {
+                continue;
+            }
+            let lean = [(a - 0.5) * 2.6, -0.75, (b - 0.5) * 2.6];
+            let branch = way(*from, 4 + joint / 4, lean, seed + joint * 31);
+            pieces.extend(pairs(&branch).map(|ends| (ends, 0.4)));
+        }
+        pieces
+    }
+}
+
+/// A jagged way of so many joints that mostly leads towards `lean`.
+fn way(from: [f64; 3], joints: usize, lean: [f64; 3], seed: usize) -> Vec<[f64; 3]> {
+    let step = BOLT_HIGH / BOLT_JOINTS as f64;
+    let mut at = from;
+    let mut all = vec![at];
+    for joint in 0..joints {
+        let [a, b, c] = lots(seed + joint, 0);
+        let aside = [(a - 0.5) * 1.5, (b - 0.5) * 0.3, (c - 0.5) * 1.5];
+        at = std::array::from_fn(|i| at[i] + (lean[i] + aside[i]) * step);
+        all.push(at);
+    }
+    all
+}
+
+fn pairs(way: &[[f64; 3]]) -> impl Iterator<Item = [[f64; 3]; 2]> + '_ {
+    way.windows(2).map(|ends| [ends[0], ends[1]])
 }
 
 /// A kind of thing that falls: how many there are around the eye at most, how far to the sides and
@@ -36,7 +106,7 @@ struct Fall {
 }
 
 const RAIN: Fall = Fall {
-    count: 14000,
+    count: 22000,
     reach: [22.0, 13.0],
     speed: 22.0,
 };
@@ -45,6 +115,15 @@ const SNOW: Fall = Fall {
     reach: [18.0, 10.0],
     speed: 1.7,
 };
+/// Leaves torn off the trees.
+const LEAVES: Fall = Fall {
+    count: 420,
+    reach: [18.0, 7.0],
+    speed: 1.2,
+};
+const LEAF_SIZE: f64 = 0.06;
+/// The wind that tears off the first leaves, and the one that tears off the most, in blocks a second.
+const TEARS: [f64; 2] = [7.0, 18.0];
 /// Nothing falls so close to the eye that it would cover the picture.
 const NEAREST: f64 = 1.3;
 /// Half of the length and width of a drop on its way, and how dense it is.
@@ -54,8 +133,14 @@ const DROP_DENSE: f32 = 0.55;
 const SPLASH: f64 = 0.14;
 const SPLASH_SIZE: f64 = 0.06;
 const FLAKE_SIZE: f64 = 0.022;
-/// How far from the camera plants move, in blocks.
+/// How far from the camera plants and crowns of trees move, in blocks.
 const SWAYS: f32 = 40.0;
+/// How far a crown goes in a wind of one block a second, and at most.
+const CROWN_BEND: f32 = 0.008;
+const CROWN_FARTHEST: f32 = 0.13;
+/// Light of a lightning on what is near it, and how high over the ground it comes from.
+const BOLT_LIGHT: f32 = 900.0;
+const BOLT_LIGHT_HIGH: f64 = 18.0;
 /// How far the top of a block high plant goes in a wind of one block a second, and at most.
 const BEND: f32 = 0.012;
 const FARTHEST: f32 = 0.16;
@@ -65,21 +150,24 @@ const FARTHEST: f32 = 0.16;
 pub(crate) struct Air {
     weather: Weather,
     tops: Tops,
+    strikes: Vec<Strike>,
     plants: Plants,
-    pictures: Option<[(u32, Arc<TexImage>); 3]>,
+    crowns: Crowns,
+    pictures: Option<[(u32, Arc<TexImage>); 5]>,
 }
 
 impl Air {
     /// Marks what lies under the open sky and takes plants near `eyes` out of the terrain.
     pub fn over(
         weather: Weather,
+        strikes: &[Strike],
         radius: f64,
         eyes: &[Point],
         terrain: &mut Mesh,
         standing: &mut [(usize, Mesh)],
         images: &mut Textures,
     ) -> Self {
-        if weather == Weather::default() {
+        if weather == Weather::default() && strikes.is_empty() {
             return Self::default();
         }
         let mut tops = Tops::new(radius);
@@ -95,7 +183,13 @@ impl Air {
             } else {
                 Plants::default()
             },
-            pictures: Some([drop(), splash(), flake()].map(|image| {
+            crowns: if windy {
+                Crowns::near(eyes, terrain)
+            } else {
+                Crowns::default()
+            },
+            strikes: strikes.to_vec(),
+            pictures: Some([drop(), splash(), flake(), leaf(), bolt()].map(|image| {
                 let image = Arc::new(image);
                 (images.id(&image), image)
             })),
@@ -104,29 +198,39 @@ impl Air {
         }
     }
 
+    /// What it takes out of the terrain, as it stands without wind.
+    pub fn resting(&self) -> Mesh {
+        let mut mesh = Mesh::default();
+        mesh.pierced.extend(&self.plants.parts);
+        mesh.pierced.extend(&self.crowns.parts);
+        mesh
+    }
+
     /// Everything the weather moves, `second` seconds into the clip.
     pub fn moving(&self, second: f64, view: &CameraBasisEcho, origin: [f64; 3]) -> Mesh {
         let mut mesh = Mesh {
             pierced: self.plants.bent(self.weather.wind, second as f32),
             ..Mesh::default()
         };
-        let Some([drop, splash, flake]) = &self.pictures else {
+        mesh.pierced
+            .extend(&self.crowns.swung(self.weather.wind, second as f32));
+        let Some([drop, splash, flake, leaf, bolt]) = &self.pictures else {
             return mesh;
         };
         let wind = self.weather.wind;
         let eye: [f64; 3] = std::array::from_fn(|i| view.eye[i] - origin[i]);
-        let put = |mesh: &mut Mesh, at: [f64; 3], sides: [[f64; 3]; 2], dense, picture| {
+        let falling = |dense| Finish {
+            flags: PUFF,
+            tint: [0.86, 0.91, 1.0],
+            gloss: dense,
+            ..Finish::default()
+        };
+        let put = |mesh: &mut Mesh, at: [f64; 3], sides: [[f64; 3]; 2], finish, picture| {
             let (id, image): &(u32, Arc<TexImage>) = picture;
             let [across, up] = sides;
             let corners = [[-1., -1.], [1., -1.], [1., 1.], [-1., 1.]].map(|[u, v]: [f64; 2]| {
                 std::array::from_fn(|i| (at[i] + across[i] * u + up[i] * v) as f32)
             });
-            let finish = Finish {
-                flags: PUFF,
-                tint: [0.86, 0.91, 1.0],
-                gloss: dense,
-                ..Finish::default()
-            };
             let uvs = [[0., 1.], [1., 1.], [1., 0.], [0., 0.]];
             let normal = cross(across, up).map(|v| v as f32 * 1e4);
             mesh.polygon(&corners, &uvs, normal, (*id, image), finish);
@@ -145,13 +249,19 @@ impl Air {
                     scaled(side, DROP[1] / wide),
                     scaled(flight, -DROP[0] / long),
                 ];
-                put(&mut mesh, at, sides, DROP_DENSE, drop);
+                put(&mut mesh, at, sides, falling(DROP_DENSE), drop);
             } else if since < SPLASH {
                 let part = since / SPLASH;
                 let size = SPLASH_SIZE * (0.35 + 0.65 * part);
                 let at = [at[0], top + size, at[2]];
                 let sides = [scaled(view.right, size), [0.0, size, 0.0]];
-                put(&mut mesh, at, sides, 0.6 * (1.0 - part as f32), splash);
+                put(
+                    &mut mesh,
+                    at,
+                    sides,
+                    falling(0.6 * (1.0 - part as f32)),
+                    splash,
+                );
             }
         }
         for number in 0..SNOW.around(self.weather.snow) {
@@ -162,8 +272,59 @@ impl Air {
             if at[1] > self.tops.at(at[0], at[2]) {
                 let size = FLAKE_SIZE * (0.6 + 0.8 * c);
                 let sides = [scaled(view.right, size), scaled(view.up, size)];
-                put(&mut mesh, at, sides, 0.95, flake);
+                put(&mut mesh, at, sides, falling(0.95), flake);
             }
+        }
+        let gale = ((wind[0].hypot(wind[1]) - TEARS[0]) / (TEARS[1] - TEARS[0])).clamp(0.0, 1.0);
+        for number in 0..LEAVES.around(gale as f32) {
+            let mut at = LEAVES.place(number, second, wind, eye, origin);
+            let [a, b, c] = lots(number, 1);
+            at[1] += 0.5 * (second * (2.0 + 2.0 * a) + b * 40.0).sin();
+            if at[1] < self.tops.at(at[0], at[2]) + 0.05 {
+                continue;
+            }
+            let size = LEAF_SIZE * (0.6 + 0.8 * c);
+            let turn = second * (4.0 + 5.0 * b) + a * 40.0;
+            let across = [turn.cos(), 0.0, turn.sin()];
+            let tilt = second * (3.0 + 4.0 * a) + c * 40.0;
+            let along = [
+                -turn.sin() * tilt.cos(),
+                tilt.sin(),
+                turn.cos() * tilt.cos(),
+            ];
+            let finish = Finish {
+                flags: LEAF,
+                tint: [0.25 + 0.35 * a as f32, 0.36 + 0.12 * b as f32, 0.12],
+                ..Finish::default()
+            };
+            let sides = [scaled(across, size), scaled(along, size)];
+            put(&mut mesh, at, sides, finish, leaf);
+        }
+        for strike in &self.strikes {
+            let power = strike.power(second);
+            if power < 0.02 {
+                continue;
+            }
+            for ([from, to], wide) in strike.pieces() {
+                let middle = std::array::from_fn(|i| (from[i] + to[i]) / 2.0 - origin[i]);
+                let half: [f64; 3] = std::array::from_fn(|i| (from[i] - to[i]) / 2.0);
+                let side = cross(half, std::array::from_fn(|i| eye[i] - middle[i]));
+                let long = dot(side, side).sqrt().max(1e-6);
+                let finish = Finish {
+                    flags: PUFF,
+                    tint: [0.72, 0.8, 1.0],
+                    emission: 1.0 + 9.0 * power,
+                    gloss: power.min(1.0),
+                };
+                let sides = [scaled(side, BOLT_WIDE * wide / long), half];
+                put(&mut mesh, middle, sides, finish, bolt);
+            }
+            let mut center: Point = std::array::from_fn(|i| (strike.at[i] - origin[i]) as f32);
+            center[1] += BOLT_LIGHT_HIGH as f32;
+            mesh.lamps.push(Lamp {
+                center,
+                color: [0.75, 0.85, 1.0].map(|v| v * BOLT_LIGHT * power),
+            });
         }
         mesh
     }
@@ -359,6 +520,74 @@ impl Plants {
     }
 }
 
+/// Leaves of trees, and how much of the swing each of their corners takes, less towards the last that swing.
+#[derive(Default)]
+struct Crowns {
+    parts: Triangles,
+    shares: Vec<[f32; 3]>,
+}
+
+impl Crowns {
+    fn near(eyes: &[Point], terrain: &mut Mesh) -> Self {
+        let share = |corner: &Point| {
+            let far = |eye: &Point| {
+                let away = [0, 1, 2].map(|i| corner[i] - eye[i]);
+                away.iter().map(|v| v * v).sum::<f32>()
+            };
+            let nearest = eyes.iter().map(far).fold(f32::MAX, f32::min).sqrt();
+            ((SWAYS - nearest) / (0.3 * SWAYS)).clamp(0.0, 1.0)
+        };
+        let mut crowns = Self::default();
+        for part in [&mut terrain.solid, &mut terrain.pierced] {
+            let mut stays = Triangles::default();
+            for (corners, surface) in part.corners.iter().zip(&part.surfaces) {
+                let shares = corners.each_ref().map(share);
+                let swings = surface.flags & LEAF != 0 && shares != [0.0; 3];
+                let into = if swings {
+                    &mut crowns.parts
+                } else {
+                    &mut stays
+                };
+                into.corners.push(*corners);
+                into.surfaces.push(*surface);
+                if swings {
+                    crowns.shares.push(shares);
+                }
+            }
+            *part = stays;
+        }
+        crowns
+    }
+
+    /// Corners at one place go the same way, so that nothing tears.
+    fn swung(&self, wind: [f64; 2], second: f32) -> Triangles {
+        let [wx, wz] = wind.map(|v| v as f32);
+        let force = wx.hypot(wz);
+        let reach = (force * CROWN_BEND).min(CROWN_FARTHEST);
+        let quick = 0.9 + 0.1 * force;
+        let swing = |corner: &Point, share: f32| {
+            let [x, y, z] = *corner;
+            let along = (x * wx + z * wz) / force;
+            let gust = (second * quick - along * 0.3).sin();
+            let shiver = (second * quick * 2.9 + x * 1.7 + y * 1.1).sin();
+            let flutter = (second * quick * 4.3 + z * 1.9 + y * 1.4).sin();
+            let far = reach * share;
+            [
+                x + far * (wx / force * (0.5 + gust) + 0.45 * shiver),
+                y + far * 0.4 * flutter,
+                z + far * (wz / force * (0.5 + gust) + 0.45 * flutter),
+            ]
+        };
+        let corners = self.parts.corners.par_iter().zip(&self.shares);
+        Triangles {
+            corners: corners
+                .map(|(corners, shares)| std::array::from_fn(|i| swing(&corners[i], shares[i])))
+                .collect(),
+            surfaces: self.parts.surfaces.clone(),
+        }
+    }
+}
+
 fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
@@ -412,10 +641,17 @@ fn flake() -> TexImage {
     drawn(&[b"0990", b"9999", b"9999", b"0990"])
 }
 
+fn leaf() -> TexImage {
+    drawn(&[b"0099", b"0999", b"9990", b"9900"])
+}
+
+fn bolt() -> TexImage {
+    drawn(&[b"9"])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mesh::LEAF;
 
     fn face(mesh: &mut Mesh, corners: [Point; 4], normal: Point) {
         let image = drawn(&[b"9"]);
@@ -433,7 +669,15 @@ mod tests {
 
     fn air(weather: Weather, terrain: &mut Mesh) -> Air {
         let mut images = Textures::default();
-        Air::over(weather, 8.0, &[[0.0; 3]], terrain, &mut [], &mut images)
+        Air::over(
+            weather,
+            &[],
+            8.0,
+            &[[0.0; 3]],
+            terrain,
+            &mut [],
+            &mut images,
+        )
     }
 
     fn view() -> CameraBasisEcho {
@@ -493,5 +737,37 @@ mod tests {
         for (was, now) in moved {
             assert_eq!(was[0] == now[0], was[1] == 0.0, "{was:?} {now:?}");
         }
+    }
+
+    #[test]
+    fn crowns_swing_without_tearing() {
+        let mut terrain = Mesh::default();
+        floor(&mut terrain, 3.0, 8.0);
+        let weather = Weather {
+            wind: [12.0, 4.0],
+            ..Weather::default()
+        };
+        let air = air(weather, &mut terrain);
+        assert!(terrain.solid.corners.is_empty() && terrain.pierced.corners.is_empty());
+        let [first, second] = air.crowns.swung(weather.wind, 1.0).corners[..] else {
+            panic!("a square is two triangles");
+        };
+        assert_eq!([first[0], first[2]], [second[0], second[1]]);
+        assert_ne!(first[0], air.crowns.parts.corners[0][0]);
+    }
+
+    #[test]
+    fn a_lightning_flickers_and_dies() {
+        let strike = Strike {
+            second: 1.0,
+            at: [0.0; 3],
+            power: 1.0,
+        };
+        assert_eq!(strike.power(0.99), 0.0);
+        assert_eq!(strike.power(1.0), 1.0);
+        assert!(strike.power(1.17) > strike.power(1.15));
+        assert!(strike.power(2.0) < 0.01);
+        let top = strike.pieces().into_iter().map(|(ends, _)| ends[1][1]);
+        assert!(top.fold(0.0, f64::max) > 0.8 * BOLT_HIGH);
     }
 }

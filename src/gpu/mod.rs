@@ -67,7 +67,8 @@ struct Params {
     samples: u32,
     end: u32,
     second: f32,
-    pad: [u32; 2],
+    flash: f32,
+    cover: f32,
 }
 
 /// Sums over the samples of one pixel, as the shader leaves them.
@@ -138,17 +139,21 @@ pub struct View {
     pub weather: Weather,
     /// The second of the clip.
     pub second: f32,
+    /// How bright a lightning is now.
+    pub flash: f32,
     /// Each frame scatters its rays in its own way.
     pub frame: u32,
 }
 
 impl View {
     pub fn of(shot: &shot::Shot, origin: [f64; 3], frame: usize) -> Self {
+        let second = shot.second_at(frame * shot.shutter.moments);
         Self {
             origin,
             light: shot.light,
             weather: shot.weather,
-            second: shot.second_at(frame * shot.shutter.moments) as f32,
+            second: second as f32,
+            flash: shot.strikes.iter().map(|strike| strike.power(second)).sum(),
             frame: frame as u32,
         }
     }
@@ -481,7 +486,6 @@ impl Gpu {
         let flashes = lamps.len();
         lamps.extend(&still.lamps);
 
-        let [clouds, lying, moving] = still.after;
         let mut world = World::new(&self.device);
         world.put(&still.terrain, SHADES | SEEN);
         world.put(&still.clouds, SEEN);
@@ -493,11 +497,7 @@ impl Gpu {
         let mut encoder = self.device.create_command_encoder(&Default::default());
         encoder.build_acceleration_structures([], [&world.tlas]);
         self.queue.submit([encoder.finish()]);
-        let bases: Vec<u32> = [0, clouds, lying, moving, moving]
-            .into_iter()
-            .zip(&world.solid)
-            .flat_map(|(first, solid)| [first, first + solid])
-            .collect();
+        let bases = self.bases(still, &world);
 
         let mut params = params(moment.camera, view);
         params.bounces = quality.bounces;
@@ -519,7 +519,6 @@ impl Gpu {
             .collect();
         let surfaces = self.filled("moving", wgpu::BufferUsages::STORAGE, &surfaces);
         let lamps = self.storage("lamps", bytemuck::cast_slice(&lamps));
-        let bases = self.storage("bases", bytemuck::cast_slice(&bases));
         let group = self.group(
             &self.pipeline,
             [
@@ -837,8 +836,18 @@ fn params(camera: Camera, view: &View) -> Params {
     let day = (sun[1] / 0.5).clamp(0.0, 1.0);
     let with = |[r, g, b]: [f32; 3], by: f32| [r * by, g * by, b * by, 0.0];
     let up = (sun[1] * 12.0).clamp(0.0, 1.0);
-    let grey = |clear: [f32; 3], covered: [f32; 3]| mix(clear, covered, weather.clouds);
-    let through = (1.0 - weather.clouds).powi(2);
+    // Fair clouds leave the sun alone, a whole cover hides it.
+    let part = ((weather.clouds - 0.45) / 0.5).clamp(0.0, 1.0);
+    let covered = part * part * (3.0 - 2.0 * part);
+    let grey = |clear: [f32; 3], under: [f32; 3]| {
+        mix(clear, under, covered).map(|v| v * (1.0 - 0.8 * weather.dark))
+    };
+    let through = (1.0 - covered) * (1.0 - weather.dark);
+    let above = grey(
+        mix([0.16, 0.22, 0.44], [0.16, 0.40, 1.0], day),
+        mix([0.14, 0.16, 0.2], [0.50, 0.55, 0.62], day),
+    );
+    let [r, g, b, _] = with(above, 1.9);
     Params {
         eye: scaled(eye, 1.0),
         right: scaled(basis.right, basis.half_w),
@@ -849,13 +858,7 @@ fn params(camera: Camera, view: &View) -> Params {
             mix([1.0, 0.42, 0.16], [1.0, 0.82, 0.58], day),
             15.0 * up * through,
         ),
-        zenith: with(
-            grey(
-                mix([0.16, 0.22, 0.44], [0.16, 0.40, 1.0], day),
-                mix([0.14, 0.16, 0.2], [0.50, 0.55, 0.62], day),
-            ),
-            1.9,
-        ),
+        zenith: [r, g, b, weather.rain],
         horizon: with(
             grey(
                 mix([1.0, 0.55, 0.32], [0.62, 0.80, 1.0], day),
@@ -882,6 +885,7 @@ fn params(camera: Camera, view: &View) -> Params {
         samples: 0,
         end: 0,
         second: view.second,
-        pad: [0; 2],
+        flash: view.flash,
+        cover: weather.clouds,
     }
 }

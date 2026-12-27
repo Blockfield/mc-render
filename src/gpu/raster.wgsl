@@ -32,6 +32,10 @@ const BRICK = vec3u(16u, 8u, 16u);
 const BRICK_PROBES = 2048u;
 const TINY = 0.05;
 const TAPS = 12u;
+const MIRROR_REACH = 160.0;
+// Places that a look through the haze stops at to see if the sun gets there, and how far the last one is.
+const SHAFTS = 10u;
+const SHAFT_REACH = 90.0;
 const FLASHES = 12u;
 const SIDES = array<vec3f, 6>(vec3f(1.0, 0.0, 0.0), vec3f(-1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0),
     vec3f(0.0, -1.0, 0.0), vec3f(0.0, 0.0, 1.0), vec3f(0.0, 0.0, -1.0));
@@ -148,19 +152,53 @@ fn from_lattice(k: u32, p: vec3f, n: vec3f) -> Around {
     return Around(sum.rgb / sum.w, clamp(edge / 4.0, 0.0, 1.0));
 }
 
+// A lightning makes the light of the sky stronger wherever it gets.
+fn lightened(light: vec3f) -> vec3f {
+    return light * (1.0 + params.flash * FLASH / max(strength(params.zenith.rgb + params.horizon.rgb) * 0.5, 0.05));
+}
+
 // Light from everywhere but the sun, as the mean over what a surface sees.
 fn ambient(p: vec3f, n: vec3f) -> vec3f {
     let fine = from_lattice(0u, p + n * 0.5, n);
-    if fine.sure >= 1.0 { return fine.light; }
+    if fine.sure >= 1.0 { return lightened(fine.light); }
     let coarse = from_lattice(1u, p + n * 1.5, n);
-    return mix(mix(outdoors(n), coarse.light, coarse.sure), fine.light, fine.sure);
+    return lightened(mix(mix(outdoors(n), coarse.light, coarse.sure), fine.light, fine.sure));
 }
 
-// What a pane or water mirrors: the light that comes from there, as far as probes know.
+// What a pane, water or a puddle mirrors.
 fn mirrored(p: vec3f, n: vec3f, dir: vec3f) -> vec3f {
-    let around = ambient(p + n * 0.5, dir);
-    let open = sky(dir, false);
-    return select(around, min(around * 1.3, open), dir.y > 0.0);
+    let hit = reflected(p + n * 0.01, dir);
+    if !hit.found { return min(sky(dir, true), vec3f(12.0)); }
+    let s = surface_at(hit.surface);
+    let own = decode(texel(s, hit.bary).rgb);
+    let glow = own * GLOW_POWER * s.emission;
+    if (s.flags & PUFF) != 0u { return min(glow * vec3f(s.tr, s.tg, s.tb), vec3f(12.0)); }
+    let place = p + dir * hit.t;
+    let geometric = vec3f(s.nx, s.ny, s.nz);
+    let side = select(geometric, -geometric, dot(geometric, dir) > 0.0);
+    let albedo = weathered(s, own * vec3f(s.tr, s.tg, s.tb), place).albedo;
+    let sun = params.sun_color.rgb * max(dot(side, params.sun.xyz), 0.0) / PI * sunny(place, side, dir.xz * 971.0);
+    return albedo * (sun + ambient(place, side)) + glow;
+}
+
+// What a ray from a mirror meets; smoke, rain and water are not worth a look, fire and lightnings are.
+fn reflected(origin: vec3f, dir: vec3f) -> Hit {
+    var query: ray_query;
+    rayQueryInitialize(&query, world, RayDesc(0u, SEEN, 0.001, MIRROR_REACH, origin, dir));
+    while rayQueryProceed(&query) {
+        let near = rayQueryGetCandidateIntersection(&query);
+        if near.kind == RAY_QUERY_INTERSECTION_TRIANGLE {
+            let surface = index_of(near.instance_custom_data, near.geometry_index, near.primitive_index);
+            let s = surface_at(surface);
+            let thick = select(1.0, s.gloss * min(s.emission, 1.0), (s.flags & PUFF) != 0u);
+            if (s.flags & WATER) == 0u && texel(s, near.barycentrics).a * thick > 0.5 {
+                rayQueryConfirmIntersection(&query);
+            }
+        }
+    }
+    let hit = rayQueryGetCommittedIntersection(&query);
+    if hit.kind == RAY_QUERY_INTERSECTION_NONE { return Hit(false, MIRROR_REACH, 0u, vec2f(0.0)); }
+    return Hit(true, hit.t, index_of(hit.instance_custom_data, hit.geometry_index, hit.primitive_index), hit.barycentrics);
 }
 
 fn on_map(k: u32, p: vec3f) -> vec3f {
@@ -211,7 +249,7 @@ fn sunny(p: vec3f, n: vec3f, pixel: vec2f) -> f32 {
 }
 
 struct Seen {
-    @builtin(position) at: vec4f,
+    @builtin(position) @invariant at: vec4f,
     @location(0) uv: vec2f,
     @location(1) p: vec3f,
     @location(2) @interpolate(flat, either) surface: u32,
@@ -313,25 +351,50 @@ fn flashed(p: vec3f, n: vec3f, cloud: bool) -> vec3f {
     for (var i = 0u; i < min(params.flashes, FLASHES); i++) {
         let to = lamps[i].center.xyz - p;
         let d2 = max(dot(to, to), 0.25);
-        light += lamps[i].color.rgb * LAMP_POWER * falls(n, to / sqrt(d2), cloud) / d2 / PI;
+        let c = lamps[i].color.rgb * LAMP_POWER * falls(n, to / sqrt(d2), cloud) / d2 / PI;
+        if strength(c) < 0.02 { continue; }
+        let far = sqrt(d2) - 0.8;
+        if !cloud && far > 0.2 && trace(p + n * 0.01, to / sqrt(d2), far, true).found { continue; }
+        light += c;
     }
     return light;
 }
 
-fn through_air(p: vec3f, c: vec3f) -> vec3f {
+// The part of the way to a place that the sun shines on, for shafts of light in the haze.
+fn sunlit(p: vec3f, pixel: vec2f) -> f32 {
+    if params.haze <= 0.0 || strength(params.sun_color.rgb) < 0.5 { return 0.6; }
+    let to = p - params.eye.xyz;
+    let way = to * min(1.0, SHAFT_REACH / length(to)) / f32(SHAFTS);
+    let shift = fract(52.9829189 * fract(dot(pixel, vec2f(0.06711056, 0.00583715))));
+    var sum = 0.0;
+    for (var i = 0u; i < SHAFTS; i++) {
+        let place = params.eye.xyz + way * (f32(i) + shift);
+        let close = on_map(0u, place);
+        if all(abs(close.xy - 0.5) < vec2f(0.49)) {
+            sum += min(textureSampleCompareLevel(still_near, nearer, close.xy, close.z),
+                textureSampleCompareLevel(moving_near, nearer, close.xy, close.z));
+        } else {
+            let far = on_map(1u, place);
+            sum += textureSampleCompareLevel(still_far, nearer, far.xy, far.z);
+        }
+    }
+    return sum / f32(SHAFTS);
+}
+
+fn through_air(p: vec3f, c: vec3f, sun: f32) -> vec3f {
     let to = p - params.eye.xyz;
     let far = length(to);
     let reach = min(far, HAZE_REACH);
     let mean = params.haze * exp(-max(params.eye.y + params.floor + to.y / far * reach * 0.5, 0.0) / HAZE_HEIGHT);
     let clear = exp(-mean * reach);
-    return c * clear + hazy(to / far, 1.0 - clear, 0.6);
+    return c * clear + hazy(to / far, 1.0 - clear, sun);
 }
 
 struct Lit { colour: vec3f, alpha: f32 }
 
-fn painted(in: Seen, dx: vec2f, dy: vec2f) -> Lit {
+fn painted(in: Seen, texture: vec4f) -> Lit {
+    state = mixed(vec3u(vec2u(in.at.xy), in.surface));
     var s = surface_at(in.surface);
-    let texture = texture_over(s, in.uv, dx, dy);
     let ground = weathered(s, texture.rgb * vec3f(s.tr, s.tg, s.tb), in.p);
     let albedo = ground.albedo;
     s.gloss = ground.gloss;
@@ -346,9 +409,14 @@ fn painted(in: Seen, dx: vec2f, dy: vec2f) -> Lit {
     }
     if (s.flags & LEAF) != 0u { direct_light += max(-facing, 0.0) * LEAF_THROUGH / PI; }
     var c = albedo * (params.sun_color.rgb * direct_light * sun + ambient(in.p, n) + flashed(in.p, n, false));
-    if ground.puddle > 0.0 {
-        let wave = rings(n, in.p);
-        c = mix(c, mirrored(in.p, n, reflect(dir, wave)), ground.puddle * fresnel(-dot(dir, wave), 0.04));
+    let wet = select(0.0, params.weather.x, (s.flags & (OPEN | LEAF)) == OPEN);
+    if wet > 0.0 {
+        // Where no puddle is, the grain of the ground breaks the picture in the film of water.
+        let grain = floor((in.p.xz + params.weather.zw) * 16.0);
+        let rough = 0.07 / (1.0 + 0.1 * distance(in.p, params.eye.xyz)) * (vec2f(chance(grain), chance(grain + 37.0)) - 0.5) * (1.0 - ground.puddle);
+        let wave = normalize(rings(n, in.p) + vec3f(rough.x, 0.0, rough.y));
+        let shine = fresnel(-dot(dir, wave), 0.04) * mix(0.5 * wet, 1.0, ground.puddle);
+        if shine > 0.02 { c = mix(c, mirrored(in.p, n, reflect(dir, wave)), shine); }
     }
     if (s.flags & GLOWS) != 0u {
         c += texture.rgb * smoothstep(0.35, 0.9, strength(pow(texture.rgb, vec3f(1.0 / 2.2)))) * GLOW_POWER * s.emission;
@@ -360,20 +428,22 @@ fn painted(in: Seen, dx: vec2f, dy: vec2f) -> Lit {
         let body = select(texture.a, 0.55, water);
         let alpha = shine + (1.0 - shine) * body;
         c = (mirrored(in.p, n, reflect(dir, wave)) * shine + c * (1.0 - shine) * body) / alpha;
-        return Lit(through_air(in.p, c), alpha);
+        return Lit(through_air(in.p, c, 0.6), alpha);
     }
-    return Lit(through_air(in.p, c), texture.a);
+    return Lit(through_air(in.p, c, sunlit(in.p, in.at.xy)), texture.a);
 }
 
 @fragment
 fn solid(in: Seen) -> @location(0) vec4f {
-    return vec4f(painted(in, dpdx(in.uv), dpdy(in.uv)).colour, 1.0);
+    let texture = texture_over(surface_at(in.surface), in.uv, dpdx(in.uv), dpdy(in.uv));
+    return vec4f(painted(in, texture).colour, 1.0);
 }
 
 @fragment
 fn pierced(in: Seen) -> @location(0) vec4f {
-    let lit = painted(in, dpdx(in.uv), dpdy(in.uv));
-    if lit.alpha < 0.25 { discard; }
+    let texture = texture_over(surface_at(in.surface), in.uv, dpdx(in.uv), dpdy(in.uv));
+    if texture.a < 0.25 { discard; }
+    let lit = painted(in, texture);
     return vec4f(lit.colour, clamp((lit.alpha - 0.5) / 0.5 + 0.5, 0.0, 1.0));
 }
 
@@ -399,7 +469,7 @@ fn puff(in: Seen, s: Surface) -> Lit {
     let bend = 1.0 + g * g - 2.0 * g * dot(dir, params.sun.xyz);
     let sun = side * (1.0 - g * g) / (4.0 * PI * bend * sqrt(bend)) * sunny(in.p, n, in.at.xy);
     let c = albedo * (params.sun_color.rgb * sun + ambient(in.p, n) + flashed(in.p, n, true)) + glow;
-    return Lit(through_air(in.p, c), alpha);
+    return Lit(through_air(in.p, c, 0.6), alpha);
 }
 
 @fragment
@@ -408,7 +478,7 @@ fn blended(in: Seen) -> @location(0) vec4f {
     let dy = dpdy(in.uv);
     let s = surface_at(in.surface);
     var lit: Lit;
-    if (s.flags & PUFF) != 0u { lit = puff(in, s); } else { lit = painted(in, dx, dy); }
+    if (s.flags & PUFF) != 0u { lit = puff(in, s); } else { lit = painted(in, texture_over(s, in.uv, dx, dy)); }
     return vec4f(lit.colour, clamp(lit.alpha, 0.0, 1.0));
 }
 
@@ -424,7 +494,7 @@ fn everywhere(@builtin(vertex_index) i: u32) -> Open {
 fn open_sky(in: Open) -> @location(0) vec4f {
     let dir = normalize(params.forward.xyz + in.ndc.x * params.right.xyz + in.ndc.y * params.up.xyz);
     let p = params.eye.xyz + dir * FAR;
-    return vec4f(through_air(p, min(sky(dir, true), vec3f(24.0))), 1.0);
+    return vec4f(through_air(p, min(sky(dir, true), vec3f(24.0)), sunlit(p, in.at.xy)), 1.0);
 }
 
 fn drawn_at(i: u32) -> vec3f {

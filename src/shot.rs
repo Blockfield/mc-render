@@ -13,7 +13,7 @@ use crate::mesh::{Finish, LEAF, Mesh, Point, Textures};
 use crate::packed;
 use crate::person::{Cast, HeldModel, PersonTile};
 use crate::renderer::Camera;
-use crate::weather::{Air, Weather};
+use crate::weather::{Air, Strike, Weather};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -35,6 +35,8 @@ pub struct Shot {
     pub light: Light,
     #[serde(default)]
     pub weather: Weather,
+    #[serde(default)]
+    pub strikes: Vec<Strike>,
     #[serde(default)]
     pub actors: Vec<Actor>,
     #[serde(default)]
@@ -140,8 +142,6 @@ const UNDER_THE_WORLD: f64 = -128.0;
 /// Vanilla people face north, which is yaw 180.
 const FACING: f64 = 180.0;
 
-/// A sky so grey shows no single clouds.
-const OVERCAST: f32 = 0.5;
 const CLOUD_CELL: i32 = 12;
 const CLOUD_HEIGHT: [f64; 2] = [192.33, 196.33];
 /// How far around the camera clouds are drawn, in cells.
@@ -274,6 +274,7 @@ impl Stage {
         });
         let air = Air::over(
             shot.weather,
+            &shot.strikes,
             shot.radius,
             &eyes,
             &mut terrain,
@@ -281,7 +282,7 @@ impl Stage {
             &mut images,
         );
         let mut clouds = Mesh::default();
-        if shot.weather.clouds < OVERCAST
+        if shot.weather.clouds == 0.0
             && let Some(pattern) = ground.clouds()
         {
             add_clouds(pattern, origin, &mut clouds, &mut images);
@@ -307,6 +308,11 @@ impl Stage {
             props,
             effect_images,
         })
+    }
+
+    /// Plants that the wind moves, as they stand without it.
+    pub fn resting(&self) -> Mesh {
+        self.air.resting()
     }
 
     /// Everybody as they stand at `moment`, and what flies around them, in pieces.

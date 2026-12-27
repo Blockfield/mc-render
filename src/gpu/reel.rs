@@ -320,8 +320,9 @@ impl Reel {
                 let still = gpu.keep(&stage.terrain, &stage.clouds, &stage.lying, images);
                 let scenery = painter
                     .map(|painter| {
-                        let first = moments(&shot, &stage, 0);
-                        let first = first.first().ok_or("a shot without moments")?;
+                        let mut first = moments(&shot, &stage, 0);
+                        let first = first.first_mut().ok_or("a shot without moments")?;
+                        first.moving = vec![stage.resting()];
                         let view = View::of(&shot, stage.origin, 0);
                         let terrain = &stage.terrain;
                         let setting = baked.setting(&shot, assets)?;
@@ -506,7 +507,7 @@ fn paint(
         let view = View::of(&scene.shot, scene.stage.origin, job.frame);
         let light = spent.on(Work::Raise, || {
             gpu.paint(painter, &scene.still, scenery, moment, &view)
-        });
+        })?;
         if send.send((job, Clean::Painted(light))).is_err() {
             break;
         }

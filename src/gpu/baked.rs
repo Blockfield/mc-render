@@ -90,9 +90,13 @@ impl Baked {
         (world, env!("CARGO_PKG_VERSION"), shot.radius.to_bits()).hash(&mut all);
         shot.light.sun.map(f64::to_bits).hash(&mut all);
         let Weather {
-            clouds, wet, white, ..
+            clouds,
+            wet,
+            white,
+            dark,
+            ..
         } = shot.weather;
-        [clouds, wet, white].map(f32::to_bits).hash(&mut all);
+        [clouds, wet, white, dark].map(f32::to_bits).hash(&mut all);
         if let Some(file) = assets.and_then(|path| path.metadata().ok()) {
             (file.len(), file.modified().ok()).hash(&mut all);
         }
