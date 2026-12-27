@@ -384,9 +384,9 @@ fn laid_out(centre: [f64; 3], origin: [f64; 3]) -> ([Lattice; 2], Vec<Brick>) {
     (lattices, bricks)
 }
 
-/// Probes stand in the middle of the first block of their step.
+/// Probes stand in the middle of the first block of their step, a little higher than the top of a slab.
 fn first_probe(corner: [i64; 3], origin: [f64; 3]) -> Point {
-    std::array::from_fn(|i| (corner[i] as f64 + 0.5 - origin[i]) as f32)
+    std::array::from_fn(|i| (corner[i] as f64 + [0.5, 0.53, 0.5][i] - origin[i]) as f32)
 }
 
 impl Brick {
@@ -448,7 +448,7 @@ impl Gpu {
         (baked, setting): (&mut Baked, &Setting),
     ) -> Result<Scenery, String> {
         let middle: Point = std::array::from_fn(|i| (setting.middle[i] - view.origin[i]) as f32);
-        let mut params = params(first.camera, view.origin, view.light);
+        let mut params = params(first.camera, view);
         let sun = [params.sun[0], params.sun[1], params.sun[2]];
         let (lattices, bricks) = laid_out(setting.middle, view.origin);
         let painting = Painting {
@@ -626,7 +626,7 @@ impl Gpu {
         let mut bodies = pieces(&moment.moving, &none);
         let shining = some(&moment.moving, |mesh| &mesh.shining);
         bodies[1].extend(&shining);
-        let mut params = params(moment.camera, view.origin, view.light);
+        let mut params = params(moment.camera, view);
         let flashes = lamps(&moment.moving);
         params.flashes = flashes.len() as u32;
         params.lamps = params.flashes;
@@ -844,6 +844,7 @@ mod tests {
     use crate::mesh::Finish;
     use crate::renderer::Camera;
     use crate::shot::Light;
+    use crate::weather::Weather;
 
     const SIDE: u32 = 128;
 
@@ -947,6 +948,8 @@ mod tests {
         let view = View {
             origin: [0.0; 3],
             light,
+            weather: Weather::default(),
+            second: 0.0,
             frame: 0,
         };
         let painter = Painter::new(&gpu);

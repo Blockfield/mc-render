@@ -13,6 +13,7 @@ use crate::mesh::{Finish, LEAF, Mesh, Point, Textures};
 use crate::packed;
 use crate::person::{Cast, HeldModel, PersonTile};
 use crate::renderer::Camera;
+use crate::weather::{Air, Weather};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -32,6 +33,8 @@ pub struct Shot {
     pub shutter: Shutter,
     #[serde(default)]
     pub light: Light,
+    #[serde(default)]
+    pub weather: Weather,
     #[serde(default)]
     pub actors: Vec<Actor>,
     #[serde(default)]
@@ -137,6 +140,8 @@ const UNDER_THE_WORLD: f64 = -128.0;
 /// Vanilla people face north, which is yaw 180.
 const FACING: f64 = 180.0;
 
+/// A sky so grey shows no single clouds.
+const OVERCAST: f32 = 0.5;
 const CLOUD_CELL: i32 = 12;
 const CLOUD_HEIGHT: [f64; 2] = [192.33, 196.33];
 /// How far around the camera clouds are drawn, in cells.
@@ -152,6 +157,7 @@ pub struct Stage {
     /// Blocks that stand until the moment they break at.
     standing: Vec<(usize, Mesh)>,
     pub lying: Lying,
+    air: Air,
     cast: Cast,
     props: Vec<Arc<HeldModel>>,
     effect_images: Vec<Picture>,
@@ -191,6 +197,13 @@ impl Shot {
         (moments / self.shutter.moments).max(1)
     }
 
+    /// The second of the clip that a moment comes at.
+    pub fn second_at(&self, moment: usize) -> f64 {
+        let Shutter { open, moments } = self.shutter;
+        let part = (moment % moments) as f64 / moments as f64;
+        ((moment / moments) as f64 + open * part) / self.fps
+    }
+
     /// The camera at a moment: a cubic curve through the keys of the flight.
     ///
     /// Moments are counted through the clip, as in the lists of people, props and effects.
@@ -199,10 +212,7 @@ impl Shot {
         let (Some(first), Some(last)) = (keys.first(), keys.last()) else {
             return self.camera;
         };
-        let Shutter { open, moments } = self.shutter;
-        let part = (moment % moments) as f64 / moments as f64;
-        let now =
-            (((moment / moments) as f64 + open * part) / self.fps).clamp(first.second, last.second);
+        let now = self.second_at(moment).clamp(first.second, last.second);
         let next = keys
             .partition_point(|k| k.second <= now)
             .min(keys.len() - 1);
@@ -253,12 +263,27 @@ impl Stage {
         let eye = shot.camera_at(0);
         let origin = [eye.x, eye.y, eye.z].map(f64::floor);
         let Around {
-            terrain,
-            standing,
+            mut terrain,
+            mut standing,
             mut images,
         } = ground.around(shot, eye, origin)?;
+        let last = shot.frames().saturating_sub(1) * shot.shutter.moments;
+        let eyes = [0, last / 2, last].map(|moment| {
+            let Camera { x, y, z, .. } = shot.camera_at(moment);
+            [x - origin[0], y - origin[1], z - origin[2]].map(|v| v as f32)
+        });
+        let air = Air::over(
+            shot.weather,
+            shot.radius,
+            &eyes,
+            &mut terrain,
+            &mut standing,
+            &mut images,
+        );
         let mut clouds = Mesh::default();
-        if let Some(pattern) = ground.clouds() {
+        if shot.weather.clouds < OVERCAST
+            && let Some(pattern) = ground.clouds()
+        {
             add_clouds(pattern, origin, &mut clouds, &mut images);
         }
         let tiles: Vec<&PersonTile> = shot.actors.iter().map(|actor| &actor.person).collect();
@@ -277,6 +302,7 @@ impl Stage {
             lying: shot.effects.lying(&effect_images, origin, &images),
             images,
             standing,
+            air,
             cast,
             props,
             effect_images,
@@ -304,6 +330,8 @@ impl Stage {
         };
         let mut pieces: Vec<Mesh> = people.filter_map(person).collect();
         pieces.push(self.flying(shot, moment));
+        let view = shot.camera_at(moment).basis_echo().1;
+        pieces.push(self.air.moving(shot.second_at(moment), &view, self.origin));
         pieces
     }
 
@@ -443,6 +471,7 @@ mod tests {
             images: Textures::default(),
             lying: Lying::default(),
             standing: Vec::new(),
+            air: Air::default(),
             cast: Cast::load(&[], None).unwrap(),
             props: Vec::new(),
             effect_images: Vec::new(),

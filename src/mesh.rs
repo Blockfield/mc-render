@@ -16,6 +16,8 @@ pub const LEAF: u32 = 8;
 pub const PUFF: u32 = 16;
 /// A puff that faces the camera and is shaded as a ball; its turn is in the upper half of the flags.
 pub const BALL: u32 = 32;
+/// Looks up at the open sky, so that rain and snow reach it.
+pub const OPEN: u32 = 64;
 const TURN_SHIFT: u32 = 16;
 
 /// Flags of a ball turned by `radians` around the line of sight.

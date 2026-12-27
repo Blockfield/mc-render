@@ -156,7 +156,7 @@ mc-render-gpu --shot shot.json --assets render-assets.zip --out still.png --draf
 }
 ```
 
-`sun` is the yaw it is seen at and its height in degrees. `person` is a tile of a `preview-person` scene, and `--frame` picks its pose. `--draft` takes 8 samples per pixel, the default is 256, and `--samples` sets any other number. `--shot` also reads the packed shots of `--queue`. `--seed` draws the same picture with other noise: the light of two seeds differs only by the error of each, which tells how far a picture is from the truth.
+`sun` is the yaw it is seen at and its height in degrees. `weather` (`{"clouds": 0.95, "rain": 0.8, "snow": 0, "wet": 0.9, "white": 0, "wind": [3, 1.5]}`, all 0 without it) greys the sky, lets rain or snow fall, makes puddles or snow on faces with nothing above them, and bends grass and flowers near the camera; `wind` is blocks a second towards x and z. `person` is a tile of a `preview-person` scene, and `--frame` picks its pose. `--draft` takes 8 samples per pixel, the default is 256, and `--samples` sets any other number. `--shot` also reads the packed shots of `--queue`. `--seed` draws the same picture with other noise: the light of two seeds differs only by the error of each, which tells how far a picture is from the truth.
 
 `--frames 0..300 --out <folder>` draws a clip and leaves out frames that are already there, so an interrupted one goes on where it stopped. `flight` moves the camera smoothly through keys; `fps` is 60 by default:
 

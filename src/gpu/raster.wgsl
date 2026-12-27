@@ -55,7 +55,7 @@ fn incoming(start: vec3f, along: vec3f, hidden: ptr<function, bool>) -> vec3f {
             continue;
         }
         let p = origin + dir * hit.t + n * 0.0008;
-        through *= decode(texel(s, hit.bary).rgb) * vec3f(s.tr, s.tg, s.tb);
+        through *= weathered(s, decode(texel(s, hit.bary).rgb) * vec3f(s.tr, s.tg, s.tb), p).albedo;
         let to_sun = toward_sun(vec2f(random(), random()));
         let sun = Beam(p, FAR, to_sun, through * params.sun_color.rgb * max(dot(n, to_sun), 0.0) / PI);
         light += direct(sun, p, n, through, false, EVEN_BOUNCES);
@@ -330,9 +330,11 @@ fn through_air(p: vec3f, c: vec3f) -> vec3f {
 struct Lit { colour: vec3f, alpha: f32 }
 
 fn painted(in: Seen, dx: vec2f, dy: vec2f) -> Lit {
-    let s = surface_at(in.surface);
+    var s = surface_at(in.surface);
     let texture = texture_over(s, in.uv, dx, dy);
-    let albedo = texture.rgb * vec3f(s.tr, s.tg, s.tb);
+    let ground = weathered(s, texture.rgb * vec3f(s.tr, s.tg, s.tb), in.p);
+    let albedo = ground.albedo;
+    s.gloss = ground.gloss;
     let dir = normalize(in.p - params.eye.xyz);
     let geometric = vec3f(s.nx, s.ny, s.nz);
     let n = select(geometric, -geometric, dot(geometric, dir) > 0.0);
@@ -344,6 +346,10 @@ fn painted(in: Seen, dx: vec2f, dy: vec2f) -> Lit {
     }
     if (s.flags & LEAF) != 0u { direct_light += max(-facing, 0.0) * LEAF_THROUGH / PI; }
     var c = albedo * (params.sun_color.rgb * direct_light * sun + ambient(in.p, n) + flashed(in.p, n, false));
+    if ground.puddle > 0.0 {
+        let wave = rings(n, in.p);
+        c = mix(c, mirrored(in.p, n, reflect(dir, wave)), ground.puddle * fresnel(-dot(dir, wave), 0.04));
+    }
     if (s.flags & GLOWS) != 0u {
         c += texture.rgb * smoothstep(0.35, 0.9, strength(pow(texture.rgb, vec3f(1.0 / 2.2)))) * GLOW_POWER * s.emission;
     }
