@@ -637,9 +637,9 @@ impl AssetLayer {
     }
 
     fn open_zip(path: &Path) -> Result<Self, String> {
-        let mut file =
-            File::open(path).map_err(|e| format!("open assets {}: {e}", path.display()))?;
-        let index = zip_index(&mut file)?;
+        let problem = |e| format!("open assets {}: {e}", path.display());
+        let file = File::open(path).map_err(problem)?;
+        let index = zip_index(&mut Cursor::new(std::fs::read(path).map_err(problem)?))?;
         Ok(Self::Zip {
             source: Source::File(Mutex::new(file)),
             index,
