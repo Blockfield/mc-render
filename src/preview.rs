@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Arc;
 use std::time::Instant;
@@ -22,7 +22,7 @@ use crate::bedrock::{
 };
 use crate::depth::{DepthMode, DepthRule, ExactPlane, Painter, UnroundedPlane, WORN_LAYER};
 use crate::math::{Aabb, Affine3x4, Mat3, Vec3};
-use crate::optics::{self, AttachmentDisplay, Laser, Optics, Part, Viewer};
+use crate::optics::{self, AimTrack, AttachmentDisplay, Laser, Optics, Part, Viewer};
 use crate::player::{
     ArmorRig, HumanoidSlot, PassengerStance, PlayerClip, PlayerPose, PlayerRig, VanillaStance,
     Wearable, default_steve_skin, evaluate_item_holding_pose, evaluate_passenger_pose,
@@ -403,7 +403,80 @@ pub struct WeaponAttachment {
     stamp: Arc<TexImage>,
 }
 
+struct AttachSpec {
+    target: String,
+    geo: PathBuf,
+    texture: PathBuf,
+    scale: f64,
+    display: Option<PathBuf>,
+    zoom: usize,
+}
+
+fn parse_attach_spec(spec: &str) -> Result<AttachSpec, String> {
+    let malformed = || {
+        format!(
+            "invalid --attach {spec:?}: expected <bone_or_locator>=<geo.json>:<tex.png>\
+             [:scale=1.0][:display=<display.json>][:zoom=<step>]"
+        )
+    };
+    let (target, rest) = spec.split_once('=').ok_or_else(malformed)?;
+    if target.trim().is_empty() {
+        return Err(format!("empty attachment target in {spec:?}"));
+    }
+    let mut fields = rest.split(':');
+    let (Some(geo), Some(texture)) = (fields.next(), fields.next()) else {
+        return Err(malformed());
+    };
+    let mut parsed = AttachSpec {
+        target: target.trim().to_owned(),
+        geo: PathBuf::from(geo),
+        texture: PathBuf::from(texture),
+        scale: 1.0,
+        display: None,
+        zoom: 0,
+    };
+    for field in fields {
+        match field.split_once('=') {
+            Some(("scale", value)) => {
+                parsed.scale = value
+                    .parse()
+                    .map_err(|_| format!("invalid attachment scale {value:?} in {spec:?}"))?;
+                if !parsed.scale.is_finite() || parsed.scale <= 0.0 {
+                    return Err(format!("attachment scale must be positive in {spec:?}"));
+                }
+            }
+            Some(("display", value)) => parsed.display = Some(PathBuf::from(value)),
+            Some(("zoom", value)) => {
+                parsed.zoom = value
+                    .parse()
+                    .map_err(|_| format!("invalid attachment zoom {value:?} in {spec:?}"))?;
+            }
+            _ => return Err(malformed()),
+        }
+    }
+    Ok(parsed)
+}
+
 impl WeaponAttachment {
+    /// Reads `<bone>=<geo.json>:<tex.png>[:scale=1.0][:display=<display.json>][:zoom=<step>]`.
+    pub fn load(spec: &str) -> Result<Self, String> {
+        let read =
+            |path: &Path| std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()));
+        let spec = parse_attach_spec(spec)?;
+        let model = BedrockModel::parse(&read(&spec.geo)?, None)
+            .map_err(|e| format!("attachment {}: {e}", spec.geo.display()))?;
+        let texture = decode_png(&read(&spec.texture)?)
+            .map(Arc::new)
+            .ok_or_else(|| format!("invalid PNG texture: {}", spec.texture.display()))?;
+        let worn = Self::new(spec.target, model, texture, spec.scale);
+        let Some(path) = spec.display else {
+            return Ok(worn);
+        };
+        let display = AttachmentDisplay::parse(&read(&path)?)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(worn.with_display(display, spec.zoom))
+    }
+
     pub fn new(target: String, model: BedrockModel, texture: Arc<TexImage>, scale: f64) -> Self {
         Self {
             anchor: model.mount_anchor(&target),
@@ -806,6 +879,8 @@ pub struct WeaponRenderConfig<'a> {
     pub gun_state: Option<GunState>,
     pub stance: Option<VanillaStance>,
     pub scenario: Option<Arc<ScenarioTimeline>>,
+    /// How the shooter aims while the clip holds the way of the gun to the eye.
+    pub aim: Option<AimTrack>,
     /// Seconds of video to render instead of one pass of the clip.
     pub duration: Option<f64>,
 }
@@ -833,6 +908,7 @@ impl Default for WeaponRenderConfig<'_> {
             gun_state: None,
             stance: None,
             scenario: None,
+            aim: None,
             duration: None,
         }
     }
@@ -2467,9 +2543,12 @@ impl MeshRenderer {
                     let f = sc.frame_at(time_s);
                     (f.aim_blend, f.iron_zoom)
                 });
-                viewer = Viewer::Shooter(aim_blend);
                 let aimed_fov = assembly.ads_fov().unwrap_or(base_fov / iron_zoom.max(1.0));
-                let fov = base_fov + (aimed_fov - base_fov) * aim_blend;
+                let (raised, fov) = cfg.aim.as_ref().map_or(
+                    (aim_blend, base_fov + (aimed_fov - base_fov) * aim_blend),
+                    |track| track.at(time_s),
+                );
+                viewer = Viewer::Shooter(raised);
                 let idle_basis = cfg
                     .camera_bone
                     .as_deref()

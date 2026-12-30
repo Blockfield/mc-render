@@ -147,6 +147,22 @@ fn covered(sheet: &[u8], columns: usize, tile: usize) -> Vec<(usize, usize)> {
 }
 
 #[test]
+fn a_held_gun_shows_what_it_wears() {
+    let folder = Folder::new("worn");
+    let [geo, texture] = folder.gun();
+    let seen = |attachments: Value| {
+        let gun = json!({"geo": geo, "texture": texture, "scale": 1, "attachments": attachments});
+        let tile = json!({"held": {"gun": gun}, "frames": [frame(-1.57, 0.0)]});
+        let mut scene = scene(json!([tile]));
+        scene.as_object_mut().unwrap().remove("view");
+        scene["camera"] = json!({"eye": [-3, 1.4, -0.5], "yaw": -90, "pitch": 0, "fov": 60});
+        covered(&drawn(&folder, &scene), 1, 0).len()
+    };
+    let worn = format!("thirdperson_hand={geo}:{texture}:scale=3");
+    assert!(seen(json!([worn])) > seen(json!([])) + 50);
+}
+
+#[test]
 fn a_folded_elbow_leaves_the_hand_in_place_in_one_piece() {
     let folder = Folder::new("elbow");
     let sleeve = json!({

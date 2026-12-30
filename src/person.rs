@@ -21,7 +21,7 @@ use crate::player::{
 };
 use crate::preview::{
     BgMode, CharacterAppearance, FrameScratch, ItemRenderMesh, MeshRenderer, PlayerRenderAssets,
-    StudioCam, StudioLights, VideoSink, WeaponAssembly, WeaponRenderConfig,
+    StudioCam, StudioLights, VideoSink, WeaponAssembly, WeaponAttachment, WeaponRenderConfig,
     compose_contact_sheet_rgb, compose_contact_sheet_rgba, label_height, rasterize_item_mesh,
     thirdperson_weapon_root, write_image_output,
 };
@@ -108,6 +108,9 @@ pub enum Held {
         geo: PathBuf,
         texture: PathBuf,
         scale: f64,
+        /// What the gun wears, each written like `--attach` of `preview-weapon`.
+        #[serde(default)]
+        attachments: Vec<String>,
     },
     /// A Java item model from resource folders, the last one on top.
     Item { id: String, assets: Vec<PathBuf> },
@@ -407,6 +410,7 @@ impl HeldModel {
                 geo,
                 texture,
                 scale,
+                attachments,
             } => {
                 let read = |path: &Path| {
                     std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))
@@ -419,7 +423,10 @@ impl HeldModel {
                 let assembly = WeaponAssembly {
                     model,
                     texture,
-                    attachments: Vec::new(),
+                    attachments: attachments
+                        .iter()
+                        .map(|spec| WeaponAttachment::load(spec))
+                        .collect::<Result<_, _>>()?,
                 };
                 Ok(Self::Gun(Box::new(assembly), *scale))
             }

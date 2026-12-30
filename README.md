@@ -109,6 +109,10 @@ A cube of a Bedrock model with `"sway": "<name>"` is loose cloth: it hangs from 
 
 A frame of a `preview-person` scene takes the air as `"wind": {"near": [0, -1, 0], "far": [0, -1, 0], "strength": 0, "seconds": 2.5}`: unit vectors of the pull at the seam and at the free end in the axes of the scene, how strong the wind is from 0 to 1, and the time for the waves. Without `wind` the cloth hangs as it is sewn.
 
+`"held": {"gun": {...}}` takes `"attachments"`, a list of what the gun wears, each written like `--attach` of `preview-weapon`: `"scope_pos=scope.geo.json:scope.png:display=scope_display.json"`.
+
+`preview-weapon --view firstperson --aim <track.json>` is for a clip that already brings the gun to the eye. The track, `[[seconds, raised, fov], ...]`, tells how far the sights are raised (from 0 to 1) and the vertical field of view at that moment. A sight or scope given with `--attach` and its display file then shows its mark and opens its lens as it does in the game.
+
 `"light": "game"` in the scene lights players with the two lamps of the 1.21.1 overworld, which stand still while the camera turns. `"studio"`, the default, moves with the camera.
 
 ## Flicker of faces that lie too close
