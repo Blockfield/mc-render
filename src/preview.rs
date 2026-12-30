@@ -2544,8 +2544,8 @@ impl MeshRenderer {
                     (f.aim_blend, f.iron_zoom)
                 });
                 let aimed_fov = assembly.ads_fov().unwrap_or(base_fov / iron_zoom.max(1.0));
-                let (raised, fov) = cfg.aim.as_ref().map_or_else(
-                    || (aim_blend, base_fov + (aimed_fov - base_fov) * aim_blend),
+                let (raised, fov) = cfg.aim.as_ref().map_or(
+                    (aim_blend, base_fov + (aimed_fov - base_fov) * aim_blend),
                     |track| track.at(time_s),
                 );
                 viewer = Viewer::Shooter(raised);
