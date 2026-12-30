@@ -11,7 +11,7 @@ use mc_render::bedrock::{
     BedrockAnimationSet, BedrockModel, BedrockPoseOverrides, is_default_additive_clip,
 };
 use mc_render::flicker::check_model_flicker;
-use mc_render::optics::AttachmentDisplay;
+use mc_render::optics::AimTrack;
 use mc_render::person::{Held, People, PersonScene};
 use mc_render::player::{
     PlayerAnimationSet, VanillaStance, Wearable, load_armor_texture, load_player_skin,
@@ -640,74 +640,9 @@ fn finish_scene_preview(
     }
 }
 
-struct AttachSpec {
-    target: String,
-    geo: PathBuf,
-    texture: PathBuf,
-    scale: f64,
-    display: Option<PathBuf>,
-    zoom: usize,
-}
-
-fn parse_attach_spec(spec: &str) -> Result<AttachSpec, String> {
-    let malformed = || {
-        format!(
-            "invalid --attach {spec:?}: expected <bone_or_locator>=<geo.json>:<tex.png>\
-             [:scale=1.0][:display=<display.json>][:zoom=<step>]"
-        )
-    };
-    let (target, rest) = spec.split_once('=').ok_or_else(malformed)?;
-    if target.trim().is_empty() {
-        return Err(format!("empty attachment target in {spec:?}"));
-    }
-    let mut fields = rest.split(':');
-    let (Some(geo), Some(texture)) = (fields.next(), fields.next()) else {
-        return Err(malformed());
-    };
-    let mut parsed = AttachSpec {
-        target: target.trim().to_owned(),
-        geo: PathBuf::from(geo),
-        texture: PathBuf::from(texture),
-        scale: 1.0,
-        display: None,
-        zoom: 0,
-    };
-    for field in fields {
-        match field.split_once('=') {
-            Some(("scale", value)) => {
-                parsed.scale = value
-                    .parse()
-                    .map_err(|_| format!("invalid attachment scale {value:?} in {spec:?}"))?;
-                if !parsed.scale.is_finite() || parsed.scale <= 0.0 {
-                    return Err(format!("attachment scale must be positive in {spec:?}"));
-                }
-            }
-            Some(("display", value)) => parsed.display = Some(PathBuf::from(value)),
-            Some(("zoom", value)) => {
-                parsed.zoom = value
-                    .parse()
-                    .map_err(|_| format!("invalid attachment zoom {value:?} in {spec:?}"))?;
-            }
-            _ => return Err(malformed()),
-        }
-    }
-    Ok(parsed)
-}
-
-fn load_attachment(spec: &str) -> Result<WeaponAttachment, String> {
-    let read =
-        |path: &Path| std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()));
-    let spec = parse_attach_spec(spec)?;
-    let model = BedrockModel::parse(&read(&spec.geo)?, None)
-        .map_err(|e| format!("attachment {}: {e}", spec.geo.display()))?;
-    let texture = load_texture_file(&spec.texture)?;
-    let worn = WeaponAttachment::new(spec.target, model, texture, spec.scale);
-    let Some(path) = spec.display else {
-        return Ok(worn);
-    };
-    let display =
-        AttachmentDisplay::parse(&read(&path)?).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(worn.with_display(display, spec.zoom))
+fn load_aim_track(path: &Path) -> Result<AimTrack, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    AimTrack::parse(&bytes)
 }
 
 fn load_texture_file(path: &Path) -> Result<Arc<mc_render::assets::TexImage>, String> {
@@ -866,6 +801,7 @@ fn run_preview_weapon(args: &[String], subcmd: &str) -> ExitCode {
     let mut default_anim_path: Option<PathBuf> = None;
     let mut gun_data_path: Option<PathBuf> = None;
     let mut scenario_path: Option<PathBuf> = None;
+    let mut aim_path: Option<PathBuf> = None;
     let mut scenario_sheet = false;
     let mut ammo_override: Option<u32> = None;
     let mut bullet_in_barrel_override: Option<bool> = None;
@@ -1011,6 +947,7 @@ fn run_preview_weapon(args: &[String], subcmd: &str) -> ExitCode {
             ("--default-anim", Some(v)) => default_anim_path = Some(PathBuf::from(v)),
             ("--gun-data", Some(v)) => gun_data_path = Some(PathBuf::from(v)),
             ("--scenario", Some(v)) => scenario_path = Some(PathBuf::from(v)),
+            ("--aim", Some(v)) => aim_path = Some(PathBuf::from(v)),
             ("--ammo", Some(v)) => ammo_override = Some(parse_or_exit("--ammo", v)),
             ("--extended-mag", Some(v)) => {
                 extended_mag_level = parse_or_exit::<u8>("--extended-mag", v).min(3);
@@ -1234,7 +1171,7 @@ fn run_preview_weapon(args: &[String], subcmd: &str) -> ExitCode {
 
     let mut attachments = Vec::with_capacity(attach_specs.len());
     for spec in &attach_specs {
-        match load_attachment(spec) {
+        match WeaponAttachment::load(spec) {
             Ok(worn) => {
                 overrides
                     .show_bones
@@ -1395,6 +1332,13 @@ fn run_preview_weapon(args: &[String], subcmd: &str) -> ExitCode {
         None
     };
 
+    let aim = match aim_path.as_deref().map(load_aim_track).transpose() {
+        Ok(aim) => aim,
+        Err(e) => {
+            eprintln!("mc-render {subcmd}: {e}");
+            return ExitCode::from(2);
+        }
+    };
     let skin = appearance.skin.clone();
     let cfg = WeaponRenderConfig {
         base_clip,
@@ -1417,6 +1361,7 @@ fn run_preview_weapon(args: &[String], subcmd: &str) -> ExitCode {
         gun_state,
         stance: stance_override,
         scenario: scenario.clone(),
+        aim,
         duration: duration_override,
     };
 
@@ -2285,6 +2230,7 @@ fn run_check_flicker(args: &[String]) -> ExitCode {
                     geo,
                     texture,
                     scale,
+                    attachments: Vec::new(),
                 },
                 vanilla.as_deref(),
             )
@@ -2380,7 +2326,7 @@ fn print_usage() {
                [--turntable [sec]] [--fps <24..60>] [--duration <sec>] [--transparent] [--width <W> --height <H> --ssaa <1|2>]\n\
            mc-render preview-weapon|preview-entity --geo <model.geo.json> --texture <tex.png> --out <out.png|webp|mp4|webm|raw|->\n\
                [--geo-name <id>] [--attach <bone>=<geo>:<tex>[:scale=1.0][:display=<display.json>][:zoom=<step>]]... [--anim <file.animation.json>]\n\
-               [--default-anim <file.animation.json>] [--gun-data <file_data.json>] [--scenario <file.json>] [--scenario-sheet]\n\
+               [--default-anim <file.animation.json>] [--gun-data <file_data.json>] [--scenario <file.json>] [--scenario-sheet] [--aim <track.json>]\n\
                [--ammo <N>] [--bullet-in-barrel|--no-bullet-in-barrel] [--extended-mag <0..3>] [--can-slide|--no-can-slide] [--no-tacz-rules]\n\
                [--clip <name>] [--base-anim <clip>] [--additive] [--hands] [--fov <deg>]\n\
                [--skin <skin.png>] [--slim] [--hide-skin-outer] [--keep-skin-outer]\n\

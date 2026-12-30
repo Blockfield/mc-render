@@ -130,6 +130,43 @@ impl AttachmentDisplay {
     }
 }
 
+/// How far the sights are raised and how wide the view of the gun is, by the time of the clip.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AimTrack(Vec<[f64; 3]>);
+
+impl AimTrack {
+    /// Reads `[[seconds, raised from 0 to 1, vertical field of view in degrees], ...]`.
+    pub fn parse(bytes: &[u8]) -> Result<Self, String> {
+        let keys: Vec<[f64; 3]> =
+            serde_json::from_slice(bytes).map_err(|e| format!("invalid aim track json: {e}"))?;
+        if keys.is_empty() {
+            return Err("an aim track needs a key".to_owned());
+        }
+        if !keys.is_sorted_by(|a, b| a[0] < b[0]) {
+            return Err("the keys of an aim track go by time".to_owned());
+        }
+        if keys.iter().any(|key| !(0.0 < key[2] && key[2] < 180.0)) {
+            return Err("a field of view of an aim track is between 0 and 180".to_owned());
+        }
+        Ok(Self(keys))
+    }
+
+    /// How far the sights are raised and the field of view at a moment of the clip.
+    pub fn at(&self, seconds: f64) -> (f64, f64) {
+        let next = self.0.partition_point(|key| key[0] <= seconds);
+        let before = self.0[next.saturating_sub(1)];
+        let after = self.0[next.min(self.0.len() - 1)];
+        let span = after[0] - before[0];
+        let share = if span > 0.0 {
+            (seconds - before[0]) / span
+        } else {
+            0.0
+        };
+        let between = |k: usize| before[k] + (after[k] - before[k]) * share;
+        (between(1), between(2))
+    }
+}
+
 /// What a bone of an attachment is for the game.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Part {

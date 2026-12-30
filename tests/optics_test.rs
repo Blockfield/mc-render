@@ -3,7 +3,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use mc_render::assets::decode_png;
-use mc_render::optics::{AttachmentDisplay, Laser};
+use mc_render::optics::{AimTrack, AttachmentDisplay, Laser};
 use mc_render::preview::encode_rgba_png;
 use serde_json::{Value, json};
 
@@ -125,6 +125,17 @@ impl Bench {
 
     /// The picture of the gun that wears `model` on `target` with this display file.
     fn shot(&self, view: &str, target: &str, model: &str, display: &Value) -> Shot {
+        self.shot_with(view, target, model, display, &[])
+    }
+
+    fn shot_with(
+        &self,
+        view: &str,
+        target: &str,
+        model: &str,
+        display: &Value,
+        options: &[&str],
+    ) -> Shot {
         self.write("display.json", display.to_string().as_bytes());
         let at = |name: &str| self.dir.join(name).display().to_string();
         let worn = format!(
@@ -138,6 +149,7 @@ impl Bench {
             .args(["preview-weapon", "--geo", &at("gun.json")])
             .args(["--texture", &at("paint.png"), "--attach", &worn])
             .args(["--view", view, "--width", &size, "--height", &size])
+            .args(options)
             .args(["--ssaa", "1", "--transparent", "--out", &at("shot.png")])
             .output()
             .unwrap();
@@ -177,6 +189,41 @@ fn an_aimed_scope_shows_its_mark_through_the_open_lens_and_a_lowered_one_is_shut
     let lowered = bench.shot("firstperson", "scope_pos", "scope.json", &display);
     assert_eq!(lowered.painted(MARK), 0);
     assert!(lowered.painted(LENS) > 20, "the eyepiece is shut");
+}
+
+#[test]
+fn an_aim_track_opens_the_scope_and_narrows_the_view_of_a_gun_the_clip_brings_to_the_eye() {
+    let bench = Bench::new();
+    let display = json!({"scope": true, "show_mount": false, "views_fov": [40.0]});
+    let mut gun: Value = serde_json::from_slice(&gun()).unwrap();
+    let bones = gun["minecraft:geometry"][0]["bones"]
+        .as_array_mut()
+        .unwrap();
+    let eye = bones.iter_mut().find(|bone| bone["name"] == "idle_view");
+    eye.unwrap()["pivot"] = json!([0.0, 7.0, 12.0]);
+    bench.write("gun.json", gun.to_string().as_bytes());
+    let seen = |raised: f64, fov: f64| {
+        let track = json!([[0.0, raised, fov], [1.0, raised, fov]]);
+        bench.write("aim.json", track.to_string().as_bytes());
+        let path = bench.dir.join("aim.json").display().to_string();
+        let options = ["--aim", path.as_str()];
+        bench.shot_with("firstperson", "scope_pos", "scope.json", &display, &options)
+    };
+    let (lowered, raised, near) = (seen(0.0, 70.0), seen(1.0, 70.0), seen(1.0, 50.0));
+    assert_eq!(lowered.painted(MARK), 0);
+    assert!(is(raised.middle(), MARK), "{:?}", raised.middle());
+    assert!(near.painted(MARK) > raised.painted(MARK) * 3 / 2);
+}
+
+#[test]
+fn an_aim_track_is_read_between_its_keys_and_kept_beyond_them() {
+    let track = AimTrack::parse(b"[[1, 0, 70], [2, 1, 30]]").unwrap();
+    assert_eq!(track.at(0.0), (0.0, 70.0));
+    assert_eq!(track.at(1.5), (0.5, 50.0));
+    assert_eq!(track.at(9.0), (1.0, 30.0));
+    for wrong in ["[]", "[[1, 0, 70], [1, 1, 30]]", "[[0, 0, 180]]", "{}"] {
+        assert!(AimTrack::parse(wrong.as_bytes()).is_err(), "{wrong}");
+    }
 }
 
 #[test]
