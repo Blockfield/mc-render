@@ -321,6 +321,16 @@ impl BedrockModel {
                 }
             }
 
+            if let Some(mesh) = bobj.get("poly_mesh").and_then(Value::as_object) {
+                let index = cube_ends.len() as u16;
+                let earlier = quads.len();
+                bake_poly_mesh(mesh, texture_width, texture_height, &mut quads)?;
+                for quad in &mut quads[earlier..] {
+                    quad.cube = index;
+                }
+                cube_ends.push(quads.len());
+            }
+
             let mut locators = Vec::new();
             if let Some(loc_map) = bobj.get("locators").and_then(Value::as_object) {
                 for (loc_name, lval) in loc_map {
@@ -1347,6 +1357,76 @@ fn bake_cube(
             }
         }
     }
+}
+
+/// The faces of a Bedrock `poly_mesh`, each with the mean of the normals at its corners.
+fn bake_poly_mesh(
+    mesh: &serde_json::Map<String, Value>,
+    tex_w: f32,
+    tex_h: f32,
+    out: &mut Vec<BedrockQuad>,
+) -> Result<(), String> {
+    fn rows<'a>(
+        mesh: &'a serde_json::Map<String, Value>,
+        name: &str,
+    ) -> Result<&'a Vec<Value>, String> {
+        mesh.get(name)
+            .and_then(Value::as_array)
+            .ok_or_else(|| format!("poly_mesh has no list of {name}"))
+    }
+    let points = |name: &str| -> Result<Vec<[f64; 3]>, String> {
+        rows(mesh, name)?
+            .iter()
+            .map(|row| parse_vec3(Some(row)).ok_or_else(|| format!("poly_mesh has bad {name}")))
+            .collect()
+    };
+    let positions = points("positions")?;
+    let normals = points("normals")?;
+    let uvs: Vec<[f64; 2]> = rows(mesh, "uvs")?
+        .iter()
+        .map(|row| parse_vec2(Some(row)).ok_or("poly_mesh has bad uvs"))
+        .collect::<Result<_, _>>()?;
+    let normalized = mesh
+        .get("normalized_uvs")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let (wide, high) = if normalized {
+        (1.0, 1.0)
+    } else {
+        (tex_w, tex_h)
+    };
+    for poly in rows(mesh, "polys")? {
+        let corners: Vec<[usize; 3]> = poly
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|corner| parse_vec3(Some(corner)))
+            .map(|corner| corner.map(|index| index as usize))
+            .collect();
+        if !(3..=4).contains(&corners.len()) {
+            return Err("a face of a poly_mesh has to have three or four corners".into());
+        }
+        let mut verts = [[0.0f32; 3]; 4];
+        let mut places = [[0.0f32; 2]; 4];
+        let mut sum = [0.0f64; 3];
+        for k in 0..4 {
+            let [p, n, t] = corners[k.min(corners.len() - 1)];
+            let (Some(p), Some(n), Some(t)) = (positions.get(p), normals.get(n), uvs.get(t)) else {
+                return Err("a face of a poly_mesh points past its lists".into());
+            };
+            verts[k] = bedrock_point_to_world(*p).map(|v| v as f32);
+            places[k] = [t[0] as f32 / wide, t[1] as f32 / high];
+            sum = [sum[0] - n[0], sum[1] + n[1], sum[2] + n[2]];
+        }
+        out.push(BedrockQuad {
+            verts,
+            uvs: places,
+            normal: normalize3(sum).map(|v| v as f32),
+            double_sided: false,
+            cube: 0,
+        });
+    }
+    Ok(())
 }
 
 fn rotated_quad_uvs(u0: f32, v0: f32, u1: f32, v1: f32, rot: u16) -> [[f32; 2]; 4] {
